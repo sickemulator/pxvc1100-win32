@@ -1,0 +1,9 @@
+*.exe
+*.obj
+*.o
+*.elf
+*.sys
+*.img
+*.dll
+*.cat
+build/
