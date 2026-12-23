@@ -1,0 +1,219 @@
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <setupapi.h>
+#include <initguid.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <vector>
+
+DEFINE_GUID(GUID_DEVINTERFACE_PXVC1100,
+    0x5c637fdc, 0x8f9a, 0x4e7a, 0x9c, 0x1e, 0xcb, 0x27, 0x2f, 0xc1, 0xd2, 0xa0);
+
+namespace pxvc {
+
+// Verified PxVC1100.sys IOCTLs
+constexpr DWORD IOCTL_SPURS_OPEN       = 0x00222000;
+constexpr DWORD IOCTL_SPURS_CLOSE      = 0x00222004;
+constexpr DWORD IOCTL_SPURS_BOOT       = 0x00222008;
+constexpr DWORD IOCTL_SPURS_INFO       = 0x0022200C;
+constexpr DWORD IOCTL_SPURS_STATE      = 0x00222010;
+constexpr DWORD IOCTL_SPURS_CMD        = 0x00222014; // EvtIoInCallerContext (0x3A8 bytes)
+constexpr DWORD IOCTL_SPURS_GET_CACHE  = 0x0022201C;
+constexpr DWORD IOCTL_SPURS_LOAD_CACHE = 0x00222020;
+constexpr DWORD IOCTL_SPURS_XFER       = 0x00222034; // EvtIoInCallerContext (0x3B8 bytes)
+
+constexpr size_t   SPURS_CMD_DATA_SIZE = 0x380;
+constexpr uint32_t XFER_ALIGN          = 128u;
+
+enum Sp3Op : uint16_t {
+    SP3_SESSION_CONNECT = 0x00,
+    SP3_VERSION         = 0x07,
+    SP3_OBJECT_DELETE   = 0x0b,
+    SP3_DATA_TRANSFER_R = 0x0f,
+    SP3_MEMORY_CREATE   = 0x10,
+    SP3_MEMORY_MAP      = 0x15,
+    SP3_MEMORY_UNMAP    = 0x16,
+    SP3_THREAD_CREATE   = 0x20,
+    SP3_THREAD_DELETE   = 0x23,
+    SP3_THREAD_RESUME   = 0x24,
+    SP3_THREAD_WAIT     = 0x25,
+};
+
+constexpr uint32_t SP3_R = 8, SP3_W = 4, SP3_X = 2;
+constexpr uint32_t SP3_HOST(uint32_t a)       { return a; }
+constexpr uint32_t SP3_SPE_MAPPED(uint32_t a) { return a << 12; }
+constexpr uint32_t SP3_MAP_READ  = 0x10;
+constexpr uint32_t SP3_MAP_WRITE = 0x20;
+
+#pragma pack(push, 1)
+struct SpursCmd {
+    uint16_t spd_status;
+    uint16_t op;
+    uint16_t status;
+    uint16_t len;
+    uint32_t sdata[8];
+    uint8_t  data[SPURS_CMD_DATA_SIZE];
+};
+static_assert(sizeof(SpursCmd) == 0x3A8, "SpursCmd must be 0x3A8 bytes");
+
+struct SpursXfer {
+    uint64_t addr;
+    uint32_t size;
+    uint32_t dir;
+    SpursCmd cmd;
+};
+static_assert(sizeof(SpursXfer) == 0x3B8, "SpursXfer must be 0x3B8 bytes");
+#pragma pack(pop)
+
+inline uint32_t be32(const void* p) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    return (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | uint32_t(b[3]);
+}
+
+inline void put_be32(void* p, uint32_t v) {
+    auto* b = static_cast<uint8_t*>(p);
+    b[0] = uint8_t(v >> 24);
+    b[1] = uint8_t(v >> 16);
+    b[2] = uint8_t(v >> 8);
+    b[3] = uint8_t(v);
+}
+
+struct XdrBuffer {
+    uint32_t mem  = 0;
+    uint32_t ea   = 0;
+    uint32_t size = 0;
+};
+
+class Device {
+public:
+    HANDLE h = INVALID_HANDLE_VALUE;
+
+    ~Device() { close(); }
+
+    bool open() {
+        const char* defaultPath =
+            "\\\\?\\pci#ven_102f&dev_01ba&subsys_6688107d&rev_01#6&970b1e8&0&0020020b#{5c637fdc-8f9a-4e7a-9c1e-cb272fc1d2a0}";
+        h = CreateFileA(defaultPath, GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return h != INVALID_HANDLE_VALUE;
+    }
+
+    void close() {
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD bytes = 0;
+            DeviceIoControl(h, IOCTL_SPURS_CLOSE, nullptr, 0, nullptr, 0, &bytes, nullptr);
+            CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    int cmd(SpursCmd& c) const {
+        DWORD bytes = 0;
+        if (!DeviceIoControl(h, IOCTL_SPURS_CMD, &c, sizeof(c), &c, sizeof(c), &bytes, nullptr)) {
+            return -int(GetLastError());
+        }
+        return c.status & 0xFF;
+    }
+
+    int cmd_words(uint16_t op, const uint32_t* w, size_t n, uint16_t len, uint32_t* out = nullptr) const {
+        SpursCmd c{};
+        c.op  = op;
+        c.len = len;
+        for (size_t i = 0; i < n; ++i) put_be32(c.data + 4 * i, w[i]);
+        int rc = cmd(c);
+        if (rc == 0 && out) *out = be32(c.data);
+        return rc;
+    }
+
+    int xfer(uint32_t mem, uint32_t offset, void* aligned_buf, uint32_t size, bool to_card) const {
+        SpursXfer x{};
+        x.addr    = reinterpret_cast<uintptr_t>(aligned_buf);
+        x.size    = size;
+        x.dir     = to_card ? 1u : 0u;
+        x.cmd.op  = SP3_DATA_TRANSFER_R;
+        x.cmd.len = 0x24;
+        const uint32_t w[9] = { to_card ? 1u : 2u, mem, offset, 0, 0, 0, size, 0, 0 };
+        for (int i = 0; i < 9; ++i) put_be32(x.cmd.data + 4 * i, w[i]);
+
+        DWORD bytes = 0;
+        if (!DeviceIoControl(h, IOCTL_SPURS_XFER, &x, sizeof(x), &x, sizeof(x), &bytes, nullptr)) {
+            return -int(GetLastError());
+        }
+        return x.cmd.status & 0xFF;
+    }
+
+    bool boot_if_needed(const char* fw_path = "C:\\SpursEngine\\libexec\\leadtek\\spurs_engine.img") const {
+        // Test if SP3 runtime is already alive before re-uploading firmware
+        SpursCmd probe{};
+        probe.op  = SP3_VERSION;
+        probe.len = 4;
+        if (cmd(probe) == 0 && be32(probe.data) != 0) {
+            return true;
+        }
+
+        std::ifstream fw(fw_path, std::ios::binary | std::ios::ate);
+        if (!fw) return false;
+        std::streamsize sz = fw.tellg();
+        if (sz <= 0x40) return false;
+        fw.seekg(0);
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        fw.read(reinterpret_cast<char*>(buf.data()), sz);
+
+        #pragma pack(push, 1)
+        struct { uint64_t ptr; uint32_t size; uint32_t flags; } cacheIn = {
+            reinterpret_cast<uint64_t>(buf.data() + 0x40),
+            static_cast<uint32_t>(buf.size() - 0x40),
+            0x3
+        };
+        #pragma pack(pop)
+
+        uint16_t cacheOut = 0xFFFF;
+        DWORD bytes = 0;
+        if (!DeviceIoControl(h, IOCTL_SPURS_LOAD_CACHE, &cacheIn, sizeof(cacheIn),
+                             &cacheOut, sizeof(cacheOut), &bytes, nullptr)) {
+            return false;
+        }
+
+        uint32_t bootIn = 0, bootOut[8]{};
+        return DeviceIoControl(h, IOCTL_SPURS_BOOT, &bootIn, sizeof(bootIn),
+                               bootOut, sizeof(bootOut), &bytes, nullptr) != FALSE;
+    }
+
+    int alloc_xdr(uint32_t size, uint32_t attr, uint32_t map_flags, XdrBuffer& out) const {
+        uint32_t aligned = (size + XFER_ALIGN - 1u) & ~(XFER_ALIGN - 1u);
+        uint32_t create_w[5] = { attr, 0, 0, aligned, 0 };
+        int rc = cmd_words(SP3_MEMORY_CREATE, create_w, 5, 0x14, &out.mem);
+        if (rc != 0) return rc;
+
+        uint32_t map_w[6] = { out.mem, 0, aligned, 0, 0, map_flags };
+        rc = cmd_words(SP3_MEMORY_MAP, map_w, 6, 0x18, &out.ea);
+        if (rc != 0) {
+            cmd_words(SP3_OBJECT_DELETE, &out.mem, 1, 4);
+            out.mem = 0;
+            return rc;
+        }
+        out.size = aligned;
+        return 0;
+    }
+
+    void free_xdr(XdrBuffer& buf) const {
+        if (buf.ea) {
+            uint32_t unmap_w[2] = { buf.ea, 0 };
+            cmd_words(SP3_MEMORY_UNMAP, unmap_w, 2, 8);
+            buf.ea = 0;
+        }
+        if (buf.mem) {
+            cmd_words(SP3_OBJECT_DELETE, &buf.mem, 1, 4);
+            buf.mem = 0;
+        }
+        buf.size = 0;
+    }
+};
+
+} // namespace pxvc
