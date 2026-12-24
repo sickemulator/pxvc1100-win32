@@ -7,46 +7,46 @@ static float         x_ls[2048]     __attribute__((aligned(128)));
 static unsigned char w_row[2][4096] __attribute__((aligned(128)));
 static float         y_out[8192]    __attribute__((aligned(128)));
 
-static const vec_uchar16 shuf0 = { 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3 };
-static const vec_uchar16 shuf1 = { 4,4,4,4, 5,5,5,5, 6,6,6,6, 7,7,7,7 };
-static const vec_uchar16 shuf2 = { 8,8,8,8, 9,9,9,9, 10,10,10,10, 11,11,11,11 };
-static const vec_uchar16 shuf3 = { 12,12,12,12, 13,13,13,13, 14,14,14,14, 15,15,15,15 };
+// Place signed int8 byte directly into MSB (byte 0, bits 31..24) of each 32-bit lane
+static const vec_uchar16 shuf0 = { 0,0x80,0x80,0x80, 1,0x80,0x80,0x80, 2,0x80,0x80,0x80, 3,0x80,0x80,0x80 };
+static const vec_uchar16 shuf1 = { 4,0x80,0x80,0x80, 5,0x80,0x80,0x80, 6,0x80,0x80,0x80, 7,0x80,0x80,0x80 };
+static const vec_uchar16 shuf2 = { 8,0x80,0x80,0x80, 9,0x80,0x80,0x80, 10,0x80,0x80,0x80, 11,0x80,0x80,0x80 };
+static const vec_uchar16 shuf3 = { 12,0x80,0x80,0x80, 13,0x80,0x80,0x80, 14,0x80,0x80,0x80, 15,0x80,0x80,0x80 };
 
 static inline float dot_q8_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n)
 {
-    unsigned int num_blocks = n >> 5;
-    const float *scales = (const float *)row_bytes;
+    unsigned int num_blocks   = n >> 5;
     unsigned int scales_bytes = (num_blocks * 4u + 15u) & ~15u;
-    const vec_uchar16 *qvecs = (const vec_uchar16 *)(row_bytes + scales_bytes);
+    const float *scales       = (const float *)row_bytes;
+    const vec_uchar16 *qvecs  = (const vec_uchar16 *)(row_bytes + scales_bytes);
 
-
-    vec_float4 total  = spu_splats(0.0f);
-    vec_int4   vshift = spu_splats(-24);
+    vec_float4 total = spu_splats(0.0f);
 
     for (unsigned int b = 0; b < num_blocks; ++b) {
-        vec_float4 vscale = spu_splats(scales[b]);
-        vec_uchar16 q0 = qvecs[b * 2];
-        vec_uchar16 q1 = qvecs[b * 2 + 1];
+        vec_float4  vscale = spu_splats(scales[b]);
+        vec_uchar16 q0     = qvecs[b * 2];
+        vec_uchar16 q1     = qvecs[b * 2 + 1];
 
-        vec_int4 i0 = spu_rlmaska((vec_int4)spu_shuffle(q0, q0, shuf0), vshift);
-        vec_int4 i1 = spu_rlmaska((vec_int4)spu_shuffle(q0, q0, shuf1), vshift);
-        vec_int4 i2 = spu_rlmaska((vec_int4)spu_shuffle(q0, q0, shuf2), vshift);
-        vec_int4 i3 = spu_rlmaska((vec_int4)spu_shuffle(q0, q0, shuf3), vshift);
+        // spu_convtf(..., 24) converts signed (int8 << 24) directly to float4 in 1 instruction
+        vec_int4 i0 = (vec_int4)spu_shuffle(q0, q0, shuf0);
+        vec_int4 i1 = (vec_int4)spu_shuffle(q0, q0, shuf1);
+        vec_int4 i2 = (vec_int4)spu_shuffle(q0, q0, shuf2);
+        vec_int4 i3 = (vec_int4)spu_shuffle(q0, q0, shuf3);
 
-        vec_int4 i4 = spu_rlmaska((vec_int4)spu_shuffle(q1, q1, shuf0), vshift);
-        vec_int4 i5 = spu_rlmaska((vec_int4)spu_shuffle(q1, q1, shuf1), vshift);
-        vec_int4 i6 = spu_rlmaska((vec_int4)spu_shuffle(q1, q1, shuf2), vshift);
-        vec_int4 i7 = spu_rlmaska((vec_int4)spu_shuffle(q1, q1, shuf3), vshift);
+        vec_int4 i4 = (vec_int4)spu_shuffle(q1, q1, shuf0);
+        vec_int4 i5 = (vec_int4)spu_shuffle(q1, q1, shuf1);
+        vec_int4 i6 = (vec_int4)spu_shuffle(q1, q1, shuf2);
+        vec_int4 i7 = (vec_int4)spu_shuffle(q1, q1, shuf3);
 
         const vec_float4 *xb = vx + (b << 3);
-        vec_float4 bsum0 = spu_mul(spu_convtf(i0, 0), xb[0]);
-        vec_float4 bsum1 = spu_mul(spu_convtf(i1, 0), xb[1]);
-        bsum0 = spu_madd(spu_convtf(i2, 0), xb[2], bsum0);
-        bsum1 = spu_madd(spu_convtf(i3, 0), xb[3], bsum1);
-        bsum0 = spu_madd(spu_convtf(i4, 0), xb[4], bsum0);
-        bsum1 = spu_madd(spu_convtf(i5, 0), xb[5], bsum1);
-        bsum0 = spu_madd(spu_convtf(i6, 0), xb[6], bsum0);
-        bsum1 = spu_madd(spu_convtf(i7, 0), xb[7], bsum1);
+        vec_float4 bsum0 = spu_mul(spu_convtf(i0, 24), xb[0]);
+        vec_float4 bsum1 = spu_mul(spu_convtf(i1, 24), xb[1]);
+        bsum0 = spu_madd(spu_convtf(i2, 24), xb[2], bsum0);
+        bsum1 = spu_madd(spu_convtf(i3, 24), xb[3], bsum1);
+        bsum0 = spu_madd(spu_convtf(i4, 24), xb[4], bsum0);
+        bsum1 = spu_madd(spu_convtf(i5, 24), xb[5], bsum1);
+        bsum0 = spu_madd(spu_convtf(i6, 24), xb[6], bsum0);
+        bsum1 = spu_madd(spu_convtf(i7, 24), xb[7], bsum1);
 
         total = spu_madd(spu_add(bsum0, bsum1), vscale, total);
     }
