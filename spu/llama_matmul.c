@@ -68,16 +68,20 @@ int main(vector unsigned int arg)
                 const vec_float4 *vw = (const vec_float4 *)w_row[cur];
                 vec_float4 sum0 = spu_splats(0.0f);
                 vec_float4 sum1 = spu_splats(0.0f);
+                vec_float4 sum2 = spu_splats(0.0f);
+                vec_float4 sum3 = spu_splats(0.0f);
 
                 unsigned int j = 0;
-                for (; j + 1 < n_vec; j += 2) {
+                for (; j + 3 < n_vec; j += 4) {
                     sum0 = spu_madd(vw[j],     vx[j],     sum0);
                     sum1 = spu_madd(vw[j + 1], vx[j + 1], sum1);
+                    sum2 = spu_madd(vw[j + 2], vx[j + 2], sum2);
+                    sum3 = spu_madd(vw[j + 3], vx[j + 3], sum3);
                 }
-                if (j < n_vec) {
+                for (; j < n_vec; ++j) {
                     sum0 = spu_madd(vw[j], vx[j], sum0);
                 }
-                sum0 = spu_add(sum0, sum1);
+                sum0 = spu_add(spu_add(sum0, sum1), spu_add(sum2, sum3));
 
                 y_out[r] = spu_extract(sum0, 0) + spu_extract(sum0, 1)
                          + spu_extract(sum0, 2) + spu_extract(sum0, 3);
