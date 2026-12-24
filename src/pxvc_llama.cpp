@@ -656,7 +656,7 @@ int main(int argc, char** argv) {
             if (coin < cdf) return i;
         }
         return n - 1;
-    };
+       };
 
     std::vector<int> prompt = tok.encode(promptStr);
     if (steps > cfg.seq_len) steps = cfg.seq_len;
@@ -669,16 +669,6 @@ int main(int argc, char** argv) {
         int next = (pos + 1 < int(prompt.size()))
             ? prompt[pos + 1]
             : sample_topp(l, cfg.vocab_size);
-        pos++;
-    int token = prompt[0];
-    int pos = 0;
-
-    double tStart = now_ms();
-    while (pos < steps) {
-        float* l = forward(token, pos);
-        int next = (pos + 1 < int(prompt.size()))
-            ? prompt[pos + 1]
-            : int(std::max_element(l, l + cfg.vocab_size) - l);
         pos++;
         if (next == 1) break;
         const std::string& piece = tok.vocab[next];
