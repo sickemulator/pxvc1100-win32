@@ -66,10 +66,12 @@ static double now_ms() {
 }
 
 // ============================================================================
-// PART 2: Persistent 4-SPE Matrix-Vector Multiplication Pool (FP32 + Q8_0)
+// PART 2: Persistent 4-SPE Matrix-Vector Multiplication Pool (FP32 + Q8 + Q4)
 // ============================================================================
 class SpuMatmulPool {
 public:
+    enum class QuantMode { FP32 = 0, Q8 = 1, Q4 = 2 };
+
     static constexpr int NUM_SPE = 4;
     static constexpr uint32_t CTRL_BYTES = NUM_SPE * 128; // 512 bytes
     Device& dev;
@@ -80,7 +82,7 @@ public:
     uint8_t* dmaStat    = nullptr;
     uint32_t seq        = 0;
     uint32_t maxInBytes = 0;
-    bool     useQ8      = false;
+    QuantMode qmode     = QuantMode::FP32;
 
     explicit SpuMatmulPool(Device& d) : dev(d) {}
 
@@ -99,6 +101,17 @@ public:
     static uint32_t q8_row_stride(uint32_t n) {
         uint32_t scalesBytes = ((n >> 5) * 4u + 15u) & ~15u;
         return (scalesBytes + n + 127u) & ~127u;
+    }
+
+    static uint32_t q4_row_stride(uint32_t n) {
+        uint32_t scalesBytes = ((n >> 5) * 4u + 15u) & ~15u;
+        return (scalesBytes + (n >> 1) + 127u) & ~127u;
+    }
+
+    uint32_t row_stride(uint32_t n) const {
+        if (qmode == QuantMode::Q8) return q8_row_stride(n);
+        if (qmode == QuantMode::Q4) return q4_row_stride(n);
+        return n * sizeof(float);
     }
 
     static void quantize_append_q8(std::vector<uint8_t>& arena, const float* src, uint32_t rows, uint32_t cols) {
@@ -123,6 +136,34 @@ public:
                 for (int k = 0; k < 32; ++k) {
                     int v = int(std::lrintf(blk[k] * inv));
                     qDst[b * 32 + k] = int8_t(std::clamp(v, -127, 127));
+                }
+            }
+        }
+    }
+
+    static void quantize_append_q4(std::vector<uint8_t>& arena, const float* src, uint32_t rows, uint32_t cols) {
+        uint32_t numBlocks   = cols >> 5;
+        uint32_t scalesBytes = (numBlocks * 4u + 15u) & ~15u;
+        uint32_t stride      = q4_row_stride(cols);
+        size_t start         = arena.size();
+        arena.resize(start + size_t(rows) * stride, 0);
+
+        for (uint32_t r = 0; r < rows; ++r) {
+            const float* wRow = src + size_t(r) * cols;
+            uint8_t* dstRow   = arena.data() + start + size_t(r) * stride;
+            uint8_t* qDst     = dstRow + scalesBytes;
+
+            for (uint32_t b = 0; b < numBlocks; ++b) {
+                const float* blk = wRow + b * 32;
+                float amax = 0.0f;
+                for (int k = 0; k < 32; ++k) amax = std::max(amax, std::fabs(blk[k]));
+                float scale = amax / 7.0f;
+                float inv   = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                put_be32(dstRow + b * 4, f2be(scale));
+                for (int k = 0; k < 16; ++k) {
+                    int lo = std::clamp(int(std::lrintf(blk[2 * k]     * inv)) + 8, 0, 15);
+                    int hi = std::clamp(int(std::lrintf(blk[2 * k + 1] * inv)) + 8, 0, 15);
+                    qDst[b * 16 + k] = uint8_t(lo | (hi << 4));
                 }
             }
         }
@@ -220,7 +261,7 @@ public:
             put_be32(slot + 20, n);
             put_be32(slot + 24, uint32_t(i) * rowsPerSpe);
             put_be32(slot + 28, rowsPerSpe);
-            put_be32(slot + 32, useQ8 ? q8_row_stride(n) : (n * sizeof(float)));
+            put_be32(slot + 32, row_stride(n));
         }
         dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
 
@@ -257,6 +298,7 @@ public:
             dev.cmd(tWait);
             dev.cmd_words(SP3_THREAD_DELETE, &threads[i], 1, 4);
             threads[i] = 0;
+
         }
     }
 };
@@ -350,23 +392,26 @@ static void softmax(float* x, int size) {
 }
 
 // ============================================================================
-// PART 4: Model Loading (FP32 or Q8_0 Quantized) & Pool Initialization
+// PART 4: Model Loading (FP32, Q8_0, or Q4_0 Quantized) & Pool Initialization
 // ============================================================================
 int main(int argc, char** argv) {
     const char* modelPath = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\stories15M.bin";
     const char* tokPath   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\tokenizer.bin";
     const char* elfFp32   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
     const char* elfQ8     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q8.elf";
+    const char* elfQ4     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
     std::string promptStr = "Once upon a time";
     int steps = 64;
     float temp = 0.0f;
     uint64_t rngState = 42ULL;
-    bool useQ8 = false;
+    SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::FP32;
 
     for (int i = 1; i < argc; ++i) {
         std::string flag = argv[i];
         if (flag == "--q8") {
-            useQ8 = true;
+            qmode = SpuMatmulPool::QuantMode::Q8;
+        } else if (flag == "--q4") {
+            qmode = SpuMatmulPool::QuantMode::Q4;
         } else if (i + 1 < argc) {
             if      (flag == "-m") modelPath = argv[++i];
             else if (flag == "-z") tokPath   = argv[++i];
@@ -430,10 +475,12 @@ int main(int argc, char** argv) {
         mf.read(reinterpret_cast<char*>(tmpWcls.data()), tmpWcls.size() * 4);
     }
 
-    // Pack weights into bigWBytes (either Q8_0 quantized or big-endian FP32)
+    // Pack weights into bigWBytes (Q4_0, Q8_0, or big-endian FP32)
     std::vector<uint8_t> bigWBytes;
     auto pack_matrix = [&](const float* src, uint32_t rows, uint32_t cols) {
-        if (useQ8) {
+        if (qmode == SpuMatmulPool::QuantMode::Q4) {
+            SpuMatmulPool::quantize_append_q4(bigWBytes, src, rows, cols);
+        } else if (qmode == SpuMatmulPool::QuantMode::Q8) {
             SpuMatmulPool::quantize_append_q8(bigWBytes, src, rows, cols);
         } else {
             size_t count = size_t(rows) * cols;
@@ -491,14 +538,21 @@ int main(int argc, char** argv) {
     }
 
     SpuMatmulPool pool(dev);
-    pool.useQ8 = useQ8;
+    pool.qmode = qmode;
+    const char* selectedElf = (qmode == SpuMatmulPool::QuantMode::Q4) ? elfQ4
+                            : (qmode == SpuMatmulPool::QuantMode::Q8) ? elfQ8
+                                                                      : elfFp32;
+    const char* modeLabel   = (qmode == SpuMatmulPool::QuantMode::Q4) ? "Q4_0"
+                            : (qmode == SpuMatmulPool::QuantMode::Q8) ? "Q8_0"
+                                                                      : "FP32";
+
     uint32_t maxDim = uint32_t(std::max({cfg.dim + 2 * kv_dim, 2 * cfg.hidden_dim, cfg.vocab_size}));
-    if (!pool.init(useQ8 ? elfQ8 : elfFp32, bigWBytes, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
+    if (!pool.init(selectedElf, bigWBytes, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE matmul pool\n");
         return 1;
     }
     std::printf("Loaded %.2f MB (%s) weights into XDR DRAM across 4 SPEs.\n",
-                double(bigWBytes.size()) / (1024.0 * 1024.0), useQ8 ? "Q8_0" : "FP32");
+                double(bigWBytes.size()) / (1024.0 * 1024.0), modeLabel);
 
     std::vector<float> x(cfg.dim), xb(cfg.dim), xb2(cfg.dim);
     std::vector<float> qkv(cfg.dim + 2 * kv_dim), hb13(2 * cfg.hidden_dim);
@@ -506,8 +560,8 @@ int main(int argc, char** argv) {
     std::vector<float> key_cache(size_t(cfg.n_layers) * cfg.seq_len * kv_dim);
     std::vector<float> value_cache(size_t(cfg.n_layers) * cfg.seq_len * kv_dim);
 
-    uint32_t wo_stride_bytes = uint32_t(cfg.dim) * (useQ8 ? SpuMatmulPool::q8_row_stride(cfg.dim)        : uint32_t(cfg.dim) * 4);
-    uint32_t w2_stride_bytes = uint32_t(cfg.dim) * (useQ8 ? SpuMatmulPool::q8_row_stride(cfg.hidden_dim) : uint32_t(cfg.hidden_dim) * 4);
+    uint32_t wo_stride_bytes = uint32_t(cfg.dim) * pool.row_stride(cfg.dim);
+    uint32_t w2_stride_bytes = uint32_t(cfg.dim) * pool.row_stride(cfg.hidden_dim);
 
 
 	auto forward = [&](int token, int pos) -> float* {
