@@ -95,14 +95,49 @@ public:
 
     ~Device() { close(); }
 
-    bool open() {
-        const char* defaultPath =
-            "\\\\?\\pci#ven_102f&dev_01ba&subsys_6688107d&rev_01#6&970b1e8&0&0020020b#{5c637fdc-8f9a-4e7a-9c1e-cb272fc1d2a0}";
-        h = CreateFileA(defaultPath, GENERIC_READ | GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool open(DWORD deviceIndex = 0) {
+        // 1. Optional environment variable override for custom setups
+        char envPath[MAX_PATH]{};
+        if (GetEnvironmentVariableA("PXVC_DEVICE_PATH", envPath, sizeof(envPath)) > 0) {
+            h = CreateFileA(envPath, GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) return true;
+        }
+
+        // 2. Dynamic PnP enumeration via GUID_DEVINTERFACE_PXVC1100
+        HDEVINFO devInfo = SetupDiGetClassDevsA(
+            &GUID_DEVINTERFACE_PXVC1100, nullptr, nullptr,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (devInfo == INVALID_HANDLE_VALUE) return false;
+
+        SP_DEVICE_INTERFACE_DATA ifData{};
+        ifData.cbSize = sizeof(ifData);
+        if (!SetupDiEnumDeviceInterfaces(devInfo, nullptr, &GUID_DEVINTERFACE_PXVC1100, deviceIndex, &ifData)) {
+            SetupDiDestroyDeviceInfoList(devInfo);
+            return false;
+        }
+
+        DWORD reqSize = 0;
+        SetupDiGetDeviceInterfaceDetailA(devInfo, &ifData, nullptr, 0, &reqSize, nullptr);
+        if (reqSize == 0) {
+            SetupDiDestroyDeviceInfoList(devInfo);
+            return false;
+        }
+
+        std::vector<uint8_t> detailBuf(reqSize);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_A*>(detailBuf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+
+        if (SetupDiGetDeviceInterfaceDetailA(devInfo, &ifData, detail, reqSize, nullptr, nullptr)) {
+            h = CreateFileA(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+        SetupDiDestroyDeviceInfoList(devInfo);
         return h != INVALID_HANDLE_VALUE;
     }
+
 
     void close() {
         if (h != INVALID_HANDLE_VALUE) {
