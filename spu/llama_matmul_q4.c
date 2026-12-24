@@ -7,15 +7,15 @@ static float         x_ls[2048]     __attribute__((aligned(128)));
 static unsigned char w_row[2][2048] __attribute__((aligned(128)));
 static float         y_out[8192]    __attribute__((aligned(128)));
 
-// Interleave even (from lo nibbles, 0..15) and odd (from hi nibbles, 16..31) into 32-bit lanes
-static const vec_uchar16 shuf_b0 = { 0x80,0x80,0x80,0,  0x80,0x80,0x80,16, 0x80,0x80,0x80,1,  0x80,0x80,0x80,17 };
-static const vec_uchar16 shuf_b1 = { 0x80,0x80,0x80,2,  0x80,0x80,0x80,18, 0x80,0x80,0x80,3,  0x80,0x80,0x80,19 };
-static const vec_uchar16 shuf_b2 = { 0x80,0x80,0x80,4,  0x80,0x80,0x80,20, 0x80,0x80,0x80,5,  0x80,0x80,0x80,21 };
-static const vec_uchar16 shuf_b3 = { 0x80,0x80,0x80,6,  0x80,0x80,0x80,22, 0x80,0x80,0x80,7,  0x80,0x80,0x80,23 };
-static const vec_uchar16 shuf_b4 = { 0x80,0x80,0x80,8,  0x80,0x80,0x80,24, 0x80,0x80,0x80,9,  0x80,0x80,0x80,25 };
-static const vec_uchar16 shuf_b5 = { 0x80,0x80,0x80,10, 0x80,0x80,0x80,26, 0x80,0x80,0x80,11, 0x80,0x80,0x80,27 };
-static const vec_uchar16 shuf_b6 = { 0x80,0x80,0x80,12, 0x80,0x80,0x80,28, 0x80,0x80,0x80,13, 0x80,0x80,0x80,29 };
-static const vec_uchar16 shuf_b7 = { 0x80,0x80,0x80,14, 0x80,0x80,0x80,30, 0x80,0x80,0x80,15, 0x80,0x80,0x80,31 };
+// Place byte idx into MSB (byte 0, bits 31..24) of each 32-bit lane
+static const vec_uchar16 shuf_b0 = { 0,0x80,0x80,0x80, 0,0x80,0x80,0x80, 1,0x80,0x80,0x80, 1,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_b1 = { 2,0x80,0x80,0x80, 2,0x80,0x80,0x80, 3,0x80,0x80,0x80, 3,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_b2 = { 4,0x80,0x80,0x80, 4,0x80,0x80,0x80, 5,0x80,0x80,0x80, 5,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_b3 = { 6,0x80,0x80,0x80, 6,0x80,0x80,0x80, 7,0x80,0x80,0x80, 7,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_b4 = { 8,0x80,0x80,0x80, 8,0x80,0x80,0x80, 9,0x80,0x80,0x80, 9,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_b5 = { 10,0x80,0x80,0x80, 10,0x80,0x80,0x80, 11,0x80,0x80,0x80, 11,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_b6 = { 12,0x80,0x80,0x80, 12,0x80,0x80,0x80, 13,0x80,0x80,0x80, 13,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_b7 = { 14,0x80,0x80,0x80, 14,0x80,0x80,0x80, 15,0x80,0x80,0x80, 15,0x80,0x80,0x80 };
 
 static inline float dot_q4_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n)
 {
@@ -24,36 +24,32 @@ static inline float dot_q4_row(const unsigned char *row_bytes, const vec_float4 
     const float *scales       = (const float *)row_bytes;
     const vec_uchar16 *qvecs  = (const vec_uchar16 *)(row_bytes + scales_bytes);
 
-    vec_float4  total   = spu_splats(0.0f);
-    vec_uchar16 mask_lo = spu_splats((unsigned char)0x0F);
-    vec_int4    vshift4 = spu_splats(-4);
-    vec_int4    vzero8  = spu_splats(8);
+    vec_float4 total  = spu_splats(0.0f);
+    vec_uint4  vshift = { 4u, 0u, 4u, 0u };
+    vec_uint4  vmask  = spu_splats(0xF0000000u);
 
     for (unsigned int b = 0; b < num_blocks; ++b) {
         vec_float4  vscale = spu_splats(scales[b]);
         vec_uchar16 packed = qvecs[b];
 
-        vec_uchar16 lo = spu_and(packed, mask_lo);
-        vec_uchar16 hi = spu_and((vec_uchar16)spu_rlmask((vec_uint4)packed, vshift4), mask_lo);
-
-        vec_int4 i0 = spu_sub((vec_int4)spu_shuffle(lo, hi, shuf_b0), vzero8);
-        vec_int4 i1 = spu_sub((vec_int4)spu_shuffle(lo, hi, shuf_b1), vzero8);
-        vec_int4 i2 = spu_sub((vec_int4)spu_shuffle(lo, hi, shuf_b2), vzero8);
-        vec_int4 i3 = spu_sub((vec_int4)spu_shuffle(lo, hi, shuf_b3), vzero8);
-        vec_int4 i4 = spu_sub((vec_int4)spu_shuffle(lo, hi, shuf_b4), vzero8);
-        vec_int4 i5 = spu_sub((vec_int4)spu_shuffle(lo, hi, shuf_b5), vzero8);
-        vec_int4 i6 = spu_sub((vec_int4)spu_shuffle(lo, hi, shuf_b6), vzero8);
-        vec_int4 i7 = spu_sub((vec_int4)spu_shuffle(lo, hi, shuf_b7), vzero8);
+        vec_int4 i0 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b0), vshift), vmask);
+        vec_int4 i1 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b1), vshift), vmask);
+        vec_int4 i2 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b2), vshift), vmask);
+        vec_int4 i3 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b3), vshift), vmask);
+        vec_int4 i4 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b4), vshift), vmask);
+        vec_int4 i5 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b5), vshift), vmask);
+        vec_int4 i6 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b6), vshift), vmask);
+        vec_int4 i7 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b7), vshift), vmask);
 
         const vec_float4 *xb = vx + (b << 3);
-        vec_float4 bsum0 = spu_mul(spu_convtf(i0, 0), xb[0]);
-        vec_float4 bsum1 = spu_mul(spu_convtf(i1, 0), xb[1]);
-        bsum0 = spu_madd(spu_convtf(i2, 0), xb[2], bsum0);
-        bsum1 = spu_madd(spu_convtf(i3, 0), xb[3], bsum1);
-        bsum0 = spu_madd(spu_convtf(i4, 0), xb[4], bsum0);
-        bsum1 = spu_madd(spu_convtf(i5, 0), xb[5], bsum1);
-        bsum0 = spu_madd(spu_convtf(i6, 0), xb[6], bsum0);
-        bsum1 = spu_madd(spu_convtf(i7, 0), xb[7], bsum1);
+        vec_float4 bsum0 = spu_mul(spu_convtf(i0, 28), xb[0]);
+        vec_float4 bsum1 = spu_mul(spu_convtf(i1, 28), xb[1]);
+        bsum0 = spu_madd(spu_convtf(i2, 28), xb[2], bsum0);
+        bsum1 = spu_madd(spu_convtf(i3, 28), xb[3], bsum1);
+        bsum0 = spu_madd(spu_convtf(i4, 28), xb[4], bsum0);
+        bsum1 = spu_madd(spu_convtf(i5, 28), xb[5], bsum1);
+        bsum0 = spu_madd(spu_convtf(i6, 28), xb[6], bsum0);
+        bsum1 = spu_madd(spu_convtf(i7, 28), xb[7], bsum1);
 
         total = spu_madd(spu_add(bsum0, bsum1), vscale, total);
     }
@@ -140,3 +136,4 @@ int main(vector unsigned int arg)
     spu_stop(0x2042);
     return 0;
 }
+

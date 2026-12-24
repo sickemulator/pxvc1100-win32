@@ -154,8 +154,8 @@ public:
                 float scale = amax / 7.0f, inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
                 put_be32(dstRow + b * 4, f2be(scale));
                 for (int k = 0; k < 16; ++k) {
-                    int lo = std::clamp(int(std::lrintf(blk[2 * k] * inv)) + 8, 0, 15);
-                    int hi = std::clamp(int(std::lrintf(blk[2 * k + 1] * inv)) + 8, 0, 15);
+                    int lo = std::clamp(int(std::lrintf(blk[2 * k] * inv)), -8, 7) & 0x0F;
+                    int hi = std::clamp(int(std::lrintf(blk[2 * k + 1] * inv)), -8, 7) & 0x0F;
                     qDst[b * 16 + k] = uint8_t(lo | (hi << 4));
                 }
             }
