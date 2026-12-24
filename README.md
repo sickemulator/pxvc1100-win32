@@ -18,7 +18,7 @@ Hardware \& Architecture Overview
 
 &#x09;• 4× Cell SPEs @ 1.5 GHz (256 KB Local Store per SPE, 128-bit SIMD, big-endian)
 
-&#x09;• 128 MB XDR DRAM shared across host DMA and all 4 SPEs
+&#x09;• 128 MB XDR DRAM (\~12.8 GB/s onboard bandwidth) shared across host DMA and all 4 SPEs
 
 &#x09;• Toshiba MeP Control Core running SP3 runtime (v1.00.00.04 / command protocol 1.5.2.1)
 
@@ -26,63 +26,53 @@ Hardware \& Architecture Overview
 
 
 
-Current Milestones
+Llama2 Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)
 
 
 
-
-
-Milestone 1 — Windows x64 SP3 Transport \& SPU SIMD Execution
-
-
-
-• Reverse-engineered PxVC1100.sys IOCTL dispatch (EvtIoInCallerContext):
-
-&#x09;• 0x00222020 (IOCTL\_SPURS\_LOAD\_CACHE): Loads spurs\_engine.img (with 64-byte header stripped).
-
-&#x09;• 0x00222008 (IOCTL\_SPURS\_BOOT): Boots the SP3 runtime on the MeP controller.
-
-&#x09;• 0x00222014 (IOCTL\_SPURS\_CMD): Submits 0x3A8-byte big-endian SP3 command packets.
-
-&#x09;• 0x00222034 (IOCTL\_SPURS\_XFER): Executes 0x3B8-byte 128-byte aligned host <-> XDR DRAM DMA transfers.
-
-• Implemented reusable C++20 transport header (include/pxvc\_transport.hpp) with automatic cold/warm boot probing (boot\_if\_needed()).
-
-• Verified end-to-end Cell SPU SIMD execution (spu/hello\_spe.c + src/pxvc\_run\_spe.cpp).
+All weights stay permanently resident inside the PxVC1100's onboard 128 MB XDR DRAM (\~12.8 GB/s), eliminating PCIe 1.1 x1 weight streaming during token generation. By quantizing models on the fly to 8-bit (Q8\_0) or 4-bit (Q4\_0) block formats (GS = 32 weights/block, unpacked in SIMD via spu\_shuffle), models up to 110M parameters (\~438 MB in FP32) fit inside XDR DRAM:
 
 
 
-Step 2A — 4-SPE Concurrent Hardware Dispatch
+Model	Parameters	Precision	XDR DRAM Used	Throughput (63 Tokens)
+
+stories15M
+
+&#x09;15M	FP32	57.94 MB	34.14 tok/s (1845.5 ms)
+
+stories15M
+
+&#x09;15M	Q8\_0 (8-bit)	19.10 MB	37.17 tok/s (1695.0 ms)
+
+stories15M
+
+&#x09;15M	Q4\_0 (4-bit)	12.59 MB	37.10 tok/s (1698.0 ms)
+
+stories42M
+
+&#x09;42M	Q8\_0 (8-bit)	49.47 MB	24.79 tok/s (2540.8 ms)
+
+stories110M
+
+&#x09;110M	Q4\_0 (4-bit)	68.88 MB	13.04 tok/s (4830.0 ms)
 
 
 
-• Verified true parallel execution across all 4 Cell SPEs (spu/multi\_spe.c + src/pxvc\_multi\_spe.cpp):
-
-&#x09;• 200,000,000 SIMD vector operations (50M × 4 SPEs) completed in 139.91 ms total wall-clock time (2.20 ms host dispatch overhead).
+Llama2 Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)Export to Sheets
 
 
 
-Step 2B — Full Llama2 Neural Network Inference Across 4 Cell SPEs (stories15M)
+Key Optimizations
 
 
 
-• Ported Andrej Karpathy's llama2.c transformer inference (src/pxvc\_llama.cpp + persistent 4-SPE worker kernel spu/llama\_matmul.c):
+• Persistent 4-SPE Worker Pool: Launches 4 SP3 threads once at startup, polling 128-byte XDR control/status slots without per-layer thread creation overhead.
 
-&#x09;• Keeps all 57.94 MB of stories15M.bin weights resident inside the PxVC1100's 128 MB XDR DRAM.
+• Single-XFER Job Submission: Packs the input vector x immediately before the 4 ctrl descriptors in a single DeviceIoControl(IOCTL\_SPURS\_XFER) call (xOff = maxInBytes - xBytesAligned), eliminating PCIe round-trips and write-ordering races.
 
-&#x09;• Splits matrix-vector multiplications (wq, wk, wv, wo, w1, w2, w3, and 32,000-row wcls) evenly across all 4 SPEs using 128-bit spu\_madd SIMD dot products and chunked (<= 16 KB) MFC DMA transfers.
+• Fused QKV \& SwiGLU Projections: Interleaves \[wq, wk, wv] and \[w1, w3] per transformer layer, cutting dispatches per token from 43 down to 25.
 
-&#x09;• Verified bit-identical greedy generation (temp = 0.0) against the CPU reference at 16.20 tokens/sec:text
-
-Loaded 57.94 MB weights into XDR DRAM across 4 SPEs.
-
-&#x20;Once upon a time, there was a little girl named Lily. She loved to play outside in the sunshine
-
-
-
-4-SPE SpursEngine achieved tok/s: 16.20 (23 tokens in 1419.3 ms)
-
-Use code with caution.
+• Overlapped Double-Buffered MFC DMA: Alternates Tag 0 and Tag 1 mfc\_get prefetches with 4-way unrolled spu\_madd SIMD dot products and <= 16 KB chunked mfc\_put writebacks.
 
 
 
@@ -126,6 +116,10 @@ bash
 
 /opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama\_matmul.c -o spu/llama\_matmul.elf
 
+/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama\_matmul\_q8.c -o spu/llama\_matmul\_q8.elf
+
+/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama\_matmul\_q4.c -o spu/llama\_matmul\_q4.elf
+
 Use code with caution.
 
 
@@ -136,41 +130,69 @@ Use code with caution.
 
 powershell
 
-\# Single-SPE smoke test
-
-C:\\msys64\\ucrt64\\bin\\g++.exe -O2 -std=c++20 -Iinclude src\\pxvc\_run\_spe.cpp -o pxvc\_run\_spe.exe
-
-.\\pxvc\_run\_spe.exe
-
-
-
-\# 4-SPE parallel benchmark
-
-C:\\msys64\\ucrt64\\bin\\g++.exe -O2 -std=c++20 -Iinclude src\\pxvc\_multi\_spe.cpp -o pxvc\_multi\_spe.exe
-
-.\\pxvc\_multi\_spe.exe
-
-
-
-\# 4-SPE Llama2 (stories15M) inference
+\# Build Llama2 4-SPE engine
 
 C:\\msys64\\ucrt64\\bin\\g++.exe -O2 -std=c++20 -Iinclude src\\pxvc\_llama.cpp -o pxvc\_llama.exe
 
-.\\pxvc\_llama.exe
+
+
+\# Run stories15M in FP32 (57.94 MB -> 34.14 tok/s)
+
+.\\pxvc\_llama.exe -m models\\stories15M.bin -i "Once upon a time" -n 64 -t 0.0
+
+
+
+\# Run stories42M in 8-bit Q8\_0 (49.47 MB -> 24.79 tok/s)
+
+.\\pxvc\_llama.exe --q8 -m models\\stories42M.bin -i "Once upon a time" -n 64 -t 0.0
+
+
+
+\# Run stories110M in 4-bit Q4\_0 (68.88 MB -> 13.04 tok/s)
+
+.\\pxvc\_llama.exe --q4 -m models\\stories110M.bin -i "Once upon a time" -n 64 -t 0.0
 
 Use code with caution.
 
 
 
-Hardware Power Management Note (Windows D3 Idle Fix)
+CLI Options (pxvc\_llama.exe)
 
 
 
-The 2008 Toshiba PCIe-to-MeP bridge reports PCI S0 wakeup supported = false. By default, PxVC1100.sys triggers a 120-second KMDF S0 idle timer (d3\_delay=120000 ms) when no handle is open, dropping the card into D3 from which it cannot wake without a reboot (CM\_PROB\_PHANTOM).
+• -m <path>: Path to llama2.c .bin checkpoint (default: models\\stories15M.bin)
 
-To keep the card permanently locked in D0 while Windows is awake, disable KMDF S0 idle power-down on the device instance (Administrator PowerShell) and reboot once:
+• -z <path>: Path to tokenizer.bin (default: models\\tokenizer.bin)
 
-powershell
+• -i "<text>": Input prompt string
+
+• -n <int>: Number of tokens to generate (default: 64)
+
+• -t <float>: Sampling temperature (0.0 = greedy deterministic argmax)
+
+• -s <int>: RNG seed when temperature > 0
+
+• --q8: Quantize weights on load to 8-bit Q8\_0 (llama\_matmul\_q8.elf)
+
+• --q4: Quantize weights on load to 4-bit Q4\_0 (llama\_matmul\_q4.elf)
+
+
+
+Hardware Power Management \& Cold-Boot Notes
+
+
+
+1\. Cold-Boot Warm-Restart Tip:
+
+&#x09;• On a cold power-on from AC/wall power, the 2008 Toshiba PCIe-to-MeP bridge and XDR DRAM PLL finish initializing slightly after modern UEFI BIOS PCIe enumeration, so the card may not appear on the first cold boot.
+
+&#x09;• Performing one warm Windows Restart (without cutting power) keeps standby rails alive and enumerates VEN\_102F\&DEV\_01BA reliably. Disabling Fast Boot and adding a 1–2 second POST delay in UEFI BIOS can also help on cold boots.
+
+2\. Preventing KMDF D3 Idle Drop (CM\_PROB\_PHANTOM):
+
+&#x09;• The PCIe bridge reports PCI S0 wakeup supported = false. By default, PxVC1100.sys enters D3 after 120 seconds of inactivity (d3\_delay=120000 ms), from which it cannot wake without a reboot.
+
+&#x09;• Disable KMDF S0 idle power-down on the PxVC1100 device instance (Administrator PowerShell) and reboot once:powershell
 
 $dev = Get-PnpDevice -PresentOnly | Where-Object { $\_.InstanceId -like "\*VEN\_102F\&DEV\_01BA\*" }
 
@@ -182,7 +204,7 @@ New-ItemProperty -Path $wdfPath -Name "IdleInWorkingState" -PropertyType DWord -
 
 Use code with caution.
 
-(Also disable PCI Express -> Link State Power Management and Sleep in Windows Power Options during active sessions.)
+&#x09;• Keep Windows Sleep and PCI Express -> Link State Power Management disabled during active sessions.
 
 
 
@@ -192,5 +214,5 @@ Acknowledgments
 
 • spursengine-linux by René Rebe — SP3 protocol reverse-engineering, XDR memory mapping flags, and firmware boot insights.
 
-• llama2.c by Andrej Karpathy — Clean transformer reference architecture and stories15M weights.
+• llama2.c by Andrej Karpathy — Clean transformer reference architecture and TinyStories checkpoints.
 
