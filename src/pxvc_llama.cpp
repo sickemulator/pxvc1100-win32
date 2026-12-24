@@ -338,10 +338,24 @@ static void softmax(float* x, int size) {
 // ============================================================================
 // PART 4: Model Loading, Fused Transformer Forward Loop & Generation
 // ============================================================================
-int main() {
+int main(int argc, char** argv) {
     const char* modelPath = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\stories15M.bin";
     const char* tokPath   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\tokenizer.bin";
     const char* elfPath   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
+    std::string promptStr = "Once upon a time";
+    int steps = 64;
+    float temp = 0.0f;
+    uint64_t rngState = 42ULL;
+
+    for (int i = 1; i + 1 < argc; i += 2) {
+        std::string flag = argv[i];
+        if      (flag == "-m") modelPath = argv[i + 1];
+        else if (flag == "-z") tokPath   = argv[i + 1];
+        else if (flag == "-i") promptStr = argv[i + 1];
+        else if (flag == "-n") steps     = std::atoi(argv[i + 1]);
+        else if (flag == "-t") temp      = float(std::atof(argv[i + 1]));
+        else if (flag == "-s") rngState  = uint64_t(std::atoll(argv[i + 1]));
+    }
 
     std::ifstream mf(modelPath, std::ios::binary);
     if (!mf) {
@@ -536,8 +550,36 @@ int main() {
         return logits.data();
     };
 
-    std::vector<int> prompt = tok.encode("Once upon a time");
-    int steps = 24;
+       auto sample_topp = [&](float* probs, int n) -> int {
+        if (temp <= 0.0f) {
+            return int(std::max_element(probs, probs + n) - probs);
+        }
+        for (int i = 0; i < n; ++i) probs[i] /= temp;
+        softmax(probs, n);
+        rngState ^= rngState >> 12;
+        rngState ^= rngState << 25;
+        rngState ^= rngState >> 27;
+        float coin = float((rngState * 0x2545F4914F6CDD1DULL) >> 40) / 16777216.0f;
+        float cdf = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            cdf += probs[i];
+            if (coin < cdf) return i;
+        }
+        return n - 1;
+    };
+
+    std::vector<int> prompt = tok.encode(promptStr);
+    if (steps > cfg.seq_len) steps = cfg.seq_len;
+    int token = prompt[0];
+    int pos = 0;
+
+    double tStart = now_ms();
+    while (pos < steps) {
+        float* l = forward(token, pos);
+        int next = (pos + 1 < int(prompt.size()))
+            ? prompt[pos + 1]
+            : sample_topp(l, cfg.vocab_size);
+        pos++;
     int token = prompt[0];
     int pos = 0;
 
@@ -564,6 +606,7 @@ int main() {
     std::printf("\n\n4-SPE SpursEngine achieved tok/s: %.2f (%d tokens in %.1f ms)\n",
                 double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);
     return 0;
+}
 }
 
 
