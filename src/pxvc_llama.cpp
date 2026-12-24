@@ -687,7 +687,7 @@ int main(int argc, char** argv) {
                 double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);
     return 0;
 }
-}
+
 
 
 
