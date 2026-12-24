@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <vector>
 
 DEFINE_GUID(GUID_DEVINTERFACE_PXVC1100,
@@ -97,12 +98,15 @@ public:
 
     bool open(DWORD deviceIndex = 0) {
         // 1. Optional environment variable override for custom setups
-        char envPath[MAX_PATH]{};
-        if (GetEnvironmentVariableA("PXVC_DEVICE_PATH", envPath, sizeof(envPath)) > 0) {
-            h = CreateFileA(envPath, GENERIC_READ | GENERIC_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) return true;
+        DWORD envLen = GetEnvironmentVariableA("PXVC_DEVICE_PATH", nullptr, 0);
+        if (envLen > 1) {
+            std::string envPath(envLen, '\0');
+            if (GetEnvironmentVariableA("PXVC_DEVICE_PATH", envPath.data(), envLen) == envLen - 1) {
+                h = CreateFileA(envPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE) return true;
+            }
         }
 
         // 2. Dynamic PnP enumeration via GUID_DEVINTERFACE_PXVC1100
