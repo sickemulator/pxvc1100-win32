@@ -336,7 +336,7 @@ static void softmax(float* x, int size) {
 }
 
 // ============================================================================
-// PART 4: Model Loading, Transformer Forward Loop & Generation
+// PART 4: Model Loading, Fused Transformer Forward Loop & Generation
 // ============================================================================
 int main() {
     const char* modelPath = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\stories15M.bin";
@@ -365,33 +365,61 @@ int main() {
     mf.read(reinterpret_cast<char*>(hw.token_embedding_table.data()), hw.token_embedding_table.size() * 4);
     mf.read(reinterpret_cast<char*>(hw.rms_att_weight.data()),        hw.rms_att_weight.size() * 4);
 
+    // Read attention weights and interleave [wq_l, wk_l, wv_l] per layer for 1-shot QKV matmul
+    size_t wq_layer = size_t(cfg.dim) * cfg.dim;
+    size_t wk_layer = size_t(cfg.dim) * kv_dim;
+    std::vector<float> tmpWq(size_t(cfg.n_layers) * wq_layer);
+    std::vector<float> tmpWk(size_t(cfg.n_layers) * wk_layer);
+    std::vector<float> tmpWv(size_t(cfg.n_layers) * wk_layer);
+    std::vector<float> tmpWo(size_t(cfg.n_layers) * wq_layer);
+    mf.read(reinterpret_cast<char*>(tmpWq.data()), tmpWq.size() * 4);
+    mf.read(reinterpret_cast<char*>(tmpWk.data()), tmpWk.size() * 4);
+    mf.read(reinterpret_cast<char*>(tmpWv.data()), tmpWv.size() * 4);
+    mf.read(reinterpret_cast<char*>(tmpWo.data()), tmpWo.size() * 4);
+
+    mf.read(reinterpret_cast<char*>(hw.rms_ffn_weight.data()), hw.rms_ffn_weight.size() * 4);
+
+    // Read FFN weights and interleave [w1_l, w3_l] per layer for 1-shot SwiGLU matmul
+    size_t w1_layer = size_t(cfg.hidden_dim) * cfg.dim;
+    size_t w2_layer = size_t(cfg.dim) * cfg.hidden_dim;
+    std::vector<float> tmpW1(size_t(cfg.n_layers) * w1_layer);
+    std::vector<float> tmpW2(size_t(cfg.n_layers) * w2_layer);
+    std::vector<float> tmpW3(size_t(cfg.n_layers) * w1_layer);
+    mf.read(reinterpret_cast<char*>(tmpW1.data()), tmpW1.size() * 4);
+    mf.read(reinterpret_cast<char*>(tmpW2.data()), tmpW2.size() * 4);
+    mf.read(reinterpret_cast<char*>(tmpW3.data()), tmpW3.size() * 4);
+
+    mf.read(reinterpret_cast<char*>(hw.rms_final_weight.data()), hw.rms_final_weight.size() * 4);
+    mf.seekg(size_t(cfg.seq_len) * head_size * sizeof(float), std::ios::cur);
+
     std::vector<float> bigW;
     XdrWeightOffsets off{};
-    auto append_weights = [&](size_t count) -> uint32_t {
-        uint32_t byteOff = uint32_t(bigW.size() * sizeof(float));
-        size_t start = bigW.size();
-        bigW.resize(start + count);
-        mf.read(reinterpret_cast<char*>(bigW.data() + start), count * sizeof(float));
-        return byteOff;
-    };
 
-    off.wq = append_weights(size_t(cfg.n_layers) * cfg.dim * cfg.dim);
-    off.wk = append_weights(size_t(cfg.n_layers) * cfg.dim * kv_dim);
-    off.wv = append_weights(size_t(cfg.n_layers) * cfg.dim * kv_dim);
-    off.wo = append_weights(size_t(cfg.n_layers) * cfg.dim * cfg.dim);
-    mf.read(reinterpret_cast<char*>(hw.rms_ffn_weight.data()), hw.rms_ffn_weight.size() * 4);
-    off.w1 = append_weights(size_t(cfg.n_layers) * cfg.hidden_dim * cfg.dim);
-    off.w2 = append_weights(size_t(cfg.n_layers) * cfg.dim * cfg.hidden_dim);
-    off.w3 = append_weights(size_t(cfg.n_layers) * cfg.hidden_dim * cfg.dim);
-    mf.read(reinterpret_cast<char*>(hw.rms_final_weight.data()), hw.rms_final_weight.size() * 4);
+    off.wq = uint32_t(bigW.size() * sizeof(float));
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        bigW.insert(bigW.end(), tmpWq.begin() + l * wq_layer, tmpWq.begin() + (l + 1) * wq_layer);
+        bigW.insert(bigW.end(), tmpWk.begin() + l * wk_layer, tmpWk.begin() + (l + 1) * wk_layer);
+        bigW.insert(bigW.end(), tmpWv.begin() + l * wk_layer, tmpWv.begin() + (l + 1) * wk_layer);
+    }
+    off.wo = uint32_t(bigW.size() * sizeof(float));
+    bigW.insert(bigW.end(), tmpWo.begin(), tmpWo.end());
 
-    mf.seekg(size_t(cfg.seq_len) * head_size * sizeof(float), std::ios::cur);
+    off.w1 = uint32_t(bigW.size() * sizeof(float));
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        bigW.insert(bigW.end(), tmpW1.begin() + l * w1_layer, tmpW1.begin() + (l + 1) * w1_layer);
+        bigW.insert(bigW.end(), tmpW3.begin() + l * w1_layer, tmpW3.begin() + (l + 1) * w1_layer);
+    }
+    off.w2 = uint32_t(bigW.size() * sizeof(float));
+    bigW.insert(bigW.end(), tmpW2.begin(), tmpW2.end());
 
     if (shared_weights) {
         off.wcls = uint32_t(bigW.size() * sizeof(float));
         bigW.insert(bigW.end(), hw.token_embedding_table.begin(), hw.token_embedding_table.end());
     } else {
-        off.wcls = append_weights(size_t(cfg.vocab_size) * cfg.dim);
+        off.wcls = uint32_t(bigW.size() * sizeof(float));
+        size_t start = bigW.size();
+        bigW.resize(start + size_t(cfg.vocab_size) * cfg.dim);
+        mf.read(reinterpret_cast<char*>(bigW.data() + start), size_t(cfg.vocab_size) * cfg.dim * 4);
     }
 
     Tokenizer tok;
@@ -414,18 +442,22 @@ int main() {
     }
 
     SpuMatmulPool pool(dev);
-    uint32_t maxDim = uint32_t(std::max({cfg.dim, cfg.hidden_dim, cfg.vocab_size}));
+    uint32_t maxDim = uint32_t(std::max({cfg.dim + 2 * kv_dim, 2 * cfg.hidden_dim, cfg.vocab_size}));
     if (!pool.init(elfPath, bigW, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE matmul pool\n");
         return 1;
     }
-    std::printf("Loaded %.2f MB weights into XDR DRAM across 4 SPEs.\n",
+    std::printf("Loaded %.2f MB weights into XDR DRAM across 4 SPEs (fused QKV + FFN).\n",
                 double(bigW.size() * 4) / (1024.0 * 1024.0));
 
-    std::vector<float> x(cfg.dim), xb(cfg.dim), xb2(cfg.dim), hb(cfg.hidden_dim), hb2(cfg.hidden_dim);
-    std::vector<float> q(cfg.dim), att(cfg.n_heads * cfg.seq_len), logits(cfg.vocab_size);
+    std::vector<float> x(cfg.dim), xb(cfg.dim), xb2(cfg.dim);
+    std::vector<float> qkv(cfg.dim + 2 * kv_dim), hb13(2 * cfg.hidden_dim);
+    std::vector<float> att(cfg.n_heads * cfg.seq_len), logits(cfg.vocab_size);
     std::vector<float> key_cache(size_t(cfg.n_layers) * cfg.seq_len * kv_dim);
     std::vector<float> value_cache(size_t(cfg.n_layers) * cfg.seq_len * kv_dim);
+
+    uint32_t qkv_stride_bytes = uint32_t((wq_layer + 2 * wk_layer) * sizeof(float));
+    uint32_t w13_stride_bytes = uint32_t((2 * w1_layer) * sizeof(float));
 
     auto forward = [&](int token, int pos) -> float* {
         std::memcpy(x.data(), hw.token_embedding_table.data() + size_t(token) * cfg.dim, cfg.dim * sizeof(float));
@@ -438,9 +470,12 @@ int main() {
             float* k = key_cache.data() + loff + size_t(pos) * kv_dim;
             float* v = value_cache.data() + loff + size_t(pos) * kv_dim;
 
-            pool.matmul(q.data(), off.wq + uint32_t(l) * cfg.dim * cfg.dim * 4, xb.data(), cfg.dim, cfg.dim);
-            pool.matmul(k,        off.wk + uint32_t(l) * cfg.dim * kv_dim * 4,  xb.data(), cfg.dim, kv_dim);
-            pool.matmul(v,        off.wv + uint32_t(l) * cfg.dim * kv_dim * 4,  xb.data(), cfg.dim, kv_dim);
+            // 1 fused matmul for Q, K, and V
+            pool.matmul(qkv.data(), off.wq + uint32_t(l) * qkv_stride_bytes,
+                        xb.data(), cfg.dim, cfg.dim + 2 * kv_dim);
+            float* q = qkv.data();
+            std::memcpy(k, qkv.data() + cfg.dim,          kv_dim * sizeof(float));
+            std::memcpy(v, qkv.data() + cfg.dim + kv_dim, kv_dim * sizeof(float));
 
             for (int i = 0; i < cfg.dim; i += 2) {
                 int head_dim = i % head_size;
@@ -450,7 +485,7 @@ int main() {
                 float fci = std::sin(val);
                 int rotn = (i < kv_dim) ? 2 : 1;
                 for (int vec = 0; vec < rotn; ++vec) {
-                    float* vptr = (vec == 0) ? q.data() : k;
+                    float* vptr = (vec == 0) ? q : k;
                     float v0 = vptr[i], v1 = vptr[i + 1];
                     vptr[i]     = v0 * fcr - v1 * fci;
                     vptr[i + 1] = v0 * fci + v1 * fcr;
@@ -458,7 +493,7 @@ int main() {
             }
 
             for (int h = 0; h < cfg.n_heads; ++h) {
-                float* qh = q.data() + h * head_size;
+                float* qh = q + h * head_size;
                 float* atth = att.data() + h * cfg.seq_len;
                 for (int t = 0; t <= pos; ++t) {
                     const float* kh = key_cache.data() + loff + size_t(t) * kv_dim + (h / kv_mul) * head_size;
@@ -479,17 +514,20 @@ int main() {
             pool.matmul(xb2.data(), off.wo + uint32_t(l) * cfg.dim * cfg.dim * 4, xb.data(), cfg.dim, cfg.dim);
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb2[i];
 
+            // 1 fused matmul for W1 and W3 (SwiGLU gate & up projections)
             rmsnorm(xb.data(), x.data(), hw.rms_ffn_weight.data() + size_t(l) * cfg.dim, cfg.dim);
-            pool.matmul(hb.data(),  off.w1 + uint32_t(l) * cfg.hidden_dim * cfg.dim * 4, xb.data(), cfg.dim, cfg.hidden_dim);
-            pool.matmul(hb2.data(), off.w3 + uint32_t(l) * cfg.hidden_dim * cfg.dim * 4, xb.data(), cfg.dim, cfg.hidden_dim);
+            pool.matmul(hb13.data(), off.w1 + uint32_t(l) * w13_stride_bytes,
+                        xb.data(), cfg.dim, 2 * cfg.hidden_dim);
 
+            float* hb  = hb13.data();
+            float* hb2 = hb13.data() + cfg.hidden_dim;
             for (int i = 0; i < cfg.hidden_dim; ++i) {
                 float val = hb[i];
                 val *= (1.0f / (1.0f + std::exp(-val)));
                 hb[i] = val * hb2[i];
             }
 
-            pool.matmul(xb.data(), off.w2 + uint32_t(l) * cfg.dim * cfg.hidden_dim * 4, hb.data(), cfg.hidden_dim, cfg.dim);
+            pool.matmul(xb.data(), off.w2 + uint32_t(l) * cfg.dim * cfg.hidden_dim * 4, hb, cfg.hidden_dim, cfg.dim);
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb[i];
         }
 
