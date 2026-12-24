@@ -66,32 +66,31 @@ static double now_ms() {
 }
 
 // ============================================================================
-// PART 2: Persistent 4-SPE Matrix-Vector Multiplication Pool (XDR DRAM)
+// PART 2: Persistent 4-SPE Matrix-Vector Multiplication Pool (Single-XFER Job)
 // ============================================================================
 class SpuMatmulPool {
 public:
     static constexpr int NUM_SPE = 4;
+    static constexpr uint32_t CTRL_BYTES = NUM_SPE * 128; // 512 bytes
     Device& dev;
-    XdrBuffer prog{}, xdrW{}, xdrX{}, xdrY{}, xdrCtrl{}, xdrStat{};
+    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{};
     uint32_t threads[NUM_SPE]{};
-    uint8_t* dmaX    = nullptr;
+    uint8_t* dmaJob  = nullptr;
     uint8_t* dmaY    = nullptr;
-    uint8_t* dmaCtrl = nullptr;
     uint8_t* dmaStat = nullptr;
-    uint32_t seq     = 0;
+    uint32_t seq        = 0;
+    uint32_t maxInBytes = 0;
 
     explicit SpuMatmulPool(Device& d) : dev(d) {}
 
     ~SpuMatmulPool() {
         shutdown();
-        if (dmaX)    _aligned_free(dmaX);
+        if (dmaJob)  _aligned_free(dmaJob);
         if (dmaY)    _aligned_free(dmaY);
-        if (dmaCtrl) _aligned_free(dmaCtrl);
         if (dmaStat) _aligned_free(dmaStat);
         dev.free_xdr(xdrStat);
-        dev.free_xdr(xdrCtrl);
         dev.free_xdr(xdrY);
-        dev.free_xdr(xdrX);
+        dev.free_xdr(xdrJob);
         dev.free_xdr(xdrW);
         dev.free_xdr(prog);
     }
@@ -101,41 +100,25 @@ public:
         constexpr uint32_t rwMap  = SP3_MAP_READ | SP3_MAP_WRITE;
 
         std::ifstream ef(elfPath, std::ios::binary);
-        if (!ef) {
-            std::printf("Cannot open ELF: %s\n", elfPath);
-            return false;
-        }
+        if (!ef) return false;
         std::vector<uint8_t> elf((std::istreambuf_iterator<char>(ef)), std::istreambuf_iterator<char>());
 
-        int rc = dev.alloc_xdr(uint32_t(elf.size()),
-                               SP3_SPE_MAPPED(SP3_R) | SP3_HOST(SP3_R | SP3_W | SP3_X),
-                               SP3_MAP_READ, prog);
-        if (rc != 0) {
-            std::printf("alloc_xdr(prog) failed -> rc=%d\n", rc);
-            return false;
-        }
-
+        if (dev.alloc_xdr(uint32_t(elf.size()),
+                          SP3_SPE_MAPPED(SP3_R) | SP3_HOST(SP3_R | SP3_W | SP3_X),
+                          SP3_MAP_READ, prog) != 0) return false;
         void* elfDma = _aligned_malloc(prog.size, XFER_ALIGN);
         std::memset(elfDma, 0, prog.size);
         std::memcpy(elfDma, elf.data(), elf.size());
-        rc = dev.xfer(prog.mem, 0, elfDma, prog.size, true);
+        int rc = dev.xfer(prog.mem, 0, elfDma, prog.size, true);
         _aligned_free(elfDma);
-        if (rc != 0) {
-            std::printf("xfer(prog) failed -> rc=%d\n", rc);
-            return false;
-        }
+        if (rc != 0) return false;
 
-        rc = dev.alloc_xdr(uint32_t(bigW.size() * sizeof(float)), rwAttr, rwMap, xdrW);
-        if (rc != 0) {
-            std::printf("alloc_xdr(bigW=%zu bytes) failed -> rc=%d\n", bigW.size() * 4, rc);
-            return false;
-        }
-        if (dev.alloc_xdr(maxInDim * sizeof(float),  rwAttr, rwMap, xdrX) != 0) return false;
+        if (dev.alloc_xdr(uint32_t(bigW.size() * sizeof(float)), rwAttr, rwMap, xdrW) != 0) return false;
+        maxInBytes = (maxInDim * sizeof(float) + 127u) & ~127u;
+        if (dev.alloc_xdr(maxInBytes + CTRL_BYTES, rwAttr, rwMap, xdrJob) != 0) return false;
         if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return false;
-        if (dev.alloc_xdr(NUM_SPE * 128,             rwAttr, rwMap, xdrCtrl) != 0) return false;
-        if (dev.alloc_xdr(NUM_SPE * 128,             rwAttr, rwMap, xdrStat) != 0) return false;
+        if (dev.alloc_xdr(NUM_SPE * 128, rwAttr, rwMap, xdrStat) != 0) return false;
 
-        // Upload byte-swapped weights to XDR DRAM in 1 MB chunks
         void* dmaW = _aligned_malloc(xdrW.size, XFER_ALIGN);
         std::memset(dmaW, 0, xdrW.size);
         for (size_t i = 0; i < bigW.size(); ++i) {
@@ -144,25 +127,21 @@ public:
         constexpr uint32_t CHUNK = 1024u * 1024u;
         for (uint32_t off = 0; off < xdrW.size; off += CHUNK) {
             uint32_t len = std::min(CHUNK, xdrW.size - off);
-            rc = dev.xfer(xdrW.mem, off, static_cast<uint8_t*>(dmaW) + off, len, true);
-            if (rc != 0) {
-                std::printf("xfer(bigW off=%u, len=%u) failed -> rc=%d\n", off, len, rc);
+            if (dev.xfer(xdrW.mem, off, static_cast<uint8_t*>(dmaW) + off, len, true) != 0) {
                 _aligned_free(dmaW);
                 return false;
             }
         }
         _aligned_free(dmaW);
 
-        dmaX    = static_cast<uint8_t*>(_aligned_malloc(xdrX.size, XFER_ALIGN));
+        dmaJob  = static_cast<uint8_t*>(_aligned_malloc(xdrJob.size, XFER_ALIGN));
         dmaY    = static_cast<uint8_t*>(_aligned_malloc(xdrY.size, XFER_ALIGN));
-        dmaCtrl = static_cast<uint8_t*>(_aligned_malloc(xdrCtrl.size, XFER_ALIGN));
         dmaStat = static_cast<uint8_t*>(_aligned_malloc(xdrStat.size, XFER_ALIGN));
-        std::memset(dmaCtrl, 0, xdrCtrl.size);
+        std::memset(dmaJob,  0, xdrJob.size);
         std::memset(dmaStat, 0, xdrStat.size);
-        dev.xfer(xdrCtrl.mem, 0, dmaCtrl, xdrCtrl.size, true);
+        dev.xfer(xdrJob.mem,  0, dmaJob,  xdrJob.size,  true);
         dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, true);
 
-        // Launch 4 persistent SPE worker threads
         for (int i = 0; i < NUM_SPE; ++i) {
             SpursCmd tCreate{};
             tCreate.op  = SP3_THREAD_CREATE;
@@ -182,7 +161,7 @@ public:
             put_be32(tRun.data + 0x04, 0);
             put_be32(tRun.data + 0x08, 0xFFFFFFFFu);
             put_be32(tRun.data + 0x1c, 0x30);
-            put_be32(tRun.data + 0x24, xdrCtrl.ea + i * 128);
+            put_be32(tRun.data + 0x24, xdrJob.ea + maxInBytes + i * 128);
             put_be32(tRun.data + 0x28, xdrStat.ea + i * 128);
             put_be32(tRun.data + 0x2c, uint32_t(i));
             if (dev.cmd(tRun) != 0) return false;
@@ -191,26 +170,27 @@ public:
     }
 
     void matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
-        uint32_t xBytes = n * sizeof(float);
-        uint32_t yBytes = d * sizeof(float);
+        uint32_t xBytes        = n * sizeof(float);
+        uint32_t xBytesAligned = (xBytes + 127u) & ~127u;
+        uint32_t yBytes        = d * sizeof(float);
+        uint32_t xOff          = maxInBytes - xBytesAligned;
 
-        for (uint32_t i = 0; i < n; ++i) put_be32(dmaX + i * 4, f2be(x[i]));
-        dev.xfer(xdrX.mem, 0, dmaX, xBytes, true);
+        for (uint32_t i = 0; i < n; ++i) put_be32(dmaJob + xOff + i * 4, f2be(x[i]));
 
         ++seq;
         uint32_t rowsPerSpe = d / NUM_SPE;
         for (int i = 0; i < NUM_SPE; ++i) {
-            uint8_t* slot = dmaCtrl + i * 128;
+            uint8_t* slot = dmaJob + maxInBytes + i * 128;
             put_be32(slot + 0,  seq);
             put_be32(slot + 4,  1u);
             put_be32(slot + 8,  xdrW.ea + wByteOffset);
-            put_be32(slot + 12, xdrX.ea);
+            put_be32(slot + 12, xdrJob.ea + xOff);
             put_be32(slot + 16, xdrY.ea);
             put_be32(slot + 20, n);
             put_be32(slot + 24, uint32_t(i) * rowsPerSpe);
             put_be32(slot + 28, rowsPerSpe);
         }
-        dev.xfer(xdrCtrl.mem, 0, dmaCtrl, xdrCtrl.size, true);
+        dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
 
         while (true) {
             dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
@@ -232,11 +212,11 @@ public:
         if (!threads[0]) return;
         ++seq;
         for (int i = 0; i < NUM_SPE; ++i) {
-            uint8_t* slot = dmaCtrl + i * 128;
+            uint8_t* slot = dmaJob + maxInBytes + i * 128;
             put_be32(slot + 0, seq);
             put_be32(slot + 4, 2u);
         }
-        dev.xfer(xdrCtrl.mem, 0, dmaCtrl, xdrCtrl.size, true);
+        dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
         for (int i = 0; i < NUM_SPE; ++i) {
             SpursCmd tWait{};
             tWait.op  = SP3_THREAD_WAIT;
@@ -248,6 +228,7 @@ public:
         }
     }
 };
+
 
 // ============================================================================
 // PART 3: SentencePiece BPE Tokenizer & 1D Vector Math (RMSNorm / Softmax)
