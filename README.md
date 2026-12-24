@@ -1,3 +1,5 @@
+README.md
+
 
 
 pxvc1100-win32
@@ -6,7 +8,7 @@ pxvc1100-win32
 
 Open-source Windows x64 userspace runtime and LLM inference engine for the Leadtek WinFast PxVC1100 PCIe accelerator (Toshiba SpursEngine SE1000 — 4× Cell Synergistic Processing Elements @ 1.5 GHz + 128 MB XDR DRAM).
 
-This project bypasses legacy 2008 video-transcoding SDKs to communicate directly with the signed PxVC1100.sys WDF kernel driver via dynamic PnP SetupAPI device discovery, boot the onboard Toshiba MeP SP3 control runtime, manage 128-byte aligned XDR DRAM DMA transfers, and execute arbitrary Cell SPU SIMD binaries across all 4 SPEs concurrently on modern Windows 10/11 x64—including a native GGUF v2/v3 loader (pxvc\_gguf.exe) and an OpenAI-compatible REST HTTP server (pxvc\_server.exe).
+This project bypasses legacy 2008 video-transcoding SDKs to communicate directly with the signed PxVC1100.sys WDF kernel driver via dynamic PnP SetupAPI device discovery, boot the onboard Toshiba MeP SP3 control runtime, manage 128-byte aligned XDR DRAM DMA transfers, and execute arbitrary Cell SPU SIMD binaries across all 4 SPEs concurrently on modern Windows 10/11 x64—including a native GGUF v2/v3 loader (pxvc\_gguf.exe) and a unified Ollama + OpenAI REST HTTP server (pxvc\_server.exe).
 
 
 
@@ -208,11 +210,11 @@ CLI Options (pxvc\_llama.exe)
 
 
 
-OpenAI-Compatible Local Server (pxvc\_server.exe)
+Unified Ollama + OpenAI Local Server (pxvc\_server.exe)
 
 
 
-pxvc\_server.exe exposes a zero-dependency WinSock2 REST server on http://127.0.0.1:1236/v1 while keeping all 4 Cell SPEs and model weights hot in XDR DRAM across requests.
+pxvc\_server.exe loads either .gguf or .bin models into XDR DRAM and exposes both native Ollama REST endpoints (/api/tags, /api/version, /api/show, /api/generate, /api/chat) and OpenAI-compatible endpoints (/v1/models, /v1/completions, /v1/chat/completions) on http://127.0.0.1:11434.
 
 
 
@@ -222,57 +224,59 @@ pxvc\_server.exe exposes a zero-dependency WinSock2 REST server on http://127.0.
 
 powershell
 
-\# Build server binary (links SetupAPI + WinSock2)
+\# Build unified server binary (links SetupAPI + WinSock2)
 
 C:\\msys64\\ucrt64\\bin\\g++.exe -O2 -std=c++20 -Iinclude src\\pxvc\_server.cpp -o pxvc\_server.exe -lsetupapi -lws2\_32
 
 
 
-\# Start server on port 1236 with stories42M (Q8\_0) or stories110M (Q4\_0)
+\# Start server on default Ollama port 11434 with a .gguf or .bin model
 
-.\\pxvc\_server.exe --q8 -m models\\stories42M.bin -p 1236
+.\\pxvc\_server.exe --q4 -m models\\SmolLM-135M-Q4\_0.gguf -p 11434
 
-Use code with caution.
+\# Or with stories110M.bin:
 
-
-
-2\. Query via curl or PowerShell
-
-
-
-• List loaded models (GET /v1/models):bash
-
-curl -s http://127.0.0.1:1236/v1/models
-
-Use code with caution.
-
-• Chat completion (POST /v1/chat/completions):bash
-
-curl -s http://127.0.0.1:1236/v1/chat/completions \\
-
-&#x20; -H "Content-Type: application/json" \\
-
-&#x20; -d '{"model":"pxvc1100-spursengine","messages":\[{"role":"user","content":"Once upon a time"}],"max\_tokens":64,"temperature":0.0}'
-
-Use code with caution.
-
-• PowerShell Invoke-RestMethod:powershell
-
-Invoke-RestMethod -Uri "http://127.0.0.1:1236/v1/chat/completions" `
-
-&#x20; -Method Post -ContentType "application/json" `
-
-&#x20; -Body '{"model":"pxvc1100-spursengine","messages":\[{"role":"user","content":"Once upon a time"}],"max\_tokens":64,"temperature":0.0}' | ConvertTo-Json -Depth 5
+\# .\\pxvc\_server.exe --q4 -m models\\stories110M.bin -p 11434
 
 Use code with caution.
 
 
 
-3\. Connect Open WebUI / Continue / OpenAI Python SDK
+2\. Query via Native Ollama API (http://127.0.0.1:11434/api/\*)
 
 
 
-• Open WebUI: Go to Settings -> Connections -> OpenAI API, add http://127.0.0.1:1236/v1 with any placeholder key (e.g., spursengine), and select pxvc1100-spursengine.
+• List loaded models (GET /api/tags):bash
+
+curl -s http://127.0.0.1:11434/api/tags
+
+Use code with caution.
+
+• Text completion (POST /api/generate):bash
+
+curl -s http://127.0.0.1:11434/api/generate \\
+
+&#x20; -d '{"model":"SmolLM-135M-Q4\_0.gguf","prompt":"Once upon a time","stream":false}'
+
+Use code with caution.
+
+• Chat completion (POST /api/chat):bash
+
+curl -s http://127.0.0.1:11434/api/chat \\
+
+&#x20; -d '{"model":"SmolLM-135M-Q4\_0.gguf","messages":\[{"role":"user","content":"Once upon a time"}],"stream":false}'
+
+Use code with caution.
+
+
+
+3\. Connect Open WebUI, Continue, or OpenAI Python SDK
+
+
+
+• Open WebUI (Ollama mode): Open WebUI connects automatically to http://127.0.0.1:11434 out of the box and discovers SmolLM-135M-Q4\_0.gguf (or stories110M.bin) via /api/tags.
+
+• Open WebUI / Zoo Code / Continue (OpenAI mode): Add http://127.0.0.1:11434/v1 with any placeholder key (e.g., spursengine).
 
 • Python openai SDK:python
 
@@ -280,11 +284,11 @@ from openai import OpenAI
 
 
 
-client = OpenAI(base\_url="http://127.0.0.1:1236/v1", api\_key="spursengine")
+client = OpenAI(base\_url="http://127.0.0.1:11434/v1", api\_key="spursengine")
 
 resp = client.chat.completions.create(
 
-&#x20;   model="pxvc1100-spursengine",
+&#x20;   model="SmolLM-135M-Q4\_0.gguf",
 
 &#x20;   messages=\[{"role": "user", "content": "Once upon a time"}],
 
@@ -308,7 +312,7 @@ Hardware Power Management \& Cold-Boot Notes
 
 &#x09;• On a cold power-on from AC/wall power, the 2008 Toshiba PCIe-to-MeP bridge and XDR DRAM PLL finish initializing slightly after modern UEFI BIOS PCIe enumeration, so the card may not appear on the first cold boot.
 
-&#x09;• Performing one warm Windows Restart (without cutting power) keeps standby rails alive and enumerates VEN\_102F\&DEV\_01BA reliably. Disabling Fast Boot and adding a 1–2 second POST delay in UEFI BIOS can also help on cold boots.
+• Performing one warm Windows Restart (without cutting power) keeps standby rails alive and enumerates VEN\_102F\&DEV\_01BA reliably. Disabling Fast Boot and adding a 1–2 second POST delay in UEFI BIOS can also help on cold boots.
 
 2\. Preventing KMDF D3 Idle Drop (CM\_PROB\_PHANTOM):
 
@@ -339,14 +343,4 @@ Acknowledgments
 • llama2.c by Andrej Karpathy — Clean transformer reference architecture and TinyStories checkpoints.
 
 • ggml / llama.cpp by Georgi Gerganov — GGUF v2/v3 specification and Q4\_0/Q8\_0 block quantization formats.
-
-Save README.md into C:\\SpursEngine\\Projects\\pxvc1100-win32\\README.md, then commit and push it to GitHub:
-
-powershell
-
-git -C C:\\SpursEngine\\Projects\\pxvc1100-win32 add README.md; git -C C:\\SpursEngine\\Projects\\pxvc1100-win32 commit -m "Document pxvc\_gguf.exe native GGUF loader and SmolLM-135M benchmark in README"; git -C C:\\SpursEngine\\Projects\\pxvc1100-win32 push origin main
-
-Use code with caution.
-
-Let me know once README.md is pushed or if you'd like to generate a fresh Takeover Protocol or add GGUF support to pxvc\_server.exe!
 
