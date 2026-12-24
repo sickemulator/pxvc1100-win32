@@ -2,9 +2,9 @@ pxvc1100-win32
 
 
 
-Open-source Windows x64 userspace runtime and compute workloads for the Leadtek WinFast PxVC1100 PCIe accelerator (Toshiba SpursEngine SE1000 — 4× Cell Synergistic Processing Elements @ 1.5 GHz + 128 MB XDR DRAM).
+Open-source Windows x64 userspace runtime and LLM inference engine for the Leadtek WinFast PxVC1100 PCIe accelerator (Toshiba SpursEngine SE1000 — 4× Cell Synergistic Processing Elements @ 1.5 GHz + 128 MB XDR DRAM).
 
-This project bypasses legacy 2008 video-transcoding SDKs to talk directly to the signed PxVC1100.sys WDF kernel driver, boot the onboard Toshiba MeP SP3 control runtime, manage 128-byte aligned XDR DRAM DMA transfers, and execute arbitrary Cell SPU SIMD binaries across all 4 SPEs concurrently on modern Windows 10/11 x64.
+This project bypasses legacy 2008 video-transcoding SDKs to communicate directly with the signed PxVC1100.sys WDF kernel driver, boot the onboard Toshiba MeP SP3 control runtime, manage 128-byte aligned XDR DRAM DMA transfers, and execute arbitrary Cell SPU SIMD binaries across all 4 SPEs concurrently on modern Windows 10/11 x64—including an OpenAI-compatible REST HTTP server (pxvc\_server.exe).
 
 
 
@@ -58,7 +58,7 @@ stories110M
 
 
 
-Llama2 Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)Export to Sheets
+Export to Sheets
 
 
 
@@ -124,13 +124,13 @@ Use code with caution.
 
 
 
-2\. Compile \& Run Host Binaries (PowerShell)
+2\. Build \& Run CLI Inference (pxvc\_llama.exe)
 
 
 
 powershell
 
-\# Build Llama2 4-SPE engine
+\# Build Llama2 4-SPE CLI binary
 
 C:\\msys64\\ucrt64\\bin\\g++.exe -O2 -std=c++20 -Iinclude src\\pxvc\_llama.cpp -o pxvc\_llama.exe
 
@@ -178,41 +178,5 @@ CLI Options (pxvc\_llama.exe)
 
 
 
-Hardware Power Management \& Cold-Boot Notes
-
-
-
-1\. Cold-Boot Warm-Restart Tip:
-
-&#x09;• On a cold power-on from AC/wall power, the 2008 Toshiba PCIe-to-MeP bridge and XDR DRAM PLL finish initializing slightly after modern UEFI BIOS PCIe enumeration, so the card may not appear on the first cold boot.
-
-&#x09;• Performing one warm Windows Restart (without cutting power) keeps standby rails alive and enumerates VEN\_102F\&DEV\_01BA reliably. Disabling Fast Boot and adding a 1–2 second POST delay in UEFI BIOS can also help on cold boots.
-
-2\. Preventing KMDF D3 Idle Drop (CM\_PROB\_PHANTOM):
-
-&#x09;• The PCIe bridge reports PCI S0 wakeup supported = false. By default, PxVC1100.sys enters D3 after 120 seconds of inactivity (d3\_delay=120000 ms), from which it cannot wake without a reboot.
-
-&#x09;• Disable KMDF S0 idle power-down on the PxVC1100 device instance (Administrator PowerShell) and reboot once:powershell
-
-$dev = Get-PnpDevice -PresentOnly | Where-Object { $\_.InstanceId -like "\*VEN\_102F\&DEV\_01BA\*" }
-
-$wdfPath = "HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\$($dev.InstanceId)\\Device Parameters\\WDF"
-
-New-Item -Path $wdfPath -Force | Out-Null
-
-New-ItemProperty -Path $wdfPath -Name "IdleInWorkingState" -PropertyType DWord -Value 0 -Force
-
-Use code with caution.
-
-&#x09;• Keep Windows Sleep and PCI Express -> Link State Power Management disabled during active sessions.
-
-
-
-Acknowledgments
-
-
-
-• spursengine-linux by René Rebe — SP3 protocol reverse-engineering, XDR memory mapping flags, and firmware boot insights.
-
-• llama2.c by Andrej Karpathy — Clean transformer reference architecture and TinyStories checkpoints.
+OpenAI-Compatible Local Server (
 
