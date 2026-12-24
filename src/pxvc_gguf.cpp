@@ -362,7 +362,6 @@ struct GgufConfig {
     int bos_id = 1, eos_id = 2;
     float rope_freq_base = 10000.0f;
     float rms_eps = 1e-5f;
-    bool rope_neox = true; // GGUF Llama/SmolLM models default to split-half (NeoX) RoPE
 };
 
 struct GgufTokenizer {
@@ -383,36 +382,47 @@ struct GgufTokenizer {
 
     std::vector<int> encode(const std::string& text, int bos_id) const {
         std::vector<int> tokens;
-        if (bos_id >= 0 && bos_id != 1) tokens.push_back(bos_id);
-        // SentencePiece uses "\xE2\x96\x81" (U+2581) for leading spaces; GPT2/BPE uses "\xC4\xA0" (Ġ)
+        bool hasChatTags = (text.find("<|") != std::string::npos);
+        if (!hasChatTags && bos_id >= 0 && bos_id != 1) tokens.push_back(bos_id);
+
         bool usesSp = (find_tok("\xE2\x96\x81") != -1);
-        std::string norm;
-        for (size_t i = 0; i < text.size(); ++i) {
-            if (text[i] == ' ') norm += usesSp ? "\xE2\x96\x81" : "\xC4\xA0";
-            else norm.push_back(text[i]);
-        }
-        for (size_t i = 0; i < norm.size(); ) {
-            size_t len = ((uint8_t(norm[i]) & 0xE0) == 0xC0) ? 2
-                       : ((uint8_t(norm[i]) & 0xF0) == 0xE0) ? 3
-                       : ((uint8_t(norm[i]) & 0xF8) == 0xF0) ? 4 : 1;
-            if (i + len > norm.size()) len = 1;
-            int id = find_tok(norm.substr(i, len));
-            if (id != -1) tokens.push_back(id);
-            i += len;
-        }
-        while (tokens.size() >= 2) {
-            float best_score = -1e10f;
-            int best_id = -1, best_idx = -1;
-            for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-                int id = find_tok(vocab[tokens[i]] + vocab[tokens[i + 1]]);
-                if (id != -1) {
-                    float sc = (id < int(scores.size())) ? scores[id] : -float(id);
-                    if (sc > best_score) { best_score = sc; best_id = id; best_idx = int(i); }
+        size_t cur = 0;
+        while (cur < text.size()) {
+            size_t tagStart = text.find("<|", cur);
+            size_t tagEnd   = (tagStart != std::string::npos) ? text.find("|>", tagStart + 2) : std::string::npos;
+            std::string chunk = (tagStart != std::string::npos && tagEnd != std::string::npos)
+                              ? text.substr(cur, tagStart - cur) : text.substr(cur);
+            if (!chunk.empty()) {
+                std::string norm;
+	        if (usesSp) norm += "\xE2\x96\x81";
+                for (char c : chunk) norm += (c == ' ') ? (usesSp ? "\xE2\x96\x81" : "\xC4\xA0") : std::string(1, c);
+                std::vector<int> sub;
+                for (size_t i = 0; i < norm.size(); ) {
+                    size_t len = ((uint8_t(norm[i]) & 0xE0) == 0xC0) ? 2 : ((uint8_t(norm[i]) & 0xF0) == 0xE0) ? 3
+                               : ((uint8_t(norm[i]) & 0xF8) == 0xF0) ? 4 : 1;
+                    if (i + len > norm.size()) len = 1;
+                    int id = find_tok(norm.substr(i, len)); if (id != -1) sub.push_back(id);
+                    i += len;
                 }
+                while (sub.size() >= 2) {
+                    float best_sc = -1e10f; int best_id = -1, best_idx = -1;
+                    for (size_t i = 0; i + 1 < sub.size(); ++i) {
+                        int id = find_tok(vocab[sub[i]] + vocab[sub[i + 1]]);
+                        if (id != -1) {
+                            float sc = (id < int(scores.size())) ? scores[id] : -float(id);
+                            if (sc > best_sc) { best_sc = sc; best_id = id; best_idx = int(i); }
+                        }
+                    }
+                    if (best_idx == -1) break;
+                    sub[best_idx] = best_id; sub.erase(sub.begin() + best_idx + 1);
+                }
+                tokens.insert(tokens.end(), sub.begin(), sub.end());
             }
-            if (best_idx == -1) break;
-            tokens[best_idx] = best_id;
-            tokens.erase(tokens.begin() + best_idx + 1);
+            if (tagStart != std::string::npos && tagEnd != std::string::npos) {
+                int spId = find_tok(text.substr(tagStart, tagEnd + 2 - tagStart));
+                if (spId != -1) tokens.push_back(spId);
+                cur = tagEnd + 2;
+            } else break;
         }
         return tokens;
     }
@@ -420,14 +430,13 @@ struct GgufTokenizer {
     std::string decode(int id) const {
         if (id < 0 || id >= int(vocab.size())) return "";
         std::string s = vocab[id];
-        // Replace U+2581 (\xE2\x96\x81) and GPT-2 Ġ (\xC4\xA0) with ASCII space, Ċ (\xC4\x8A) with newline
-        auto replace_all = [&](const std::string& from, const std::string& to) {
+        auto rep = [&](const std::string& a, const std::string& b) {
             size_t p = 0;
-            while ((p = s.find(from, p)) != std::string::npos) { s.replace(p, from.size(), to); p += to.size(); }
+            while ((p = s.find(a, p)) != std::string::npos) { s.replace(p, a.size(), b); p += b.size(); }
         };
-        replace_all("\xE2\x96\x81", " ");
-        replace_all("\xC4\xA0", " ");
-        replace_all("\xC4\x8A", "\n");
+        rep("\xE2\x96\x81", " ");
+        rep("\xC4\xA0", " ");
+        rep("\xC4\x8A", "\n");
         if (s.size() == 6 && s.rfind("<0x", 0) == 0) {
             unsigned int bv = 0;
             std::sscanf(s.c_str() + 3, "%02x", &bv);
@@ -725,8 +734,8 @@ int main(int argc, char** argv) {
         int next = (pos + 1 < int(prompt.size())) ? prompt[pos + 1]
                  : int(std::max_element(l, l + cfg.vocab_size) - l);
         pos++;
-        if (next == cfg.eos_id) break;
         if (pos >= int(prompt.size())) {
+            if (next == cfg.eos_id) break;
             std::printf("%s", tok.decode(next).c_str());
             std::fflush(stdout);
         }
