@@ -92,6 +92,35 @@ public:
     uint32_t seq        = 0;
     uint32_t maxInBytes = 0;
     QuantMode qmode     = QuantMode::FP32;
+    double prePollUs = -1.0;  // <0 = auto per-cmd (350us cmd1/3, 1500us cmd4); >=0 = env PXVC_PRE_POLL_US
+    struct CmdStat { uint64_t n = 0, polls = 0; double wait_ms = 0.0, min_ms = 1e9; } cstat[5];
+
+    static void spin_us(double us) {
+        if (us <= 0.0) return;
+        double t0 = now_ms();
+        while ((now_ms() - t0) * 1000.0 < us) {}
+    }
+
+    // Replaces the three duplicated poll loops. idx: 1 = matmul, 3 = ffn, 4 = fused4
+    void wait_done(int idx) {
+        double t0 = now_ms();
+        uint64_t p0 = timing.polls;
+        double delayUs = (prePollUs >= 0.0) ? prePollUs : ((idx == 4) ? 1500.0 : 350.0);
+        spin_us(delayUs);
+        while (true) {
+            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            ++timing.polls;
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i)
+                if (be32(dmaStat + i * 128) != seq) { done = false; break; }
+            if (done) break;
+        }
+        double dt = now_ms() - t0;
+        timing.wait_ms += dt;
+        CmdStat& c = cstat[idx];
+        ++c.n; c.wait_ms += dt; c.polls += timing.polls - p0;
+        c.min_ms = std::min(c.min_ms, dt);
+    }
 
     explicit SpuMatmulPool(Device& d) : dev(d) {}
 
@@ -277,20 +306,7 @@ public:
         dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
         timing.submit_ms += now_ms() - phaseStart;
 
-        phaseStart = now_ms();
-        while (true) {
-            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
-            ++timing.polls;
-            bool done = true;
-            for (int i = 0; i < NUM_SPE; ++i) {
-                if (be32(dmaStat + i * 128) != seq) {
-                    done = false;
-                    break;
-                }
-            }
-            if (done) break;
-        }
-        timing.wait_ms += now_ms() - phaseStart;
+        wait_done(1);
 
         phaseStart = now_ms();
         dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
@@ -342,15 +358,7 @@ public:
         double phaseStart = now_ms();
         dev.xfer(xdrJob.mem, attnOff, dmaJob + attnOff, 2u * xBytesAligned + CTRL_BYTES, true);
         timing.submit_ms += now_ms() - phaseStart;
-        phaseStart = now_ms();
-        while (true) {
-            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
-            ++timing.polls;
-            bool done = true;
-            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
-            if (done) break;
-        }
-        timing.wait_ms += now_ms() - phaseStart;
+        wait_done(4);
         for (int i = 0; i < NUM_SPE; ++i) {
             uint32_t err = be32(dmaStat + i * 128 + 8);
             if (err != 0u) {
@@ -390,15 +398,7 @@ public:
         double phaseStart = now_ms();
         dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
         timing.submit_ms += now_ms() - phaseStart;
-        phaseStart = now_ms();
-        while (true) {
-            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
-            ++timing.polls;
-            bool done = true;
-            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
-            if (done) break;
-        }
-        timing.wait_ms += now_ms() - phaseStart;
+        wait_done(3);
         phaseStart = now_ms();
         dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
         timing.retrieve_ms += now_ms() - phaseStart;
@@ -676,6 +676,7 @@ int main(int argc, char** argv) {
 
     SpuMatmulPool pool(dev);
     pool.qmode = qmode;
+    if (const char* e = std::getenv("PXVC_PRE_POLL_US")) pool.prePollUs = std::atof(e);
     const char* selectedElf = (qmode == SpuMatmulPool::QuantMode::Q4) ? elfQ4
                             : (qmode == SpuMatmulPool::QuantMode::Q8) ? elfQ8
                                                                       : elfFp32;
@@ -846,6 +847,13 @@ int main(int argc, char** argv) {
                 tm.submit_ms, tm.wait_ms, tm.retrieve_ms);
     std::printf("[profile] host+conversion+other: %.3f ms; elapsed: %.3f ms\n",
                 elapsed - card_ms, elapsed);
+    for (int ci : {1, 3, 4}) {
+        const auto& c = pool.cstat[ci];
+        if (!c.n) continue;
+        std::printf("[profile] cmd %d: n=%llu mean wait %.3f ms (min %.3f), polls/call %.2f\n",
+                    ci, (unsigned long long)c.n, c.wait_ms / c.n, c.min_ms,
+                    double(c.polls) / double(c.n));
+    }
     std::printf("\n\n4-SPE SpursEngine achieved tok/s: %.2f (%d tokens in %.1f ms)\n",
                 double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);
     return 0;
