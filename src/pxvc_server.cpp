@@ -629,6 +629,7 @@ int main(int argc, char** argv) {
     int port = 11434;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::Q4;
 
+    UnifiedModel mdl;
     for (int i = 1; i < argc; ++i) {
         std::string flag = argv[i];
         if (flag == "--fp32")     qmode = SpuMatmulPool::QuantMode::FP32;
@@ -650,7 +651,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    UnifiedModel mdl;
     std::vector<uint8_t> bigWBytes;
     if (!mdl.load(modelPath, tokPath, qmode, bigWBytes)) {
         std::printf("Failed to load model: %s\n", modelPath); return 1;
