@@ -14,33 +14,37 @@ Hardware & Architecture Overview
 	• Toshiba MeP Control Core running SP3 runtime (v1.00.00.04 / command protocol 1.5.2.1)
 • Driver Interface: Signed Leadtek/Toshiba x64 WDF driver (PxVC1100.sys, discovered dynamically via GUID_DEVINTERFACE_PXVC1100 {5c637fdc-8f9a-4e7a-9c1e-cb272fc1d2a0})
 
+
 LLM Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)
 
 Transformer weights stay permanently resident inside the PxVC1100's onboard 128 MB XDR DRAM (~12.8 GB/s), eliminating PCIe 1.1 x1 weight streaming during token generation. Models can be loaded either from llama2.c .bin checkpoints (quantized on load to Q8_0 or Q4_0) or directly from GGUF v2/v3 files (Nejtron-1-50M-Instruct, SmolLM-135M, etc.) with Grouped-Query Attention (GQA) and hybrid XDR/host classifier placement:
 
-Model	Format	Parameters	Precision / Mode	XDR DRAM Used	Throughput
+Model	Format	Parameters	Precision / Mode	XDR DRAM Used	Dispatches	Throughput
 stories15M
-	.bin	15M	Q4_0 (--fused4)	12.59 MB	54.94 tok/s (1146.7 ms, 63 tok)
+	.bin	15M	Q4_0 (--fused4)	12.59 MB	832	55.21 tok/s (1141.2 ms, 63 tok)
 stories15M
-	.bin	15M	Q4_0 (--q4)	12.59 MB	43.90 tok/s (1435.2 ms, 63 tok)
+	.bin	15M	Q4_0 (--q4)	12.59 MB	1,216	43.60 tok/s (1445.0 ms, 63 tok)
 stories15M
-	.bin	15M	Q8_0 (--q8)	19.10 MB	37.17 tok/s (1695.0 ms, 63 tok)
+	.bin	15M	Q8_0 (--q8)	19.10 MB	1,600	37.46 tok/s (1681.9 ms, 63 tok)
 stories15M
-	.bin	15M	FP32	57.94 MB	34.14 tok/s (1845.5 ms, 63 tok)
+	.bin	15M	FP32	57.94 MB	1,600	33.91 tok/s (1858.1 ms, 63 tok)
 stories42M
-	.bin	42M	Q8_0 (--q8)	49.47 MB	25.21 tok/s (2499.2 ms, 63 tok)
+	.bin	42M	Q4_0 (--fused4)	29.28 MB	1,088	31.32 tok/s (2011.7 ms, 63 tok)
+stories42M
+	.bin	42M	Q8_0 (--q8)	49.47 MB	2,112	25.31 tok/s (2489.6 ms, 63 tok)
 stories110M
-	.bin	110M	Q4_0 (--fused4)	68.88 MB	15.79 tok/s (3989.5 ms, 63 tok)
+	.bin	110M	Q4_0 (--fused4)	68.88 MB	1,600	15.85 tok/s (3975.0 ms, 63 tok)
 stories110M
-	.bin	110M	Q4_0 (--q4)	68.88 MB	14.14 tok/s (4454.5 ms, 63 tok)
+	.bin	110M	Q4_0 (--q4)	68.88 MB	2,368	13.97 tok/s (4510.6 ms, 63 tok)
 Nejtron-1-50M
-	.gguf	51.9M (14L)	Q8_0 (8-bit)	61.00 MB (wcls=SPE)	10.97 tok/s (8656.9 ms, 95 tok)
+	.gguf	51.9M (14L)	Q8_0 (8-bit)	61.00 MB (wcls=SPE)	—	10.92 tok/s (8696.1 ms, 95 tok)
 SmolLM-135M
-	.gguf	135M (30L, GQA 9/3)	Q4_0 (4-bit)	67.50 MB (wcls=Host)	4.14 tok/s (15206.2 ms, 63 tok)
+	.gguf	135M (30L, GQA 9/3)	Q4_0 (4-bit)	67.50 MB (wcls=Host)	—	4.12 tok/s (15306.7 ms, 63 tok)
 
 LLM Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)Export to Sheets
 
 Key Optimizations
+
 
 • SPU-Side Multi-Op Attention + FFN Fusion (cmd = 4, --fused4): Executes Wo -> Residual + RMSNorm -> W1/W3 + fast_silu -> W2 + Final Residual across all 4 SPEs in a single PCIe round-trip using stall-guarded onboard XDR barriers (scratch_ea + 24576), cutting DeviceIoControl dispatches down to 2 per layer (1,600 calls for 63 tokens on stories110M -> 15.79 tok/s; 832 calls on stories15M -> 54.94 tok/s).
 • SPU-Side Fused FFN Batching (cmd = 3, --q4): Executes [w1, w3] -> fast_silu -> w2 in a single PCIe round-trip with double-buffered w_row MFC DMA prefetches (14.14 tok/s on stories110M, 43.90 tok/s on stories15M).
