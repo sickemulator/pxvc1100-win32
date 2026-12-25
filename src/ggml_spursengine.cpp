@@ -183,6 +183,39 @@ void ggml_backend_spurs_free_buffer(ggml_backend_spurs_t ctx, uint32_t buffer_id
     ctx->buffers.erase(it);
 }
 
+inline float fp16_to_fp32_spurs(uint16_t h) {
+    uint32_t s = (uint32_t(h & 0x8000u)) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x03FFu, f;
+    if (e == 0) { if (m == 0) f = s; else { e = 1; while ((m & 0x0400u) == 0) { m <<= 1; --e; } m &= 0x03FFu; f = s | ((e + 112u) << 23) | (m << 13); } }
+    else if (e == 31) f = s | 0x7F800000u | (m << 13);
+    else f = s | ((e + 112u) << 23) | (m << 13);
+    float out; std::memcpy(&out, &f, 4); return out;
+}
+
+bool ggml_backend_spurs_set_tensor_q4_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
+                                             const void* src_q4_0, uint32_t rows, uint32_t cols) {
+    if (!ctx || !src_q4_0 || (cols & 31u) != 0u) return false;
+    auto it = ctx->buffers.find(buffer_id);
+    if (it == ctx->buffers.end()) return false;
+    uint32_t nb = cols >> 5, sb = (nb * 4u + 15u) & ~15u, stride = q4_row_stride(cols);
+    if (offset + size_t(rows) * stride > it->second.requestedBytes) return false;
+    const auto* srcBytes = static_cast<const uint8_t*>(src_q4_0);
+    uint32_t rowsPerChunk = std::max(1u, uint32_t(SPURS_STAGING_CHUNK_BYTES / stride));
+    for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {
+        uint32_t chunkRows = std::min(rowsPerChunk, rows - r0), chunkBytes = chunkRows * stride;
+        std::memset(ctx->staging, 0, chunkBytes);
+        for (uint32_t r = 0; r < chunkRows; ++r) {
+            const uint8_t* sRow = srcBytes + size_t(r0 + r) * (nb * 18u);
+            uint8_t* dRow = ctx->staging + size_t(r) * stride;
+            for (uint32_t b = 0; b < nb; ++b) {
+                uint16_t d16 = uint16_t(sRow[b * 18]) | (uint16_t(sRow[b * 18 + 1]) << 8);
+                put_be32(dRow + b * 4, f2be(fp16_to_fp32_spurs(d16)));
+                std::memcpy(dRow + sb + b * 16, sRow + b * 18 + 2, 16);
+            }
+        }
+        if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride), ctx->staging, chunkBytes, true) != 0) return false;
+    }
+    return true;
+}
 bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                       const float* src_f32, uint32_t rows, uint32_t cols) {
     if (!ctx || !src_f32 || (cols & 31u) != 0u) return false;

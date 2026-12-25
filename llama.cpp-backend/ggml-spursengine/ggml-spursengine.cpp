@@ -1,0 +1,220 @@
+#include "ggml-spursengine.h"
+#include "ggml-backend-impl.h"
+#include "ggml-impl.h"
+#include "ggml_spursengine.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <malloc.h>
+
+namespace {
+
+constexpr const char* SPURS_ELF_PATH = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
+
+struct SpursDeviceContext { ggml_backend_spurs_t ctx = nullptr; };
+struct SpursBufferContext {
+    ggml_backend_spurs_t ctx      = nullptr;
+    uint32_t             bufferId = 0;
+    size_t               size     = 0;
+    void*                hostPtr  = nullptr;
+};
+
+static SpursDeviceContext g_devCtx{};
+extern ggml_backend_reg         g_spursReg;
+extern ggml_backend_device      g_spursDev;
+extern ggml_backend_buffer_type g_spursBuft;
+
+static ggml_backend_spurs_t ensure_spurs_ctx() {
+    if (!g_devCtx.ctx) g_devCtx.ctx = ggml_backend_spurs_init(SPURS_ELF_PATH);
+    return g_devCtx.ctx;
+}
+
+static size_t spurs_q4_stride(uint32_t cols) {
+    size_t sb = ((size_t(cols) >> 5) * 4u + 15u) & ~size_t(15u);
+    return (sb + (size_t(cols) >> 1) + 127u) & ~size_t(127u);
+}
+
+static void spurs_buf_free(ggml_backend_buffer_t buffer) {
+    auto* bc = static_cast<SpursBufferContext*>(buffer->context);
+    if (!bc) return;
+    if (bc->bufferId && bc->ctx) ggml_backend_spurs_free_buffer(bc->ctx, bc->bufferId);
+    if (bc->hostPtr) _aligned_free(bc->hostPtr);
+    delete bc;
+}
+
+static void* spurs_buf_get_base(ggml_backend_buffer_t buffer) {
+    auto* bc = static_cast<SpursBufferContext*>(buffer->context);
+    return (bc && bc->hostPtr) ? bc->hostPtr : reinterpret_cast<void*>(uintptr_t(0x10000000u));
+}
+
+static void spurs_buf_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor, const void* data, size_t offset, size_t size) {
+    auto* bc = static_cast<SpursBufferContext*>(buffer->context);
+    if (!bc || !tensor || !data) return;
+    if (bc->hostPtr) { std::memcpy(static_cast<uint8_t*>(tensor->data) + offset, data, size); return; }
+    if (offset != 0) return;
+    uint32_t cols = uint32_t(tensor->ne[0]), rows = uint32_t(ggml_nrows(tensor));
+    if (tensor->type == GGML_TYPE_Q4_0) {
+        ggml_backend_spurs_set_tensor_q4_blocks(bc->ctx, bc->bufferId, size_t(tensor->extra), data, rows, cols);
+    } else if (tensor->type == GGML_TYPE_F32) {
+        ggml_backend_spurs_set_tensor_q4(bc->ctx, bc->bufferId, size_t(tensor->extra), static_cast<const float*>(data), rows, cols);
+    }
+}
+
+static void spurs_buf_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* tensor, void* data, size_t offset, size_t size) {
+    auto* bc = static_cast<SpursBufferContext*>(buffer->context);
+    if (bc && bc->hostPtr && tensor && data) std::memcpy(data, static_cast<const uint8_t*>(tensor->data) + offset, size);
+}
+
+static void spurs_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto* bc = static_cast<SpursBufferContext*>(buffer->context);
+    if (bc && bc->hostPtr) std::memset(bc->hostPtr, value, bc->size);
+}
+
+static ggml_backend_buffer_i g_spursBufIface = {
+    spurs_buf_free, spurs_buf_get_base, nullptr, nullptr,
+    spurs_buf_set_tensor, spurs_buf_get_tensor, nullptr, nullptr,
+    nullptr, spurs_buf_clear, nullptr, nullptr, nullptr, nullptr,
+};
+
+static const char* spurs_buft_get_name(ggml_backend_buffer_type_t) { return "SpursEngine_XDR"; }
+static size_t      spurs_buft_get_alignment(ggml_backend_buffer_type_t) { return 128; }
+static size_t      spurs_buft_get_max_size(ggml_backend_buffer_type_t)  { return SPURS_XDR_WEIGHT_BUDGET; }
+
+static size_t spurs_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor* tensor) {
+    if (tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_F32) {
+        uint32_t cols = uint32_t(tensor->ne[0]), rows = uint32_t(ggml_nrows(tensor));
+        if ((cols & 31u) == 0u && cols <= 2048u && rows <= 16384u) return size_t(rows) * spurs_q4_stride(cols);
+    }
+    return ggml_nbytes(tensor);
+}
+
+static ggml_backend_buffer_t spurs_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    auto* ctx = ensure_spurs_ctx();
+    if (!ctx) return nullptr;
+    size_t aligned = (size + 127u) & ~size_t(127u);
+    void* hp = _aligned_malloc(aligned, 128);
+    if (!hp) return nullptr;
+    return ggml_backend_buffer_init(buft, g_spursBufIface, new SpursBufferContext{ctx, 0u, aligned, hp}, aligned);
+}
+
+static ggml_backend_buffer_t spurs_buft_alloc_buffer_n(ggml_backend_buffer_type_t buft, ggml_tensor** tensors, int n_tensors) {
+    auto* ctx = ensure_spurs_ctx();
+    if (!ctx) return nullptr;
+    size_t total = 0;
+    for (int i = 0; i < n_tensors; ++i) {
+        tensors[i]->extra = reinterpret_cast<void*>(total);
+        total += (spurs_buft_get_alloc_size(buft, tensors[i]) + 127u) & ~size_t(127u);
+    }
+    uint32_t bid = ggml_backend_spurs_alloc_buffer(ctx, total, "llama_weights");
+    if (!bid) return nullptr;
+    auto* bc = new SpursBufferContext{ctx, bid, total, nullptr};
+    ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, g_spursBufIface, bc, total);
+    for (int i = 0; i < n_tensors; ++i) {
+        tensors[i]->buffer = buf;
+        tensors[i]->data   = reinterpret_cast<void*>(uintptr_t(0x10000000u) + uintptr_t(tensors[i]->extra));
+    }
+    return buf;
+}
+
+ggml_backend_buffer_type g_spursBuft = {
+    { spurs_buft_get_name, spurs_buft_alloc_buffer, spurs_buft_alloc_buffer_n,
+      spurs_buft_get_alignment, spurs_buft_get_max_size, spurs_buft_get_alloc_size, nullptr, nullptr },
+    &g_spursDev, nullptr,
+};
+
+static const char* spurs_backend_get_name(ggml_backend_t) { return "SpursEngine"; }
+static void spurs_backend_free(ggml_backend_t backend) { delete backend; }
+
+static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
+    auto* ctx = static_cast<ggml_backend_spurs_t>(backend->context);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor* node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT) continue;
+        const ggml_tensor* src0 = node->src[0];
+        const ggml_tensor* src1 = node->src[1];
+        auto* bc = static_cast<SpursBufferContext*>(src0->buffer->context);
+        uint32_t cols = uint32_t(src0->ne[0]), rows = uint32_t(src0->ne[1]), n_tokens = uint32_t(src1->ne[1]);
+        const float* x = static_cast<const float*>(src1->data);
+        float*       y = static_cast<float*>(node->data);
+        for (uint32_t t0 = 0; t0 < n_tokens; t0 += 32u) {
+            uint32_t chunk = (n_tokens - t0 > 32u) ? 32u : (n_tokens - t0);
+            if (!ggml_backend_spurs_mul_mat(ctx, bc->bufferId, size_t(src0->extra),
+                                            x + size_t(t0) * cols, y + size_t(t0) * rows, cols, rows, chunk)) {
+                return GGML_STATUS_FAILED;
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+static ggml_backend_i g_spursBackendIface = {
+    spurs_backend_get_name, spurs_backend_free,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, spurs_backend_graph_compute, nullptr, nullptr, nullptr,
+};
+
+static const char* spurs_dev_get_name(ggml_backend_dev_t) { return "SpursEngine0"; }
+static const char* spurs_dev_get_desc(ggml_backend_dev_t) { return "Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000, 4x SPE)"; }
+static void spurs_dev_get_memory(ggml_backend_dev_t, size_t* free_b, size_t* total_b) {
+    ggml_backend_spurs_get_memory(ensure_spurs_ctx(), free_b, total_b);
+}
+static enum ggml_backend_dev_type spurs_dev_get_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+static void spurs_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props) {
+    props->name = spurs_dev_get_name(dev);
+    props->description = spurs_dev_get_desc(dev);
+    props->type = GGML_BACKEND_DEVICE_TYPE_GPU;
+    spurs_dev_get_memory(dev, &props->memory_free, &props->memory_total);
+    props->caps = {};
+}
+static ggml_backend_t spurs_dev_init_backend(ggml_backend_dev_t dev, const char*) {
+    auto* ctx = ensure_spurs_ctx();
+    return ctx ? new ggml_backend{ {0}, g_spursBackendIface, dev, ctx } : nullptr;
+}
+static ggml_backend_buffer_type_t spurs_dev_get_buft(ggml_backend_dev_t) { return &g_spursBuft; }
+static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
+    if (op->op == GGML_OP_NONE) {
+        if (op->type != GGML_TYPE_Q4_0 && op->type != GGML_TYPE_F32) return false;
+        if (op->ne[2] != 1 || op->ne[3] != 1) return false;
+        uint32_t cols = uint32_t(op->ne[0]), rows = uint32_t(op->ne[1]);
+        return (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 16384u && (rows & 3u) == 0u);
+    }
+    if (op->op != GGML_OP_MUL_MAT) return false;
+    const ggml_tensor* src0 = op->src[0];
+    const ggml_tensor* src1 = op->src[1];
+    if (!src0 || !src1 || !src0->buffer || src0->buffer->buft != &g_spursBuft) return false;
+    auto* bc = static_cast<SpursBufferContext*>(src0->buffer->context);
+    if (!bc || bc->bufferId == 0u) return false;
+    if (src1->type != GGML_TYPE_F32) return false;
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
+    uint32_t cols = uint32_t(src0->ne[0]), rows = uint32_t(src0->ne[1]);
+    return (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 16384u && (rows & 3u) == 0u);
+}
+static bool spurs_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
+    return buft == &g_spursBuft || ggml_backend_buft_is_host(buft);
+}
+
+ggml_backend_device g_spursDev = {
+    { spurs_dev_get_name, spurs_dev_get_desc, spurs_dev_get_memory, spurs_dev_get_type,
+      spurs_dev_get_props, spurs_dev_init_backend, spurs_dev_get_buft, nullptr, nullptr,
+      spurs_dev_supports_op, spurs_dev_supports_buft, nullptr, nullptr, nullptr, nullptr },
+    &g_spursReg, &g_devCtx,
+};
+
+static const char*        spurs_reg_get_name(ggml_backend_reg_t) { return "SpursEngine"; }
+static size_t             spurs_reg_dev_count(ggml_backend_reg_t) { return ensure_spurs_ctx() ? 1 : 0; }
+static ggml_backend_dev_t spurs_reg_dev_get(ggml_backend_reg_t, size_t idx) { GGML_ASSERT(idx == 0); return &g_spursDev; }
+
+ggml_backend_reg g_spursReg = {
+    GGML_BACKEND_API_VERSION,
+    { spurs_reg_get_name, spurs_reg_dev_count, spurs_reg_dev_get, nullptr },
+    &g_devCtx,
+};
+
+} // namespace
+
+extern "C" {
+ggml_backend_t     ggml_backend_spurs_create(void) { return spurs_dev_init_backend(&g_spursDev, nullptr); }
+bool               ggml_backend_is_spurs(ggml_backend_t b) { return b && b->iface.get_name == spurs_backend_get_name; }
+ggml_backend_reg_t ggml_backend_spurs_reg(void) { return &g_spursReg; }
+}
+GGML_BACKEND_DL_IMPL(ggml_backend_spurs_reg)
