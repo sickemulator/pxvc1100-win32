@@ -552,7 +552,7 @@ UnifiedTokenizer tok;
                 std::string p = "blk." + std::to_string(l) + ".";
                 rms_att[l] = read_f32(p + "attn_norm.weight");
                 rms_ffn[l] = read_f32(p + "ffn_norm.weight");
-                if (bigWBytes.size() + estLayer <= (70u * 1024u * 1024u)) {
+                if (bigWBytes.size() + estLayer <= (60u * 1024u * 1024u)) {
                     loff[l].wq = SpuMatmulPool::repack_gguf_tensor(f, dataStart, tmap.at(p + "attn_q.weight"), bigWBytes, qmode);
                     loff[l].wk = SpuMatmulPool::repack_gguf_tensor(f, dataStart, tmap.at(p + "attn_k.weight"), bigWBytes, qmode);
                     loff[l].wv = SpuMatmulPool::repack_gguf_tensor(f, dataStart, tmap.at(p + "attn_v.weight"), bigWBytes, qmode);
@@ -829,3 +829,6 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     return 0;
 }
+
+
+
