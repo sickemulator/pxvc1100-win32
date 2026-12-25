@@ -705,6 +705,10 @@ int main(int argc, char** argv) {
     pool.autoDelayUs[1] = 300.0;                                 // qkv
     pool.autoDelayUs[3] = (cfg.dim >= 768) ? 1100.0 : 200.0;  // fused3
     pool.autoDelayUs[4] = (cfg.dim >= 768) ? 1750.0 : 250.0;  // fused4
+    pool.autoDelayUs[0] = (cfg.dim >= 768) ? 7500.0 : 3200.0; // wcls
+    pool.autoDelayUs[1] = 300.0;                                 // qkv
+    pool.autoDelayUs[3] = (cfg.dim >= 768) ? 1100.0 : 200.0;  // fused3
+    pool.autoDelayUs[4] = (cfg.dim >= 768) ? 1750.0 : 250.0;  // fused4
     if (const char* e = std::getenv("PXVC_PRE_POLL_US")) pool.prePollUs = std::atof(e);
     const char* selectedElf = (qmode == SpuMatmulPool::QuantMode::Q4) ? elfQ4
                             : (qmode == SpuMatmulPool::QuantMode::Q8) ? elfQ8
