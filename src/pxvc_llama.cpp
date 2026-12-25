@@ -94,6 +94,28 @@ public:
     QuantMode qmode     = QuantMode::FP32;
     double prePollUs = -1.0;  // <0 = auto per-cmd (350us cmd1/3, 1500us cmd4); >=0 = env PXVC_PRE_POLL_US
     struct CmdStat { uint64_t n = 0, polls = 0; double wait_ms = 0.0, min_ms = 1e9; } cstat[5];
+    uint64_t stampN = 0;
+    double   stampSum[NUM_SPE][8] = {};
+
+    bool noop(uint32_t ticks) {
+        ++seq;
+        for (int i = 0; i < NUM_SPE; ++i) {
+            uint8_t* slot = dmaJob + maxInBytes + i * 128;
+            put_be32(slot + 0, seq);
+            put_be32(slot + 4, 6u);
+            put_be32(slot + 8, ticks);
+        }
+        dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
+        wait_done(2);
+        return true;
+    }
+
+    void collect_stamps() {
+        for (int i = 0; i < NUM_SPE; ++i)
+            for (int k = 0; k < 8; ++k)
+                stampSum[i][k] += be32(dmaStat + i * 128 + 16 + k * 4);
+        ++stampN;
+    }
 
     static void spin_us(double us) {
         if (us <= 0.0) return;
@@ -102,10 +124,12 @@ public:
     }
 
     // Replaces the three duplicated poll loops. idx: 1 = matmul, 3 = ffn, 4 = fused4
+    double autoDelayUs[5] = { 3000.0, 300.0, 0.0, 250.0, 250.0 };
+
     void wait_done(int idx) {
         double t0 = now_ms();
         uint64_t p0 = timing.polls;
-        double delayUs = (prePollUs >= 0.0) ? prePollUs : ((idx == 4) ? 1500.0 : 350.0);
+        double delayUs = (prePollUs >= 0.0) ? prePollUs : autoDelayUs[idx];
         spin_us(delayUs);
         while (true) {
             dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
@@ -306,7 +330,7 @@ public:
         dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
         timing.submit_ms += now_ms() - phaseStart;
 
-        wait_done(1);
+        wait_done(d > 16384 ? 0 : 1);
 
         phaseStart = now_ms();
         dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
@@ -359,6 +383,7 @@ public:
         dev.xfer(xdrJob.mem, attnOff, dmaJob + attnOff, 2u * xBytesAligned + CTRL_BYTES, true);
         timing.submit_ms += now_ms() - phaseStart;
         wait_done(4);
+        collect_stamps();
         for (int i = 0; i < NUM_SPE; ++i) {
             uint32_t err = be32(dmaStat + i * 128 + 8);
             if (err != 0u) {
@@ -676,6 +701,10 @@ int main(int argc, char** argv) {
 
     SpuMatmulPool pool(dev);
     pool.qmode = qmode;
+    pool.autoDelayUs[0] = (cfg.dim >= 768) ? 7500.0 : 3200.0; // wcls
+    pool.autoDelayUs[1] = 300.0;                                 // qkv
+    pool.autoDelayUs[3] = (cfg.dim >= 768) ? 1100.0 : 200.0;  // fused3
+    pool.autoDelayUs[4] = (cfg.dim >= 768) ? 1750.0 : 250.0;  // fused4
     if (const char* e = std::getenv("PXVC_PRE_POLL_US")) pool.prePollUs = std::atof(e);
     const char* selectedElf = (qmode == SpuMatmulPool::QuantMode::Q4) ? elfQ4
                             : (qmode == SpuMatmulPool::QuantMode::Q8) ? elfQ8
@@ -690,6 +719,19 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (useFused4 && !pool.upload_ffn_norms(hw.rms_ffn_weight)) { std::printf("Failed to upload ffn norms\n"); return 1; }
+    if (std::getenv("PXVC_CALIB")) {
+        const uint32_t tk[] = { 0, 1000, 10000, 100000 };
+        double us[4];
+        for (int j = 0; j < 4; ++j) {
+            for (int w = 0; w < 20; ++w) pool.noop(tk[j]);
+            double t0 = now_ms();
+            for (int i = 0; i < 200; ++i) pool.noop(tk[j]);
+            us[j] = (now_ms() - t0) * 1000.0 / 200.0;
+            std::printf("[calib] spin %6u ticks: %.1f us per dispatch\n", tk[j], us[j]);
+        }
+        std::printf("[calib] decrementer ticks/us = %.2f\n", double(tk[3] - tk[2]) / (us[3] - us[2]));
+        return 0;
+    }
     std::printf("Loaded %.2f MB (%s) weights into XDR DRAM across 4 SPEs.\n",
                 double(bigWBytes.size()) / (1024.0 * 1024.0), modeLabel);
 
@@ -847,12 +889,20 @@ int main(int argc, char** argv) {
                 tm.submit_ms, tm.wait_ms, tm.retrieve_ms);
     std::printf("[profile] host+conversion+other: %.3f ms; elapsed: %.3f ms\n",
                 elapsed - card_ms, elapsed);
-    for (int ci : {1, 3, 4}) {
+    static const char* cname[5] = { "wcls", "qkv", "noop", "ffn", "fused4" };
+    for (int ci = 0; ci < 5; ++ci) {
         const auto& c = pool.cstat[ci];
         if (!c.n) continue;
-        std::printf("[profile] cmd %d: n=%llu mean wait %.3f ms (min %.3f), polls/call %.2f\n",
-                    ci, (unsigned long long)c.n, c.wait_ms / c.n, c.min_ms,
+        std::printf("[profile] %-6s n=%llu mean wait %.3f ms (min %.3f), polls/call %.2f\n",
+                    cname[ci], (unsigned long long)c.n, c.wait_ms / c.n, c.min_ms,
                     double(c.polls) / double(c.n));
+    }
+    if (pool.stampN) {
+        for (int i = 0; i < SpuMatmulPool::NUM_SPE; ++i) {
+            std::printf("[stamps] SPE%d (ticks):", i);
+            for (int k = 0; k < 8; ++k) std::printf(" %.0f", pool.stampSum[i][k] / double(pool.stampN));
+            std::printf("\n");
+        }
     }
     std::printf("\n\n4-SPE SpursEngine achieved tok/s: %.2f (%d tokens in %.1f ms)\n",
                 double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);

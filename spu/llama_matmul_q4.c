@@ -1,6 +1,8 @@
 #include <spu_intrinsics.h>
 #include <spu_mfcio.h>
 
+#define STAMP(k) (stat[4 + (k)] = t0 - spu_readch(SPU_RdDec))
+
 static unsigned int  ctrl[32]       __attribute__((aligned(128)));
 static unsigned int  stat[32]       __attribute__((aligned(128)));
 static unsigned int  peer_stat[32]  __attribute__((aligned(128)));
@@ -151,6 +153,7 @@ int main(vector unsigned int arg)
     unsigned long long ctrl_ea = ea_hi | (unsigned long long)spu_extract(arg, 1);
     unsigned long long stat_ea = ea_hi | (unsigned long long)spu_extract(arg, 2);
     unsigned int last_seq = 0;
+    spu_writech(SPU_WrDec, 0xFFFFFFFFu);
 
     while (1) {
         do {
@@ -160,6 +163,18 @@ int main(vector unsigned int arg)
         } while (ctrl[0] == last_seq);
 
         last_seq = ctrl[0];
+        unsigned int t0 = spu_readch(SPU_RdDec);
+
+        if (ctrl[1] == 6u) {   // spin ctrl[2] decrementer ticks, then report done
+            unsigned int c0 = spu_readch(SPU_RdDec);
+            while ((unsigned int)(c0 - spu_readch(SPU_RdDec)) < ctrl[2]) { }
+            stat[4] = c0 - spu_readch(SPU_RdDec);
+            stat[0] = last_seq;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            continue;
+        }
         if (ctrl[1] == 2u) {
             stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0);
@@ -202,8 +217,9 @@ int main(vector unsigned int arg)
             mfc_get(x_ls, x_attn_ea, dim * sizeof(float), 0, 0, 0);
             mfc_write_tag_mask(1u << 0);
             mfc_read_tag_status_all();
-            run_matmul_slice(wo_ea, dim, d_start, d_per_spe, dim_stride);
+            STAMP(0); run_matmul_slice(wo_ea, dim, d_start, d_per_spe, dim_stride); STAMP(1);
             put_y_slice(scratch_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
+            STAMP(2);
 
             if (!barrier_sync(last_seq, 1u, spe_id, scratch_ea + 24576ULL)) {
                 stat[0] = last_seq;
@@ -213,6 +229,7 @@ int main(vector unsigned int arg)
                 continue;
             }
 
+            STAMP(3);
             // Step 2: x_mid = x_res + xb2, x_norm = rmsnorm(x_mid, ffn_norm) -> x_ls
             mfc_get(res_buf, x_res_ea, dim * sizeof(float), 0, 0, 0);
             mfc_get(x_ls, scratch_ea, dim * sizeof(float), 1, 0, 0);
@@ -231,6 +248,7 @@ int main(vector unsigned int arg)
                 x_ls[j] = rms_buf[j] * (inv_rms * res_buf[j]);
             }
 
+            STAMP(4);
             // Step 3: Fused W1/W3 + SwiGLU -> scratch + 16384 (hb)
             const vec_float4 *vx = (const vec_float4 *)x_ls;
             if (h_per_spe > 0) {
@@ -251,6 +269,7 @@ int main(vector unsigned int arg)
                 }
             }
             put_y_slice(scratch_ea + 16384ULL + (unsigned long long)h_start * sizeof(float), h_per_spe);
+            STAMP(5);
 
             if (!barrier_sync(last_seq, 2u, spe_id, scratch_ea + 24576ULL)) {
                 stat[0] = last_seq;
@@ -260,6 +279,7 @@ int main(vector unsigned int arg)
                 continue;
             }
 
+            STAMP(6);
             // Step 4: Read hb -> W2 slice + final residual (res_buf[d_start..]) -> y_out_ea
             mfc_get(x_ls, scratch_ea + 16384ULL, hidden_dim * sizeof(float), 0, 0, 0);
             mfc_write_tag_mask(1u << 0);
@@ -271,6 +291,7 @@ int main(vector unsigned int arg)
             }
             put_y_slice(y_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
 
+            STAMP(7);
             stat[2] = 0u;
             stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0);
