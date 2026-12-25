@@ -335,6 +335,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\PxvcTraySingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = hInst; wc.lpszClassName = L"PxvcTrayMonitorClass";
     RegisterClassW(&wc);
 
