@@ -11,6 +11,7 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused4 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **68.22 tok/s** (`63 tok in 923.5 ms`) |
 | **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused4 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **19.45 tok/s** (`63 tok in 3238.9 ms`) |
 | **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
+| **SmolLM2-360M-Instruct** (`Q4_K_M`, `-ot "ffn_.*=CPU"`) | GGUF `Q5_0`/`Q4_K`/`Q6_K` | **50.00 MB** | 128 `attn_*` on SPE, 96 `ffn_*` + `wcls` on Host | **4.77 tok/s** (`63 tok in 13211.6 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot "ffn_.*=CPU"`) | GGUF `Q8_0` (`--q8`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 96MB Cap) | GGUF `Q8_0` (`--q8`) | **95.91 MB** | 22/30 layers on SPE, 8/30 + `wcls` on Host | **6.45 tok/s** (`95 tok in 14725.4 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 70MB Cap) | GGUF `Q8_0` (`--q8`) | **69.75 MB** | 16/30 layers on SPE, 14/30 + `wcls` on Host | **8.28 tok/s** (`95 tok in 11470.1 ms`) |
@@ -42,7 +43,7 @@ wsl -d Debian /opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 /mnt/c/SpursEngine/
 # 2. Llama2 .bin CLI runner (supports --fused4 --host-wcls --q8)
 g++ -O2 -march=native -fopenmp -std=c++20 -Iinclude src/pxvc_llama.cpp -o pxvc_llama.exe -lsetupapi
 
-# 3. Universal GGUF v3 CLI runner (supports F32, F16, Q4_0, Q8_0, Q4_K, Q6_K + hybrid layer split)
+# 3. Universal GGUF v3 CLI runner (supports F32, F16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q6_K + hybrid layer split)
 g++ -O2 -march=native -fopenmp -std=c++20 -Iinclude src/pxvc_gguf.cpp -o pxvc_gguf.exe -lsetupapi
 
 # 4. Unified Ollama (/api/*) & OpenAI (/v1/*) HTTP server (default port 11434)

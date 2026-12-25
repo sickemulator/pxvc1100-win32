@@ -44,6 +44,43 @@ inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, siz
         }
         return;
     }
+    if (type == 6u) { // Q5_0 (22 B / 32 weights)
+        size_t nb = count >> 5; std::vector<uint8_t> raw(nb * 22u);
+        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = raw.data() + b * 22u;
+            float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            uint32_t qh = uint32_t(blk[2]) | (uint32_t(blk[3]) << 8) | (uint32_t(blk[4]) << 16) | (uint32_t(blk[5]) << 24);
+            for (int j = 0; j < 16; ++j) {
+                uint8_t xh_0 = ((qh >> (j +  0)) << 4) & 0x10;
+                uint8_t xh_1 = ((qh >> (j + 12))     ) & 0x10;
+                int32_t x0 = int32_t((blk[6 + j] & 0x0F) | xh_0) - 16;
+                int32_t x1 = int32_t((blk[6 + j] >>   4) | xh_1) - 16;
+                out[b * 32 + j]      = float(x0) * d;
+                out[b * 32 + 16 + j] = float(x1) * d;
+            }
+        }
+        return;
+    }
+    if (type == 7u) { // Q5_1 (24 B / 32 weights)
+        size_t nb = count >> 5; std::vector<uint8_t> raw(nb * 24u);
+        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = raw.data() + b * 24u;
+            float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            float m = fp16_fn(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+            uint32_t qh = uint32_t(blk[4]) | (uint32_t(blk[5]) << 8) | (uint32_t(blk[6]) << 16) | (uint32_t(blk[7]) << 24);
+            for (int j = 0; j < 16; ++j) {
+                uint8_t xh_0 = ((qh >> (j +  0)) << 4) & 0x10;
+                uint8_t xh_1 = ((qh >> (j + 12))     ) & 0x10;
+                uint8_t x0 = (blk[8 + j] & 0x0F) | xh_0;
+                uint8_t x1 = (blk[8 + j] >>   4) | xh_1;
+                out[b * 32 + j]      = float(x0) * d + m;
+                out[b * 32 + 16 + j] = float(x1) * d + m;
+            }
+        }
+        return;
+    }
     if (type == 12u) { // Q4_K (144 B / 256 weights)
         size_t nb = count >> 8; std::vector<uint8_t> raw(nb * 144u);
         f.read(reinterpret_cast<char*>(raw.data()), raw.size());
