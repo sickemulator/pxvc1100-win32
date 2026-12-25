@@ -10,6 +10,7 @@
 #include "../include/pxvc_kquants.hpp"
 #include <algorithm>
 #include <omp.h>
+#include <immintrin.h>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -279,28 +280,81 @@ public:
         return true;
     }
 
-    void matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
-        uint32_t xBytes = n * sizeof(float), xBytesAligned = (xBytes + 127u) & ~127u;
-        uint32_t yBytes = d * sizeof(float), xOff = maxInBytes - xBytesAligned;
-        for (uint32_t i = 0; i < n; ++i) put_be32(dmaJob + xOff + i * 4, f2be(x[i]));
+    void upload_x(const float* x, uint32_t n, uint32_t& xOff, uint32_t& xBytesAligned) {
+        uint32_t xBytes = n * sizeof(float);
+        xBytesAligned = (xBytes + 127u) & ~127u;
+        xOff = maxInBytes - xBytesAligned;
+        auto* dst = reinterpret_cast<uint32_t*>(dmaJob + xOff);
+        const auto* src = reinterpret_cast<const uint32_t*>(x);
+        for (uint32_t i = 0; i < n; ++i) dst[i] = _byteswap_ulong(src[i]);
+    }
+
+    void dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
         ++seq;
         uint32_t rowsPerSpe = d / NUM_SPE;
+        uint32_t rStride = row_stride(n);
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = dmaJob + maxInBytes + i * 128;
             put_be32(slot + 0, seq); put_be32(slot + 4, 1u); put_be32(slot + 8, xdrW.ea + wByteOffset);
-            put_be32(slot + 12, xdrJob.ea + xOff); put_be32(slot + 16, xdrY.ea); put_be32(slot + 20, n);
+            put_be32(slot + 12, xdrJob.ea + xOff); put_be32(slot + 16, xdrY.ea + yByteOffset); put_be32(slot + 20, n);
             put_be32(slot + 24, uint32_t(i) * rowsPerSpe); put_be32(slot + 28, rowsPerSpe);
-            put_be32(slot + 32, row_stride(n));
+            put_be32(slot + 32, rStride);
         }
-        dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
+        if (sendX) dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
+        else       dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
+        for (int p = 0; p < 4000; ++p) _mm_pause();
         while (true) {
             dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
             if (done) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
         }
-        dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
-        for (uint32_t r = 0; r < d; ++r) y[r] = be2f(dmaY + r * 4);
+    }
+
+    void matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
+        uint32_t xOff = 0, xBytesAligned = 0;
+        upload_x(x, n, xOff, xBytesAligned);
+        dispatch_only(wByteOffset, xOff, 0, n, d, true, xBytesAligned);
+        uint32_t yBytesAligned = (d * sizeof(float) + 127u) & ~127u;
+        dev.xfer(xdrY.mem, 0, dmaY, yBytesAligned, false);
+        const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
+        auto* dst = reinterpret_cast<uint32_t*>(y);
+        for (uint32_t r = 0; r < d; ++r) dst[r] = _byteswap_ulong(src[r]);
+    }
+
+    void matmul_qkv(float* q, uint32_t wqOff, float* k, uint32_t wkOff, float* v, uint32_t wvOff,
+                    const float* x, uint32_t n, uint32_t d, uint32_t kv_d) {
+        uint32_t xOff = 0, xBytesAligned = 0;
+        upload_x(x, n, xOff, xBytesAligned);
+        uint32_t offK = d * sizeof(float), offV = (d + kv_d) * sizeof(float);
+        dispatch_only(wqOff, xOff, 0,    n, d,    true,  xBytesAligned);
+        dispatch_only(wkOff, xOff, offK, n, kv_d, false, 0);
+        dispatch_only(wvOff, xOff, offV, n, kv_d, false, 0);
+        uint32_t totAligned = ((d + 2 * kv_d) * sizeof(float) + 127u) & ~127u;
+        dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
+        const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
+        auto* dq = reinterpret_cast<uint32_t*>(q);
+        auto* dk = reinterpret_cast<uint32_t*>(k);
+        auto* dv = reinterpret_cast<uint32_t*>(v);
+        for (uint32_t r = 0; r < d; ++r)    dq[r] = _byteswap_ulong(src[r]);
+        for (uint32_t r = 0; r < kv_d; ++r) dk[r] = _byteswap_ulong(src[d + r]);
+        for (uint32_t r = 0; r < kv_d; ++r) dv[r] = _byteswap_ulong(src[d + kv_d + r]);
+    }
+
+    void matmul_pair(float* y1, uint32_t w1Off, float* y2, uint32_t w2Off, const float* x, uint32_t n, uint32_t d) {
+        uint32_t xOff = 0, xBytesAligned = 0;
+        upload_x(x, n, xOff, xBytesAligned);
+        uint32_t off2 = d * sizeof(float);
+        dispatch_only(w1Off, xOff, 0,    n, d, true,  xBytesAligned);
+        dispatch_only(w2Off, xOff, off2, n, d, false, 0);
+        uint32_t totAligned = (2 * d * sizeof(float) + 127u) & ~127u;
+        dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
+        const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
+        auto* d1 = reinterpret_cast<uint32_t*>(y1);
+        auto* d2 = reinterpret_cast<uint32_t*>(y2);
+        for (uint32_t r = 0; r < d; ++r) d1[r] = _byteswap_ulong(src[r]);
+        for (uint32_t r = 0; r < d; ++r) d2[r] = _byteswap_ulong(src[d + r]);
     }
 
     void shutdown() {
@@ -666,7 +720,7 @@ int main(int argc, char** argv) {
     const char* elfPath = (qmode == SpuMatmulPool::QuantMode::Q4) ? elfQ4
                         : (qmode == SpuMatmulPool::QuantMode::Q8) ? elfQ8 : elfFp32;
     int kv_dim = (mdl.dim * mdl.n_kv_heads) / mdl.n_heads, head_size = mdl.dim / mdl.n_heads;
-    uint32_t maxDim = uint32_t(std::max({mdl.dim, mdl.hidden_dim, mdl.wclsOnSpu ? mdl.vocab_size : 0}));
+    uint32_t maxDim = uint32_t(std::max({mdl.dim + 2 * kv_dim, 2 * mdl.hidden_dim, mdl.wclsOnSpu ? mdl.vocab_size : 0}));
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(mdl.dim, mdl.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
@@ -690,7 +744,7 @@ int main(int argc, char** argv) {
             std::memcpy(x.data(), mdl.tok_emb.data() + size_t(token) * mdl.dim, mdl.dim * 4);
             for (int l = 0; l < mdl.n_layers; ++l) {
                 rmsnorm(xb.data(), x.data(), mdl.rms_att[l].data(), mdl.dim, mdl.rms_eps);
-                if (mdl.loff[l].wq != UINT32_MAX) { pool.matmul(q.data(), mdl.loff[l].wq, xb.data(), mdl.dim, mdl.dim); pool.matmul(k_vec.data(), mdl.loff[l].wk, xb.data(), mdl.dim, kv_dim); pool.matmul(v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, kv_dim); }
+                if (mdl.loff[l].wq != UINT32_MAX && mdl.loff[l].wk != UINT32_MAX && mdl.loff[l].wv != UINT32_MAX) { pool.matmul_qkv(q.data(), mdl.loff[l].wq, k_vec.data(), mdl.loff[l].wk, v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, mdl.dim, kv_dim); } else if (mdl.loff[l].wq != UINT32_MAX) { pool.matmul(q.data(), mdl.loff[l].wq, xb.data(), mdl.dim, mdl.dim); pool.matmul(k_vec.data(), mdl.loff[l].wk, xb.data(), mdl.dim, kv_dim); pool.matmul(v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, kv_dim); }
                 else { host_matmul_f32_omp(q.data(), mdl.hlayers[l].wq.data(), xb.data(), mdl.dim, mdl.dim); host_matmul_f32_omp(k_vec.data(), mdl.hlayers[l].wk.data(), xb.data(), mdl.dim, kv_dim); host_matmul_f32_omp(v_vec.data(), mdl.hlayers[l].wv.data(), xb.data(), mdl.dim, kv_dim); }
                 for (int i = 0; i < mdl.dim; i += 2) {
                     int hd = i % head_size;
@@ -719,7 +773,7 @@ int main(int argc, char** argv) {
                 if (mdl.loff[l].wo != UINT32_MAX) pool.matmul(xb2.data(), mdl.loff[l].wo, xb.data(), mdl.dim, mdl.dim); else host_matmul_f32_omp(xb2.data(), mdl.hlayers[l].wo.data(), xb.data(), mdl.dim, mdl.dim);
                 for (int i = 0; i < mdl.dim; ++i) x[i] += xb2[i];
                 rmsnorm(xb.data(), x.data(), mdl.rms_ffn[l].data(), mdl.dim, mdl.rms_eps);
-                if (mdl.loff[l].w1 != UINT32_MAX) { pool.matmul(hb.data(), mdl.loff[l].w1, xb.data(), mdl.dim, mdl.hidden_dim); pool.matmul(hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; pool.matmul(xb.data(), mdl.loff[l].w2, hb.data(), mdl.hidden_dim, mdl.dim); }
+                if (mdl.loff[l].w1 != UINT32_MAX && mdl.loff[l].w3 != UINT32_MAX) { pool.matmul_pair(hb.data(), mdl.loff[l].w1, hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; pool.matmul(xb.data(), mdl.loff[l].w2, hb.data(), mdl.hidden_dim, mdl.dim); } else if (mdl.loff[l].w1 != UINT32_MAX) { pool.matmul(hb.data(), mdl.loff[l].w1, xb.data(), mdl.dim, mdl.hidden_dim); pool.matmul(hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; pool.matmul(xb.data(), mdl.loff[l].w2, hb.data(), mdl.hidden_dim, mdl.dim); }
                 else { host_matmul_f32_omp(hb.data(), mdl.hlayers[l].w1.data(), xb.data(), mdl.dim, mdl.hidden_dim); host_matmul_f32_omp(hb2.data(), mdl.hlayers[l].w3.data(), xb.data(), mdl.dim, mdl.hidden_dim); for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; host_matmul_f32_omp(xb.data(), mdl.hlayers[l].w2.data(), hb.data(), mdl.hidden_dim, mdl.dim); }
                 for (int i = 0; i < mdl.dim; ++i) x[i] += xb[i];
             }

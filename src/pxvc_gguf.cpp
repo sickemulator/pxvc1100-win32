@@ -5,6 +5,7 @@
 #include "../include/pxvc_kquants.hpp"
 #include <algorithm>
 #include <omp.h>
+#include <immintrin.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -252,7 +253,7 @@ public:
         }
         maxInBytes = (maxInDim * sizeof(float) + 127u) & ~127u;
         if (dev.alloc_xdr(maxInBytes + CTRL_BYTES, rwAttr, rwMap, xdrJob) != 0) return false;
-        if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return false;
+        if (dev.alloc_xdr((maxOutDim * 2u) * sizeof(float), rwAttr, rwMap, xdrY) != 0) return false;
         if (dev.alloc_xdr(NUM_SPE * 128, rwAttr, rwMap, xdrStat) != 0) return false;
 
         void* dmaW = _aligned_malloc(xdrW.size, XFER_ALIGN);
@@ -290,28 +291,81 @@ public:
         return true;
     }
 
-    void matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
-        uint32_t xBytes = n * sizeof(float), xBytesAligned = (xBytes + 127u) & ~127u;
-        uint32_t yBytes = d * sizeof(float), xOff = maxInBytes - xBytesAligned;
-        for (uint32_t i = 0; i < n; ++i) put_be32(dmaJob + xOff + i * 4, f2be(x[i]));
+    void upload_x(const float* x, uint32_t n, uint32_t& xOff, uint32_t& xBytesAligned) {
+        uint32_t xBytes = n * sizeof(float);
+        xBytesAligned = (xBytes + 127u) & ~127u;
+        xOff = maxInBytes - xBytesAligned;
+        auto* dst = reinterpret_cast<uint32_t*>(dmaJob + xOff);
+        const auto* src = reinterpret_cast<const uint32_t*>(x);
+        for (uint32_t i = 0; i < n; ++i) dst[i] = _byteswap_ulong(src[i]);
+    }
+
+    void dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
         ++seq;
         uint32_t rowsPerSpe = d / NUM_SPE;
+        uint32_t rStride = row_stride(n);
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = dmaJob + maxInBytes + i * 128;
             put_be32(slot + 0, seq); put_be32(slot + 4, 1u); put_be32(slot + 8, xdrW.ea + wByteOffset);
-            put_be32(slot + 12, xdrJob.ea + xOff); put_be32(slot + 16, xdrY.ea); put_be32(slot + 20, n);
+            put_be32(slot + 12, xdrJob.ea + xOff); put_be32(slot + 16, xdrY.ea + yByteOffset); put_be32(slot + 20, n);
             put_be32(slot + 24, uint32_t(i) * rowsPerSpe); put_be32(slot + 28, rowsPerSpe);
-            put_be32(slot + 32, row_stride(n));
+            put_be32(slot + 32, rStride);
         }
-        dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
+        if (sendX) dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
+        else       dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
+        for (int p = 0; p < 4000; ++p) _mm_pause(); // avoid PCIe bus contention during initial SPE DMA fetch
         while (true) {
             dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
             if (done) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
         }
-        dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
-        for (uint32_t r = 0; r < d; ++r) y[r] = be2f(dmaY + r * 4);
+    }
+
+    void matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
+        uint32_t xOff = 0, xBytesAligned = 0;
+        upload_x(x, n, xOff, xBytesAligned);
+        dispatch_only(wByteOffset, xOff, 0, n, d, true, xBytesAligned);
+        uint32_t yBytesAligned = (d * sizeof(float) + 127u) & ~127u;
+        dev.xfer(xdrY.mem, 0, dmaY, yBytesAligned, false);
+        const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
+        auto* dst = reinterpret_cast<uint32_t*>(y);
+        for (uint32_t r = 0; r < d; ++r) dst[r] = _byteswap_ulong(src[r]);
+    }
+
+    void matmul_qkv(float* q, uint32_t wqOff, float* k, uint32_t wkOff, float* v, uint32_t wvOff,
+                    const float* x, uint32_t n, uint32_t d, uint32_t kv_d) {
+        uint32_t xOff = 0, xBytesAligned = 0;
+        upload_x(x, n, xOff, xBytesAligned);
+        uint32_t offK = d * sizeof(float), offV = (d + kv_d) * sizeof(float);
+        dispatch_only(wqOff, xOff, 0,    n, d,    true,  xBytesAligned);
+        dispatch_only(wkOff, xOff, offK, n, kv_d, false, 0);
+        dispatch_only(wvOff, xOff, offV, n, kv_d, false, 0);
+        uint32_t totAligned = ((d + 2 * kv_d) * sizeof(float) + 127u) & ~127u;
+        dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
+        const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
+        auto* dq = reinterpret_cast<uint32_t*>(q);
+        auto* dk = reinterpret_cast<uint32_t*>(k);
+        auto* dv = reinterpret_cast<uint32_t*>(v);
+        for (uint32_t r = 0; r < d; ++r)    dq[r] = _byteswap_ulong(src[r]);
+        for (uint32_t r = 0; r < kv_d; ++r) dk[r] = _byteswap_ulong(src[d + r]);
+        for (uint32_t r = 0; r < kv_d; ++r) dv[r] = _byteswap_ulong(src[d + kv_d + r]);
+    }
+
+    void matmul_pair(float* y1, uint32_t w1Off, float* y2, uint32_t w2Off, const float* x, uint32_t n, uint32_t d) {
+        uint32_t xOff = 0, xBytesAligned = 0;
+        upload_x(x, n, xOff, xBytesAligned);
+        uint32_t off2 = d * sizeof(float);
+        dispatch_only(w1Off, xOff, 0,    n, d, true,  xBytesAligned);
+        dispatch_only(w2Off, xOff, off2, n, d, false, 0);
+        uint32_t totAligned = (2 * d * sizeof(float) + 127u) & ~127u;
+        dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
+        const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
+        auto* d1 = reinterpret_cast<uint32_t*>(y1);
+        auto* d2 = reinterpret_cast<uint32_t*>(y2);
+        for (uint32_t r = 0; r < d; ++r) d1[r] = _byteswap_ulong(src[r]);
+        for (uint32_t r = 0; r < d; ++r) d2[r] = _byteswap_ulong(src[d + r]);
     }
 
     void shutdown() {
@@ -656,9 +710,13 @@ int main(int argc, char** argv) {
                 if (off != UINT32_MAX) pool.matmul(dst, off, in, cols, rows);
                 else host_matmul_f32_omp(dst, hw.data(), in, cols, rows);
             };
-            run_mm(q.data(), loff[l].wq, hlayers[l].wq, xb.data(), cfg.dim, cfg.dim);
-            run_mm(k_vec.data(), loff[l].wk, hlayers[l].wk, xb.data(), cfg.dim, kv_dim);
-            run_mm(v_vec.data(), loff[l].wv, hlayers[l].wv, xb.data(), cfg.dim, kv_dim);
+            if (loff[l].wq != UINT32_MAX && loff[l].wk != UINT32_MAX && loff[l].wv != UINT32_MAX) {
+                pool.matmul_qkv(q.data(), loff[l].wq, k_vec.data(), loff[l].wk, v_vec.data(), loff[l].wv, xb.data(), cfg.dim, cfg.dim, kv_dim);
+            } else {
+                run_mm(q.data(), loff[l].wq, hlayers[l].wq, xb.data(), cfg.dim, cfg.dim);
+                run_mm(k_vec.data(), loff[l].wk, hlayers[l].wk, xb.data(), cfg.dim, kv_dim);
+                run_mm(v_vec.data(), loff[l].wv, hlayers[l].wv, xb.data(), cfg.dim, kv_dim);
+            }
             for (int i = 0; i < cfg.dim; i += 2) {
                 int hd = i % head_size;
                 float freq = 1.0f / std::pow(cfg.rope_freq_base, float(hd) / float(head_size));
@@ -695,8 +753,12 @@ int main(int argc, char** argv) {
             run_mm(xb2.data(), loff[l].wo, hlayers[l].wo, xb.data(), cfg.dim, cfg.dim);
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb2[i];
             rmsnorm(xb.data(), x.data(), rms_ffn[l].data(), cfg.dim, cfg.rms_eps);
-            run_mm(hb.data(), loff[l].w1, hlayers[l].w1, xb.data(), cfg.dim, cfg.hidden_dim);
-            run_mm(hb2.data(), loff[l].w3, hlayers[l].w3, xb.data(), cfg.dim, cfg.hidden_dim);
+            if (loff[l].w1 != UINT32_MAX && loff[l].w3 != UINT32_MAX) {
+                pool.matmul_pair(hb.data(), loff[l].w1, hb2.data(), loff[l].w3, xb.data(), cfg.dim, cfg.hidden_dim);
+            } else {
+                run_mm(hb.data(), loff[l].w1, hlayers[l].w1, xb.data(), cfg.dim, cfg.hidden_dim);
+                run_mm(hb2.data(), loff[l].w3, hlayers[l].w3, xb.data(), cfg.dim, cfg.hidden_dim);
+            }
             for (int i = 0; i < cfg.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i];
             run_mm(xb.data(), loff[l].w2, hlayers[l].w2, hb.data(), cfg.hidden_dim, cfg.dim);
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb[i];
