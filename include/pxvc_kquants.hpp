@@ -94,3 +94,15 @@ inline void host_matmul_f32_omp(float* out, const float* w, const float* x, int 
 }
 
 } // namespace pxvc
+#include <regex>
+#include <string>
+
+namespace pxvc {
+struct TensorOverride { std::regex re; bool useSpu; };
+inline int match_tensor_override(const std::string& name, const std::vector<TensorOverride>& rules) {
+    for (size_t i = rules.size(); i > 0; --i) {
+        if (std::regex_search(name, rules[i - 1].re)) return rules[i - 1].useSpu ? 1 : 0;
+    }
+    return -1; // default auto-policy
+}
+} // namespace pxvc
