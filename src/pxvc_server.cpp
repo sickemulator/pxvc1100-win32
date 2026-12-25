@@ -367,36 +367,67 @@ struct UnifiedTokenizer {
         auto it = lookup.find(s); return (it != lookup.end()) ? it->second : -1;
     }
 
-    std::vector<int> encode(const std::string& text, int bos_id) const {
+ std::vector<int> encode(const std::string& text, int bos_id) const {
         std::vector<int> tokens;
-        if (bos_id >= 0) tokens.push_back(bos_id);
+        bool hasChatTags = (text.find("<|") != std::string::npos);
+        if (!hasChatTags && bos_id >= 0 && bos_id != 1) tokens.push_back(bos_id);
         if (!isGguf) {
             tokens.push_back(1);
             if (!text.empty()) { int sp = find_tok(" "); if (sp != -1) tokens.push_back(sp); }
             for (char c : text) { int id = find_tok(std::string(1, c)); if (id != -1) tokens.push_back(id); }
-        } else {
-            bool usesSp = (find_tok("\xE2\x96\x81") != -1);
-            std::string norm;
-            for (char c : text) norm += (c == ' ') ? (usesSp ? "\xE2\x96\x81" : "\xC4\xA0") : std::string(1, c);
-            for (size_t i = 0; i < norm.size(); ) {
-                size_t len = ((uint8_t(norm[i]) & 0xE0) == 0xC0) ? 2 : ((uint8_t(norm[i]) & 0xF0) == 0xE0) ? 3
-                           : ((uint8_t(norm[i]) & 0xF8) == 0xF0) ? 4 : 1;
-                if (i + len > norm.size()) len = 1;
-                int id = find_tok(norm.substr(i, len)); if (id != -1) tokens.push_back(id);
-                i += len;
-            }
-        }
-        while (tokens.size() >= 2) {
-            float best_sc = -1e10f; int best_id = -1, best_idx = -1;
-            for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-                int id = find_tok(vocab[tokens[i]] + vocab[tokens[i + 1]]);
-                if (id != -1) {
-                    float sc = (id < int(scores.size())) ? scores[id] : -float(id);
-                    if (sc > best_sc) { best_sc = sc; best_id = id; best_idx = int(i); }
+            while (tokens.size() >= 2) {
+                float best_sc = -1e10f; int best_id = -1, best_idx = -1;
+                for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+                    int id = find_tok(vocab[tokens[i]] + vocab[tokens[i + 1]]);
+                    if (id != -1) {
+                        float sc = (id < int(scores.size())) ? scores[id] : -float(id);
+                        if (sc > best_sc) { best_sc = sc; best_id = id; best_idx = int(i); }
+                    }
                 }
+                if (best_idx == -1) break;
+                tokens[best_idx] = best_id; tokens.erase(tokens.begin() + best_idx + 1);
             }
-            if (best_idx == -1) break;
-            tokens[best_idx] = best_id; tokens.erase(tokens.begin() + best_idx + 1);
+            return tokens;
+        }
+
+        bool usesSp = (find_tok("\xE2\x96\x81") != -1);
+        size_t cur = 0;
+        while (cur < text.size()) {
+            size_t tagStart = text.find("<|", cur);
+            size_t tagEnd   = (tagStart != std::string::npos) ? text.find("|>", tagStart + 2) : std::string::npos;
+            std::string chunk = (tagStart != std::string::npos && tagEnd != std::string::npos)
+                              ? text.substr(cur, tagStart - cur) : text.substr(cur);
+            if (!chunk.empty()) {
+                std::string norm;
+                if (usesSp) norm += "\xE2\x96\x81";
+                for (char c : chunk) norm += (c == ' ') ? (usesSp ? "\xE2\x96\x81" : "\xC4\xA0") : std::string(1, c);
+                std::vector<int> sub;
+                for (size_t i = 0; i < norm.size(); ) {
+                    size_t len = ((uint8_t(norm[i]) & 0xE0) == 0xC0) ? 2 : ((uint8_t(norm[i]) & 0xF0) == 0xE0) ? 3
+                               : ((uint8_t(norm[i]) & 0xF8) == 0xF0) ? 4 : 1;
+                    if (i + len > norm.size()) len = 1;
+                    int id = find_tok(norm.substr(i, len)); if (id != -1) sub.push_back(id);
+                    i += len;
+                }
+                while (sub.size() >= 2) {
+                    float best_sc = -1e10f; int best_id = -1, best_idx = -1;
+                    for (size_t i = 0; i + 1 < sub.size(); ++i) {
+                        int id = find_tok(vocab[sub[i]] + vocab[sub[i + 1]]);
+                        if (id != -1) {
+                            float sc = (id < int(scores.size())) ? scores[id] : -float(id);
+                            if (sc > best_sc) { best_sc = sc; best_id = id; best_idx = int(i); }
+                        }
+                    }
+                    if (best_idx == -1) break;
+                    sub[best_idx] = best_id; sub.erase(sub.begin() + best_idx + 1);
+                }
+                tokens.insert(tokens.end(), sub.begin(), sub.end());
+            }
+            if (tagStart != std::string::npos && tagEnd != std::string::npos) {
+                int spId = find_tok(text.substr(tagStart, tagEnd + 2 - tagStart));
+                if (spId != -1) tokens.push_back(spId);
+                cur = tagEnd + 2;
+            } else break;
         }
         return tokens;
     }
@@ -719,11 +750,14 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < mdl.vocab_size; ++i) { cdf += logits[i]; if (coin < cdf) { next = i; break; } }
                 }
             }
-            pos++;
-	    if (pos == int(prompt.size())) std::printf("[GEN] first_next=%d ('%s') eos=%d\n", next, mdl.tok.decode(next).c_str(), mdl.eos_id);
-            if (next == mdl.eos_id || (mdl.tok.isGguf && next == 0)) break;
-            if (pos >= int(prompt.size())) out += mdl.tok.decode(next);
-            token = next;
+         pos++;
+         if (pos >= int(prompt.size())) {
+             int endTok = mdl.tok.find_tok("<|end|>");
+             int imEnd  = mdl.tok.find_tok("<|im_end|>");
+             if (next == mdl.eos_id || (endTok != -1 && next == endTok) || (imEnd != -1 && next == imEnd)) break;
+             out += mdl.tok.decode(next);
+         }
+         token = next;
         }
         return out;
     };
@@ -731,6 +765,13 @@ int main(int argc, char** argv) {
     // ========================================================================
     // PART 4B: Dual Ollama (/api/*) & OpenAI (/v1/*) WinSock2 Server Loop
     // ========================================================================
+    auto wrap_chat = [&](const std::string& msg) -> std::string {
+        if (msg.find("<|") != std::string::npos) return msg;
+        if (mdl.tok.find_tok("<|user|>") != -1) return "<|user|>" + msg + "<|end|><|assistant|>";
+        if (mdl.tok.find_tok("<|im_start|>") != -1) return "<|im_start|>user\n" + msg + "<|im_end|>\n<|im_start|>assistant\n";
+        return msg;
+    };
+
     WSADATA wsa{}; WSAStartup(MAKEWORD(2, 2), &wsa);
     SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons(u_short(port));
@@ -754,29 +795,25 @@ int main(int argc, char** argv) {
         size_t bPos = req.find("\r\n\r\n");
         std::string body = (bPos != std::string::npos) ? req.substr(bPos + 4) : "";
         std::string mEsc = json_escape(mdl.modelName), resp;
-        auto format_chat = [&](const std::string& msg) -> std::string {
-            if (mdl.tok.find_tok("<|im_start|>") != -1) {
-                return "<|im_start|>user\n" + msg + "<|im_end|>\n<|im_start|>assistant\n";
-            }
-            return msg;
-        };
+
         if (req.rfind("GET /api/tags", 0) == 0) {
             resp = "{\"models\":[{\"name\":\"" + mEsc + "\",\"model\":\"" + mEsc + "\"}]}";
         } else if (req.rfind("GET /api/version", 0) == 0) {
             resp = "{\"version\":\"0.5.0-pxvc1100\"}";
         } else if (req.rfind("POST /api/show", 0) == 0) {
-            resp = "{\"modelfile\":\"FROM " + mEsc + "\",\"details\":{\"family\":\"llama\",\"quantization_level\":\"Q4_0\"}}";
+            resp = "{\"modelfile\":\"FROM " + mEsc + "\",\"details\":{\"family\":\"llama\",\"quantization_level\":\"Q8_0\"}}";
         } else if (req.rfind("POST /api/generate", 0) == 0) {
-            std::string reply = generate_text(json_get_string(body, "prompt"), int(json_get_number(body, "num_predict", 64.0f)), json_get_number(body, "temperature", 0.0f));
+            std::string reply = generate_text(json_get_string(body, "prompt"), int(json_get_number(body, "num_predict", 96.0f)), json_get_number(body, "temperature", 0.0f));
             resp = "{\"model\":\"" + mEsc + "\",\"response\":\"" + json_escape(reply) + "\",\"done\":true}";
         } else if (req.rfind("POST /api/chat", 0) == 0) {
-            std::string reply = generate_text(json_get_string(body, "content"), int(json_get_number(body, "num_predict", 64.0f)), json_get_number(body, "temperature", 0.0f));
+            std::string reply = generate_text(wrap_chat(json_get_string(body, "content")), int(json_get_number(body, "num_predict", 96.0f)), json_get_number(body, "temperature", 0.0f));
             resp = "{\"model\":\"" + mEsc + "\",\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(reply) + "\"},\"done\":true}";
         } else if (req.rfind("GET /v1/models", 0) == 0) {
             resp = "{\"object\":\"list\",\"data\":[{\"id\":\"" + mEsc + "\",\"object\":\"model\"}]}";
         } else if (req.rfind("POST /v1/chat/completions", 0) == 0 || req.rfind("POST /v1/completions", 0) == 0) {
             bool isChat = (req.rfind("POST /v1/chat/completions", 0) == 0);
-            std::string reply = generate_text(json_get_string(body, isChat ? "content" : "prompt"), int(json_get_number(body, "max_tokens", 64.0f)), json_get_number(body, "temperature", 0.0f));
+            std::string prompt = isChat ? wrap_chat(json_get_string(body, "content")) : json_get_string(body, "prompt");
+            std::string reply = generate_text(prompt, int(json_get_number(body, "max_tokens", 96.0f)), json_get_number(body, "temperature", 0.0f));
             resp = isChat
                 ? ("{\"object\":\"chat.completion\",\"model\":\"" + mEsc + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(reply) + "\"},\"finish_reason\":\"stop\"}]}")
                 : ("{\"object\":\"text_completion\",\"model\":\"" + mEsc + "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(reply) + "\",\"finish_reason\":\"stop\"}]}");
