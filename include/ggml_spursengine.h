@@ -1,0 +1,32 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Hard XDR DRAM budget constants (verified 98.50 MB contiguous ceiling on WinFast PxVC1100)
+#define SPURS_XDR_TOTAL_BYTES      (98u * 1024u * 1024u)
+#define SPURS_XDR_RUNTIME_RESERVE  (4u  * 1024u * 1024u)
+#define SPURS_XDR_WEIGHT_BUDGET    (94u * 1024u * 1024u)
+#define SPURS_STAGING_CHUNK_BYTES  (1u  * 1024u * 1024u)
+
+// Opaque handle for standalone & llama.cpp ggml_backend integration
+typedef struct ggml_backend_spurs_context* ggml_backend_spurs_t;
+
+ggml_backend_spurs_t ggml_backend_spurs_init(const char* elf_path);
+void                 ggml_backend_spurs_free(ggml_backend_spurs_t ctx);
+void                 ggml_backend_spurs_get_memory(ggml_backend_spurs_t ctx, size_t* free_bytes, size_t* total_bytes);
+
+// Managed XDR buffer allocation with strict budget tracking & logging
+uint32_t ggml_backend_spurs_alloc_buffer(ggml_backend_spurs_t ctx, size_t size_bytes, const char* tag);
+void     ggml_backend_spurs_free_buffer(ggml_backend_spurs_t ctx, uint32_t buffer_id);
+bool     ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
+                                          const float* src_f32, uint32_t rows, uint32_t cols);
+bool     ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
+                                    const float* x, float* y, uint32_t cols, uint32_t rows, uint32_t n_tokens);
+
+#ifdef __cplusplus
+}
+#endif

@@ -51,6 +51,9 @@ g++ -O2 -march=native -fopenmp -std=c++20 -Iinclude src/pxvc_server.cpp -o pxvc_
 
 # 5. Contiguous XDR DRAM capacity probe
 g++ -O2 -std=c++20 -Iinclude src/pxvc_xdr_probe.cpp -o pxvc_xdr_probe.exe -lsetupapi
+
+# 6. ggml-spursengine backend C/C++ API + memory budget & ubatch GEMM test (94 MB XDR budget, 1 MB transient staging)
+g++ -O2 -march=native -std=c++20 -Iinclude src/ggml_spursengine.cpp src/test_ggml_spurs.cpp -o test_ggml_spurs.exe -lsetupapi
 ```
 
 ---
