@@ -33,6 +33,8 @@ NOTIFYICONDATAW g_nid{};
 HICON g_icoGreen = nullptr, g_icoCyan = nullptr, g_icoAmber = nullptr, g_icoRed = nullptr;
 HWND  g_hwndMain = nullptr, g_hwndPopup = nullptr;
 LiveMetrics g_metrics{};
+double g_vuLevel[4] = {0.0, 0.0, 0.0, 0.0};
+double g_vuPeak[4]  = {0.0, 0.0, 0.0, 0.0};
 
 HICON make_spurs_chip_icon(COLORREF coreFill) {
     HDC hdc = GetDC(nullptr);
