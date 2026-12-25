@@ -734,6 +734,7 @@ int main(int argc, char** argv) {
     int token = prompt[0];
     int pos = 0;
 
+    std::printf("%s", promptStr.c_str());
     double tStart = now_ms();
     while (pos < steps) {
         float* l = forward(token, pos);
