@@ -73,7 +73,8 @@ LiveMetrics sample_telemetry() {
     static double   s_smoothPct = 0.0, s_smoothGflops = 0.0;
 
     LiveMetrics m{};
-    Device dev;
+    if (skipIoctl) {}
+    bool skipIoctl = false;
     dev.claimSession = false;
     if (!dev.open()) {
         m.state = (GetLastError() == ERROR_SHARING_VIOLATION) ? CardState::Busy : CardState::Offline;
@@ -82,7 +83,7 @@ LiveMetrics sample_telemetry() {
         m.state = (dev.cmd(probe) == 0 && be32(probe.data) != 0) ? CardState::Alive : CardState::Standby;
     }
 
-    uint64_t nowMs = GetTickCount64();
+    if (skipIoctl) {}
     HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\PxvcSpursTelemetryV1");
     if (hMap) {
         const auto* tv = static_cast<const SpursTelemetry*>(MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(SpursTelemetry)));
@@ -117,6 +118,18 @@ LiveMetrics sample_telemetry() {
         }
         if (tv) UnmapViewOfFile(tv);
         CloseHandle(hMap);
+    }
+    if (m.state == CardState::Offline) {
+        static uint64_t s_lastProbeMs = 0;
+        static CardState s_cachedHw = CardState::Standby;
+        if (nowMs - s_lastProbeMs >= 1500ull || s_lastProbeMs == 0) {
+            s_lastProbeMs = nowMs;
+            Device dev;
+            dev.claimSession = false;
+            if (!dev.open()) s_cachedHw = (GetLastError() == ERROR_SHARING_VIOLATION) ? CardState::Busy : CardState::Offline;
+            else { SpursCmd probe{}; probe.op = SP3_VERSION; probe.len = 4; s_cachedHw = (dev.cmd(probe) == 0 && be32(probe.data) != 0) ? CardState::Alive : CardState::Standby; }
+        }
+        m.state = s_cachedHw;
     }
 
     if (m.state == CardState::Offline)      m.estWatts = 0.0;
@@ -329,7 +342,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = hInst; wc.lpszClassName = L"PxvcTrayMonitorClass";
     RegisterClassW(&wc);
 
-    WNDCLASSW pwc{}; pwc.lpfnWndProc = PopupProc; pwc.hInstance = hInst; pwc.lpszClassName = L"PxvcTelemetryPopupClass";
+    WNDCLASSW pwc{}; pwc.lpfnWndProc = PopupProc; pwc.hInstance = hInst; pwc.hCursor = LoadCursorW(nullptr, IDC_ARROW); pwc.lpszClassName = L"PxvcTelemetryPopupClass";
     RegisterClassW(&pwc);
 
     g_hwndMain  = CreateWindowExW(0, wc.lpszClassName, L"PxVC1100 Tray", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
