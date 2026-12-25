@@ -73,3 +73,13 @@ g++ -O2 -march=native -std=c++20 -Iinclude src/ggml_spursengine.cpp src/test_ggm
 # Serve over Ollama & OpenAI-compatible HTTP API on http://127.0.0.1:11434
 .\pxvc_server.exe --q4 -m .\(\models\SmolLM2-135M-\)Instruct-Q4_K_M.gguf
 ```
+
+## Acknowledgments & References
+This project builds on open-source reverse engineering, compilers, and LLM runtimes across the Cell/B.E. and `ggml` ecosystems:
+* **`spursengine-linux`:** Linux kernel driver and user-space reverse-engineering of the Toshiba SpursEngine SE1000 (`sp3` IOCTLs, MeP firmware loading/boot sequence, and XDR DRAM mapping), which served as the protocol blueprint for `include/pxvc_transport.hpp`.
+* **IBM Cell Broadband Engine SDK (`spu-gcc` / `spu_intrinsics.h` / `spu_mfcio.h`):** SPU C/C++ cross-compiler toolchain, 128-bit SIMD intrinsics (`spu_madd`, `spu_shuffle`, `spu_convtf`), and MFC DMA channel primitives (`mfc_get`, `mfc_put`) used in `spu/llama_matmul_q4.c`.
+* **`llama.cpp` & `ggml` (`ggml-org/llama.cpp`):** GGUF file container specification, `Q4_0` / `Q4_K` / `Q6_K` block quantization formats, and the `GGML_BACKEND_API_VERSION 3` plugin interface (`llama.cpp-backend/ggml-spursengine/`).
+* **`llama2.c` (`karpathy/llama2.c`):** Clean reference Llama-2 forward-pass architecture and `.bin` checkpoint layout used for the standalone `pxvc_llama.exe` engine.
+* **Upstream Models:**
+  * `roneneldan/TinyStories` (`TinyStories-15M` and `TinyStories-110M`)
+  * `HuggingFaceTB/SmolLM-135M` and `HuggingFaceTB/SmolLM2-135M-Instruct` / `SmolLM2-360M-Instruct`
