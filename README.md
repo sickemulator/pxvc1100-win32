@@ -165,24 +165,12 @@ curl -s http://127.0.0.1:11434/api/generate \
 • Chat completion (POST /api/chat):bash
 curl -s http://127.0.0 \
   -d '{"model":"nejtron50M.gguf","messages":[{"role":"user","content":"Tell me a short story about owls."}],"stream":false}'
-Use code with caution.
 
 3. Connect Open WebUI, Continue, or OpenAI Python SDK
 
 • Open WebUI (Ollama mode): Open WebUI connects automatically to http://127.0.0.1:11434 out of the box and discovers your loaded .gguf or .bin model via /api/tags.
 • Open WebUI / Zoo Code / Continue (OpenAI mode): Add http://127.0.0 with any placeholder key (e.g., spursengine).
 • Python openai SDK:python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://127.0.0", api_key="spursengine")
-resp = client.chat.completions.create(
-    model="nejtron50M.gguf",
-    messages=[{"role": "user", "content": "Tell me a short story about owls."}],
-    max_tokens=96,
-    temperature=0.0,
-)
-print(resp.choices[0].message.content)
-Use code with caution.
 
 Hardware Power Management & Cold-Boot Notes
 
