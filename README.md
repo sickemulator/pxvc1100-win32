@@ -18,17 +18,21 @@ LLM Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)
 
 Transformer weights stay permanently resident inside the PxVC1100's onboard 128 MB XDR DRAM (~12.8 GB/s), eliminating PCIe 1.1 x1 weight streaming during token generation. Models can be loaded either from llama2.c .bin checkpoints (quantized on load to Q8_0 or Q4_0) or directly from GGUF v2/v3 files (Nejtron-1-50M-Instruct, SmolLM-135M, etc.) with Grouped-Query Attention (GQA) and hybrid XDR/host classifier placement:
 
-Model	Format	Parameters	Precision	XDR DRAM Used	Throughput
+Model	Format	Parameters	Precision / Mode	XDR DRAM Used	Throughput
+stories15M
+	.bin	15M	Q4_0 (--fused4)	12.59 MB	54.94 tok/s (1146.7 ms, 63 tok)
+stories15M
+	.bin	15M	Q4_0 (--q4)	12.59 MB	43.90 tok/s (1435.2 ms, 63 tok)
+stories15M
+	.bin	15M	Q8_0 (--q8)	19.10 MB	37.17 tok/s (1695.0 ms, 63 tok)
 stories15M
 	.bin	15M	FP32	57.94 MB	34.14 tok/s (1845.5 ms, 63 tok)
-stories15M
-	.bin	15M	Q8_0 (8-bit)	19.10 MB	37.17 tok/s (1695.0 ms, 63 tok)
-stories15M
-	.bin	15M	Q4_0 (4-bit)	12.59 MB	37.10 tok/s (1698.0 ms, 63 tok)
 stories42M
-	.bin	42M	Q8_0 (8-bit)	49.47 MB	25.21 tok/s (2499.2 ms, 63 tok)
+	.bin	42M	Q8_0 (--q8)	49.47 MB	25.21 tok/s (2499.2 ms, 63 tok)
 stories110M
-	.bin	110M	Q4_0 (4-bit)	68.88 MB	14.14 tok/s (4454.5 ms, 63 tok)
+	.bin	110M	Q4_0 (--fused4)	68.88 MB	15.79 tok/s (3989.5 ms, 63 tok)
+stories110M
+	.bin	110M	Q4_0 (--q4)	68.88 MB	14.14 tok/s (4454.5 ms, 63 tok)
 Nejtron-1-50M
 	.gguf	51.9M (14L)	Q8_0 (8-bit)	61.00 MB (wcls=SPE)	10.97 tok/s (8656.9 ms, 95 tok)
 SmolLM-135M
@@ -38,12 +42,12 @@ LLM Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)Export to Sheets
 
 Key Optimizations
 
-• SPU-Side Multi-Op Fused FFN (cmd = 3 + Onboard XDR Barrier): Executes [w1, w3] -> fast_silu -> w2 across all 4 SPEs in a single PCIe round-trip using an onboard XDR barrier (~200 ns latency) and double-buffered w_row[2][2] MFC DMA prefetches, cutting DeviceIoControl dispatches from 49 down to 37 per token (14.14 tok/s on stories110M).
+• SPU-Side Multi-Op Attention + FFN Fusion (cmd = 4, --fused4): Executes Wo -> Residual + RMSNorm -> W1/W3 + fast_silu -> W2 + Final Residual across all 4 SPEs in a single PCIe round-trip using stall-guarded onboard XDR barriers (scratch_ea + 24576), cutting DeviceIoControl dispatches down to 2 per layer (1,600 calls for 63 tokens on stories110M -> 15.79 tok/s; 832 calls on stories15M -> 54.94 tok/s).
+• SPU-Side Fused FFN Batching (cmd = 3, --q4): Executes [w1, w3] -> fast_silu -> w2 in a single PCIe round-trip with double-buffered w_row MFC DMA prefetches (14.14 tok/s on stories110M, 43.90 tok/s on stories15M).
+• Per-Phase Hardware Telemetry ([profile]): Built-in microsecond-resolution breakdown of submit, wait+poll (with poll counts), retrieve, and host overhead.
 • Persistent 4-SPE Worker Pool: Launches 4 SP3 threads once at startup, polling 128-byte XDR control/status slots without per-layer thread creation overhead.
 • Hardware Fixed-Point SIMD Unpacking: Uses Cell SPU spu_convtf(..., 24) (Q8_0) and spu_convtf(..., 28) (Q4_0) to convert signed quantized weights directly to vec_float4 in hardware.
-• Single-XFER Job Submission: Packs the input vector x immediately before the 4 ctrl descriptors in a single DeviceIoControl(IOCTL_SPURS_XFER) call (xOff = maxInBytes - xBytesAligned), eliminating PCIe round-trips and write-ordering races.
-• Fused QKV Projections (.bin engine): Interleaves [wq, wk, wv] per transformer layer alongside fused SPU FFN batching.
-• Overlapped Double-Buffered MFC DMA: Alternates Tag 0 and Tag 1 mfc_get prefetches with unrolled spu_madd SIMD dot products and <= 16 KB chunked mfc_put writebacks.
+• Single-XFER Job Submission: Packs input vectors immediately before the 4 ctrl descriptors in a single DeviceIoControl(IOCTL_SPURS_XFER) call, eliminating PCIe round-trips and write-ordering races.
 
 Repository Structure
 
@@ -56,12 +60,12 @@ pxvc1100-win32/
 │   ├── multi_spe.c             # 4-SPE concurrent SIMD benchmark kernel
 │   ├── llama_matmul.c          # Persistent 4-SPE FP32 SIMD matmul worker
 │   ├── llama_matmul_q8.c       # Persistent 4-SPE Q8_0 (8-bit) SIMD matmul worker
-│   └── llama_matmul_q4.c       # Persistent 4-SPE Q4_0 worker + SPU-side fused FFN batching (cmd=3)
+│   └── llama_matmul_q4.c       # Persistent 4-SPE Q4_0 worker + fused FFN (cmd=3) & Attn+FFN (cmd=4)
 ├── src/
 │   ├── pxvc_run_spe.cpp        # Host runner for hello_spe.elf
 │   ├── pxvc_multi_spe.cpp      # Host runner for 4-SPE parallel benchmark
 │   ├── pxvc_test_matmul.cpp    # Layer-0 768x288 matmul numerical verification against CPU
-│   ├── pxvc_llama.cpp          # CLI Llama2 .bin inference engine (FP32 / --q8 / --q4 + [profile])
+│   ├── pxvc_llama.cpp          # CLI Llama2 .bin inference engine (FP32 / --q8 / --q4 / --fused4 + [profile])
 │   ├── pxvc_gguf.cpp           # Native GGUF v2/v3 model loader & 4-SPE inference runner
 │   └── pxvc_server.cpp         # Unified .gguf/.bin Ollama (/api/*) & OpenAI (/v1/*) HTTP server
 └── models/                     # Place .gguf or .bin checkpoints & tokenizer.bin here
@@ -106,14 +110,14 @@ powershell
 # Build Llama2 4-SPE CLI binary
 C:\msys64\ucrt64\bin\g++.exe -O2 -std=c++20 -Iinclude src\pxvc_llama.cpp -o pxvc_llama.exe -lsetupapi
 
-# Run stories15M in FP32 (57.94 MB -> 34.14 tok/s)
-.\pxvc_llama.exe -m models\stories15M.bin -i "Once upon a time" -n 64 -t 0.0
+# Run stories15M in Q4_0 with fused Attention+FFN (cmd=4 -> 54.94 tok/s)
+.\pxvc_llama.exe --fused4 -m models\stories15M.bin -i "Once upon a time" -n 64 -t 0.0
 
 # Run stories42M in 8-bit Q8_0 (49.47 MB -> 25.21 tok/s)
 .\pxvc_llama.exe --q8 -m models\stories42M.bin -i "Once upon a time" -n 64 -t 0.0
 
-# Run stories110M in 4-bit Q4_0 with SPU-side fused FFN batching (68.88 MB -> 14.14 tok/s)
-.\pxvc_llama.exe --q4 -m models\stories110M.bin -i "Once upon a time" -n 64 -t 0.0
+# Run stories110M in Q4_0 with fused Attention+FFN (cmd=4 -> 15.79 tok/s)
+.\pxvc_llama.exe --fused4 -m models\stories110M.bin -i "Once upon a time" -n 64 -t 0.0
 Use code with caution.
 
 CLI Options (pxvc_llama.exe)
@@ -125,7 +129,8 @@ CLI Options (pxvc_llama.exe)
 • -t <float>: Sampling temperature (0.0 = greedy deterministic argmax)
 • -s <int>: RNG seed when temperature > 0
 • --q8: Quantize weights on load to 8-bit Q8_0 (llama_matmul_q8.elf)
-• --q4: Quantize weights on load to 4-bit Q4_0 (llama_matmul_q4.elf, includes SPU-side fused FFN cmd = 3)
+• --q4: Quantize weights on load to 4-bit Q4_0 with SPU-side fused FFN (cmd = 3)
+• --fused4: Quantize weights on load to 4-bit Q4_0 with full SPU-side Attention-Output + RMSNorm + FFN fusion (cmd = 4)
 
 Unified Ollama + OpenAI Local Server (pxvc_server.exe)
 
@@ -147,14 +152,14 @@ Use code with caution.
 2. Query via Native Ollama API (http://127.0.0.1:11434/api/*)
 
 • List loaded models (GET /api/tags):bash
-curl -s http://127.0.0.1:11434/api/tags
 Use code with caution.
-• Text completion (POST /api/generate):bash
+curl -s 127.0.0
+* **Text completion (`POST /api/generate`):**
+```bash
 curl -s http://127.0.0.1:11434/api/generate \
   -d '{"model":"nejtron50M.gguf","prompt":"Once upon a time","stream":false}'
-Use code with caution.
 • Chat completion (POST /api/chat):bash
-curl -s http://127.0.0.1:11434/api/chat \
+curl -s http://127.0.0 \
   -d '{"model":"nejtron50M.gguf","messages":[{"role":"user","content":"Tell me a short story about owls."}],"stream":false}'
 Use code with caution.
 
