@@ -155,6 +155,85 @@ static void stream_rows(unsigned long long ea0, unsigned long long ea1, unsigned
 }
 #endif
 
+static float x_tile[8][2048] __attribute__((aligned(128)));
+
+static inline void dot_q4_row_m(const unsigned char *row_bytes, unsigned int M, unsigned int n, float *out_m)
+{
+    unsigned int num_blocks   = n >> 5;
+    unsigned int scales_bytes = (num_blocks * 4u + 15u) & ~15u;
+    const float *scales       = (const float *)row_bytes;
+    const vec_uchar16 *qvecs  = (const vec_uchar16 *)(row_bytes + scales_bytes);
+
+    vec_float4 tot[8];
+    for (unsigned int m = 0; m < M; ++m) tot[m] = spu_splats(0.0f);
+    vec_uint4 vshift = { 4u, 0u, 4u, 0u };
+    vec_uint4 vmask  = spu_splats(0xF0000000u);
+
+    for (unsigned int b = 0; b < num_blocks; ++b) {
+        vec_float4  vscale = spu_splats(scales[b]);
+        vec_uchar16 packed = qvecs[b];
+
+        vec_float4 w0 = spu_convtf((vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b0), vshift), vmask), 28);
+        vec_float4 w1 = spu_convtf((vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b1), vshift), vmask), 28);
+        vec_float4 w2 = spu_convtf((vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b2), vshift), vmask), 28);
+        vec_float4 w3 = spu_convtf((vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b3), vshift), vmask), 28);
+        vec_float4 w4 = spu_convtf((vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b4), vshift), vmask), 28);
+        vec_float4 w5 = spu_convtf((vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b5), vshift), vmask), 28);
+        vec_float4 w6 = spu_convtf((vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b6), vshift), vmask), 28);
+        vec_float4 w7 = spu_convtf((vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b7), vshift), vmask), 28);
+
+        unsigned int boff = b << 3;
+        for (unsigned int m = 0; m < M; ++m) {
+            const vec_float4 *xb = ((const vec_float4 *)x_tile[m]) + boff;
+            vec_float4 s0 = spu_mul(w0, xb[0]);
+            vec_float4 s1 = spu_mul(w1, xb[1]);
+            s0 = spu_madd(w2, xb[2], s0);
+            s1 = spu_madd(w3, xb[3], s1);
+            s0 = spu_madd(w4, xb[4], s0);
+            s1 = spu_madd(w5, xb[5], s1);
+            s0 = spu_madd(w6, xb[6], s0);
+            s1 = spu_madd(w7, xb[7], s1);
+            tot[m] = spu_madd(spu_add(s0, s1), vscale, tot[m]);
+        }
+    }
+    for (unsigned int m = 0; m < M; ++m) {
+        out_m[m] = spu_extract(tot[m], 0) + spu_extract(tot[m], 1) + spu_extract(tot[m], 2) + spu_extract(tot[m], 3);
+    }
+}
+
+static void run_matmul_slice_m(unsigned long long w_ea, unsigned int M, unsigned int n,
+                               unsigned int row_start, unsigned int row_count, unsigned int stride)
+{
+    if (row_count == 0u || M == 0u) return;
+    unsigned long long ea0 = w_ea + (unsigned long long)row_start * (unsigned long long)stride;
+    unsigned int rpc       = CHUNK_BYTES / stride;
+    if (rpc == 0u) rpc = 1u;
+    unsigned int nchunks   = (row_count + rpc - 1u) / rpc;
+    float tmp_m[8];
+
+    issue_chunk(0u, 0u, ea0, 0ULL, 1u, rpc, row_count, stride);
+    if (nchunks > 1u) issue_chunk(1u, 1u, ea0, 0ULL, 1u, rpc, row_count, stride);
+
+    unsigned int b = 0u, row0 = 0u;
+    for (unsigned int c = 0u; c < nchunks; ++c) {
+        mfc_write_tag_mask(1u << b);
+        mfc_read_tag_status_all();
+        if (c + 2u < nchunks) {
+            unsigned int pb = (b == 0u) ? 2u : (b - 1u);
+            issue_chunk(c + 2u, pb, ea0, 0ULL, 1u, rpc, row_count, stride);
+        }
+        unsigned int rows = row_count - row0;
+        if (rows > rpc) rows = rpc;
+        for (unsigned int r = 0u; r < rows; ++r) {
+            dot_q4_row_m(wbuf[0][b] + r * stride, M, n, tmp_m);
+            for (unsigned int m = 0u; m < M; ++m) {
+                y_out[m * row_count + row0 + r] = tmp_m[m];
+            }
+        }
+        row0 += rows;
+        if (++b == NBUF) b = 0u;
+    }
+}
 static void run_matmul_slice(unsigned long long w_ea, unsigned int n,
                              unsigned int row_start, unsigned int row_count, unsigned int row_stride)
 {
@@ -380,6 +459,49 @@ int main(vector unsigned int arg)
             continue;
         }
 
+        if (ctrl[1] == 6u) {
+            unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[2];
+            unsigned long long x_ea = ea_hi | (unsigned long long)ctrl[3];
+            unsigned long long y_ea = ea_hi | (unsigned long long)ctrl[4];
+            unsigned int n          = ctrl[5];
+            unsigned int row_start  = ctrl[6];
+            unsigned int row_count  = ctrl[7];
+            unsigned int row_stride = ctrl[8];
+            unsigned int M          = ctrl[9];
+
+            if (M == 0u || M > 8u || n > 2048u || row_count > 2048u) {
+                stat[2] = 0xBAD00006u;
+                stat[0] = last_seq;
+                mfc_put(stat, stat_ea, 128, 0, 0, 0);
+                mfc_write_tag_mask(1u << 0);
+                mfc_read_tag_status_all();
+                continue;
+            }
+            for (unsigned int m = 0u; m < M; ++m) {
+                mfc_get(x_tile[m], x_ea + (unsigned long long)m * (unsigned long long)n * sizeof(float),
+                        n * sizeof(float), 0, 0, 0);
+            }
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+
+            run_matmul_slice_m(w_ea, M, n, row_start, row_count, row_stride);
+
+            unsigned int d_total = row_count << 2;
+            for (unsigned int m = 0u; m < M; ++m) {
+                mfc_put(&y_out[m * row_count],
+                        y_ea + ((unsigned long long)m * (unsigned long long)d_total + (unsigned long long)row_start) * sizeof(float),
+                        row_count * sizeof(float), 0, 0, 0);
+            }
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+
+            stat[2] = 0u;
+            stat[0] = last_seq;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            continue;
+        }
         if (ctrl[1] == 5u) {
             /* cmd 5: cross-layer fusion with a device-resident residual stream.
              *   mode bit0 LAYER  : Wo + residual + RMSNorm + W1/W3/SwiGLU + W2 + residual (as cmd 4), but the
