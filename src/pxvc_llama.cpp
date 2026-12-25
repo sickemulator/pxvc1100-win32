@@ -68,8 +68,17 @@ static double now_ms() {
 // ============================================================================
 // PART 2: Persistent 4-SPE Matrix-Vector Multiplication Pool (FP32 + Q8 + Q4)
 // ============================================================================
+static double now_ms();
+
 class SpuMatmulPool {
 public:
+    struct Timing {
+        double submit_ms = 0.0;
+        double wait_ms = 0.0;
+        double retrieve_ms = 0.0;
+        uint64_t calls = 0;
+        uint64_t polls = 0;
+    } timing;
     enum class QuantMode { FP32 = 0, Q8 = 1, Q4 = 2 };
 
     static constexpr int NUM_SPE = 4;
@@ -263,10 +272,14 @@ public:
             put_be32(slot + 28, rowsPerSpe);
             put_be32(slot + 32, row_stride(n));
         }
+        double phaseStart = now_ms();
         dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
+        timing.submit_ms += now_ms() - phaseStart;
 
+        phaseStart = now_ms();
         while (true) {
             dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            ++timing.polls;
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) {
                 if (be32(dmaStat + i * 128) != seq) {
@@ -276,8 +289,12 @@ public:
             }
             if (done) break;
         }
+        timing.wait_ms += now_ms() - phaseStart;
 
+        phaseStart = now_ms();
         dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
+        timing.retrieve_ms += now_ms() - phaseStart;
+        ++timing.calls;
         for (uint32_t r = 0; r < d; ++r) y[r] = be2f(dmaY + r * 4);
     }
 
@@ -336,37 +353,45 @@ struct Tokenizer {
         return -1;
     }
 
-    std::vector<int> encode(const std::string& text) const {
-        std::vector<int> tokens;
-        tokens.push_back(1);
-        if (!text.empty()) {
-            int dummy = str_lookup(" ");
-            if (dummy != -1) tokens.push_back(dummy);
-        }
-        for (size_t i = 0; i < text.size(); ++i) {
-            std::string ch(1, text[i]);
-            int id = str_lookup(ch);
-            if (id != -1) tokens.push_back(id);
-        }
-        while (true) {
-            float best_score = -1e10f;
-            int best_id = -1;
-            int best_idx = -1;
-            for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-                std::string merged = vocab[tokens[i]] + vocab[tokens[i + 1]];
-                int id = str_lookup(merged);
-                if (id != -1 && vocab_scores[id] > best_score) {
-                    best_score = vocab_scores[id];
-                    best_id = id;
-                    best_idx = int(i);
-                }
-            }
-            if (best_idx == -1) break;
-            tokens[best_idx] = best_id;
-            tokens.erase(tokens.begin() + best_idx + 1);
-        }
-        return tokens;
-    }
+     std::vector<int> encode(const std::string& text) const {
+     int uTok = str_lookup("<|user|>"), aTok = str_lookup("<|assistant|>"), eTok = str_lookup("<|end|>");
+     bool isChat = (uTok != -1 && aTok != -1 && eTok != -1);
+
+     std::vector<int> tokens;
+     if (!isChat) tokens.push_back(1);
+     if (!text.empty()) {
+         int dummy = str_lookup(" ");
+         if (dummy != -1) tokens.push_back(dummy);
+     }
+     for (size_t i = 0; i < text.size(); ++i) {
+         std::string ch(1, text[i]);
+         int id = str_lookup(ch);
+         if (id != -1) tokens.push_back(id);
+     }
+     while (true) {
+         float best_score = -1e10f;
+         int best_id = -1;
+         int best_idx = -1;
+         for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+             std::string merged = vocab[tokens[i]] + vocab[tokens[i + 1]];
+             int id = str_lookup(merged);
+             if (id != -1 && vocab_scores[id] > best_score) {
+                 best_score = vocab_scores[id];
+                 best_id = id;
+                 best_idx = int(i);
+             }
+         }
+         if (best_idx == -1) break;
+         tokens[best_idx] = best_id;
+         tokens.erase(tokens.begin() + best_idx + 1);
+     }
+     if (isChat) {
+         tokens.insert(tokens.begin(), uTok);
+         tokens.push_back(eTok);
+         tokens.push_back(aTok);
+     }
+     return tokens;
+ }
 };
 
 static void rmsnorm(float* o, const float* x, const float* weight, int size) {
@@ -669,20 +694,30 @@ int main(int argc, char** argv) {
         int next = (pos + 1 < int(prompt.size()))
             ? prompt[pos + 1]
             : sample_topp(l, cfg.vocab_size);
-        pos++;
-        if (next == 1) break;
-        const std::string& piece = tok.vocab[next];
-        if (piece.size() == 6 && piece.rfind("<0x", 0) == 0) {
-            unsigned int byteVal = 0;
-            std::sscanf(piece.c_str() + 3, "%02x", &byteVal);
-            std::putchar(int(byteVal));
-        } else {
-            std::printf("%s", piece.c_str());
-        }
-        std::fflush(stdout);
-        token = next;
+     pos++;
+     if (next == 1 || tok.vocab[next] == "<|end|>" || tok.vocab[next] == "<|endoftext|>") break;
+     if (pos >= int(prompt.size())) {
+         const std::string& piece = tok.vocab[next];
+         if (piece.size() == 6 && piece.rfind("<0x", 0) == 0) {
+             unsigned int byteVal = 0;
+             std::sscanf(piece.c_str() + 3, "%02x", &byteVal);
+             std::putchar(int(byteVal));
+         } else {
+             std::printf("%s", piece.c_str());
+         }
+         std::fflush(stdout);
+     }
+     token = next;
     }
     double elapsed = now_ms() - tStart;
+    const auto& tm = pool.timing;
+    const double card_ms = tm.submit_ms + tm.wait_ms + tm.retrieve_ms;
+    std::printf("\n[profile] matmul calls: %llu; status polls: %llu\n",
+                (unsigned long long)tm.calls, (unsigned long long)tm.polls);
+    std::printf("[profile] submit: %.3f ms; wait+poll: %.3f ms; retrieve: %.3f ms\n",
+                tm.submit_ms, tm.wait_ms, tm.retrieve_ms);
+    std::printf("[profile] host+conversion+other: %.3f ms; elapsed: %.3f ms\n",
+                elapsed - card_ms, elapsed);
     std::printf("\n\n4-SPE SpursEngine achieved tok/s: %.2f (%d tokens in %.1f ms)\n",
                 double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);
     return 0;
