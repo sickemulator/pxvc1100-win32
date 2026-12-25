@@ -1,346 +1,199 @@
 README.md
 
-
-
 pxvc1100-win32
 
+Open-source Windows x64 userspace runtime and LLM inference engine for the Leadtek WinFast PxVC1100 PCIe accelerator (Toshiba SpursEngine SE1000 — 4× Cell Synergistic Processing Elements @ 1.5 GHz + 128 MB XDR DRAM).
+This project bypasses legacy 2008 video-transcoding SDKs to communicate directly with the signed PxVC1100.sys WDF kernel driver via dynamic PnP SetupAPI device discovery, boot the onboard Toshiba MeP SP3 control runtime, manage 128-byte aligned XDR DRAM DMA transfers, and execute arbitrary Cell SPU SIMD binaries across all 4 SPEs concurrently on modern Windows 10/11 x64—including a native GGUF v2/v3 loader (pxvc_gguf.exe) and a unified Ollama + OpenAI REST HTTP server (pxvc_server.exe).
 
+Hardware & Architecture Overview
 
-Open-source Windows x64 userspace runtime and LLM inference engine for the Leadtek WinFast PxVC1100 PCIe accelerator (Toshiba SpursEngine SE1000 � 4� Cell Synergistic Processing Elements @ 1.5 GHz + 128 MB XDR DRAM).
+• Accelerator: Leadtek WinFast PxVC1100 (PCI\VEN_102F&DEV_01BA&SUBSYS_6688107D&REV_01)
+• Processor: Toshiba SpursEngine SE1000
+	• 4× Cell SPEs @ 1.5 GHz (256 KB Local Store per SPE, 128-bit SIMD, big-endian)
+	• 128 MB XDR DRAM (~12.8 GB/s onboard bandwidth) shared across host DMA and all 4 SPEs
+	• Toshiba MeP Control Core running SP3 runtime (v1.00.00.04 / command protocol 1.5.2.1)
+• Driver Interface: Signed Leadtek/Toshiba x64 WDF driver (PxVC1100.sys, discovered dynamically via GUID_DEVINTERFACE_PXVC1100 {5c637fdc-8f9a-4e7a-9c1e-cb272fc1d2a0})
 
-This project bypasses legacy 2008 video-transcoding SDKs to communicate directly with the signed PxVC1100.sys WDF kernel driver via dynamic PnP SetupAPI device discovery, boot the onboard Toshiba MeP SP3 control runtime, manage 128-byte aligned XDR DRAM DMA transfers, and execute arbitrary Cell SPU SIMD binaries across all 4 SPEs concurrently on modern Windows 10/11 x64�including a native GGUF v2/v3 loader (pxvc\_gguf.exe) and a unified Ollama + OpenAI REST HTTP server (pxvc\_server.exe).
+LLM Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)
 
+Transformer weights stay permanently resident inside the PxVC1100's onboard 128 MB XDR DRAM (~12.8 GB/s), eliminating PCIe 1.1 x1 weight streaming during token generation. Models can be loaded either from llama2.c .bin checkpoints (quantized on load to Q8_0 or Q4_0) or directly from GGUF v2/v3 files (Nejtron-1-50M-Instruct, SmolLM-135M, etc.) with Grouped-Query Attention (GQA) and hybrid XDR/host classifier placement:
 
-
-Hardware \& Architecture Overview
-
-
-
-� Accelerator: Leadtek WinFast PxVC1100 (PCI\\VEN\_102F\&DEV\_01BA\&SUBSYS\_6688107D\&REV\_01)
-
-� Processor: Toshiba SpursEngine SE1000
-
-&#x09;� 4� Cell SPEs @ 1.5 GHz (256 KB Local Store per SPE, 128-bit SIMD, big-endian)
-
-&#x09;� 128 MB XDR DRAM (\~12.8 GB/s onboard bandwidth) shared across host DMA and all 4 SPEs
-
-&#x09;� Toshiba MeP Control Core running SP3 runtime (v1.00.00.04 / command protocol 1.5.2.1)
-
-� Driver Interface: Signed Leadtek/Toshiba x64 WDF driver (PxVC1100.sys, discovered dynamically via GUID\_DEVINTERFACE\_PXVC1100 {5c637fdc-8f9a-4e7a-9c1e-cb272fc1d2a0})
-
-
-
-LLM Inference Benchmarks (4� Cell SPEs @ 1.5 GHz)
-
-
-
-Transformer weights stay permanently resident inside the PxVC1100's onboard 128 MB XDR DRAM (\~12.8 GB/s), eliminating PCIe 1.1 x1 weight streaming during token generation. Models can be loaded either from llama2.c .bin checkpoints (quantized on load to Q8\_0 or Q4\_0) or directly from GGUF v2/v3 files (SmolLM-135M, etc.) with Grouped-Query Attention (GQA) and hybrid XDR/host classifier placement:
-
-
-
-Model	Format	Parameters	Precision	XDR DRAM Used	Throughput (63 Tokens)
-
+Model	Format	Parameters	Precision	XDR DRAM Used	Throughput
 stories15M
-
-&#x09;.bin	15M	FP32	57.94 MB	34.14 tok/s (1845.5 ms)
-
+	.bin	15M	FP32	57.94 MB	34.14 tok/s (1845.5 ms, 63 tok)
 stories15M
-
-&#x09;.bin	15M	Q8\_0 (8-bit)	19.10 MB	37.17 tok/s (1695.0 ms)
-
+	.bin	15M	Q8_0 (8-bit)	19.10 MB	37.17 tok/s (1695.0 ms, 63 tok)
 stories15M
-
-&#x09;.bin	15M	Q4\_0 (4-bit)	12.59 MB	37.10 tok/s (1698.0 ms)
-
+	.bin	15M	Q4_0 (4-bit)	12.59 MB	37.10 tok/s (1698.0 ms, 63 tok)
 stories42M
-
-&#x09;.bin	42M	Q8\_0 (8-bit)	49.47 MB	25.21 tok/s (2499.2 ms)
-
+	.bin	42M	Q8_0 (8-bit)	49.47 MB	25.21 tok/s (2499.2 ms, 63 tok)
 stories110M
-
-&#x09;.bin	110M	Q4\_0 (4-bit)	68.88 MB	13.04 tok/s (4830.0 ms)
-
+	.bin	110M	Q4_0 (4-bit)	68.88 MB	14.14 tok/s (4454.5 ms, 63 tok)
+Nejtron-1-50M
+	.gguf	51.9M (14L)	Q8_0 (8-bit)	61.00 MB (wcls=SPE)	10.97 tok/s (8656.9 ms, 95 tok)
 SmolLM-135M
+	.gguf	135M (30L, GQA 9/3)	Q4_0 (4-bit)	67.50 MB (wcls=Host)	4.14 tok/s (15206.2 ms, 63 tok)
 
-&#x09;.gguf	135M (30L, GQA 9/3)	Q4\_0 (4-bit)	67.50 MB (wcls=Host)	4.14 tok/s (15206.2 ms)
-
-
-
-LLM Inference Benchmarks (4� Cell SPEs @ 1.5 GHz)Export to Sheets
-
-
+LLM Inference Benchmarks (4× Cell SPEs @ 1.5 GHz)Export to Sheets
 
 Key Optimizations
 
-
-
-� Persistent 4-SPE Worker Pool: Launches 4 SP3 threads once at startup, polling 128-byte XDR control/status slots without per-layer thread creation overhead.
-
-� Hardware Fixed-Point SIMD Unpacking: Uses Cell SPU spu\_convtf(..., 24) (Q8\_0) and spu\_convtf(..., 28) (Q4\_0) to convert signed quantized weights directly to vec\_float4 in hardware.
-
-� Single-XFER Job Submission: Packs the input vector x immediately before the 4 ctrl descriptors in a single DeviceIoControl(IOCTL\_SPURS\_XFER) call (xOff = maxInBytes - xBytesAligned), eliminating PCIe round-trips and write-ordering races.
-
-� Fused QKV \& SwiGLU Projections (.bin engine): Interleaves \[wq, wk, wv] and \[w1, w3] per transformer layer, cutting dispatches per token from 43 down to 25.
-
-� Overlapped Double-Buffered MFC DMA: Alternates Tag 0 and Tag 1 mfc\_get prefetches with unrolled spu\_madd SIMD dot products and <= 16 KB chunked mfc\_put writebacks.
-
-
+• SPU-Side Multi-Op Fused FFN (cmd = 3 + Onboard XDR Barrier): Executes [w1, w3] -> fast_silu -> w2 across all 4 SPEs in a single PCIe round-trip using an onboard XDR barrier (~200 ns latency) and double-buffered w_row[2][2] MFC DMA prefetches, cutting DeviceIoControl dispatches from 49 down to 37 per token (14.14 tok/s on stories110M).
+• Persistent 4-SPE Worker Pool: Launches 4 SP3 threads once at startup, polling 128-byte XDR control/status slots without per-layer thread creation overhead.
+• Hardware Fixed-Point SIMD Unpacking: Uses Cell SPU spu_convtf(..., 24) (Q8_0) and spu_convtf(..., 28) (Q4_0) to convert signed quantized weights directly to vec_float4 in hardware.
+• Single-XFER Job Submission: Packs the input vector x immediately before the 4 ctrl descriptors in a single DeviceIoControl(IOCTL_SPURS_XFER) call (xOff = maxInBytes - xBytesAligned), eliminating PCIe round-trips and write-ordering races.
+• Fused QKV Projections (.bin engine): Interleaves [wq, wk, wv] per transformer layer alongside fused SPU FFN batching.
+• Overlapped Double-Buffered MFC DMA: Alternates Tag 0 and Tag 1 mfc_get prefetches with unrolled spu_madd SIMD dot products and <= 16 KB chunked mfc_put writebacks.
 
 Repository Structure
 
+text
+pxvc1100-win32/
+├── include/
+│   └── pxvc_transport.hpp      # Dynamic SetupAPI discovery, DeviceIoControl transport & XDR allocator
+├── spu/
+│   ├── hello_spe.c             # Single-SPE MFC DMA + spu_add verification kernel
+│   ├── multi_spe.c             # 4-SPE concurrent SIMD benchmark kernel
+│   ├── llama_matmul.c          # Persistent 4-SPE FP32 SIMD matmul worker
+│   ├── llama_matmul_q8.c       # Persistent 4-SPE Q8_0 (8-bit) SIMD matmul worker
+│   └── llama_matmul_q4.c       # Persistent 4-SPE Q4_0 worker + SPU-side fused FFN batching (cmd=3)
+├── src/
+│   ├── pxvc_run_spe.cpp        # Host runner for hello_spe.elf
+│   ├── pxvc_multi_spe.cpp      # Host runner for 4-SPE parallel benchmark
+│   ├── pxvc_test_matmul.cpp    # Layer-0 768x288 matmul numerical verification against CPU
+│   ├── pxvc_llama.cpp          # CLI Llama2 .bin inference engine (FP32 / --q8 / --q4 + [profile])
+│   ├── pxvc_gguf.cpp           # Native GGUF v2/v3 model loader & 4-SPE inference runner
+│   └── pxvc_server.cpp         # Unified .gguf/.bin Ollama (/api/*) & OpenAI (/v1/*) HTTP server
+└── models/                     # Place .gguf or .bin checkpoints & tokenizer.bin here
+Use code with caution.
 
-
-Show Code
-
-Download diagram SVG
-
-
-
-Building \& Running
-
-
-
+Building & Running
 
 
 Prerequisites
 
+1. Hardware & Driver: Leadtek WinFast PxVC1100 installed with the signed x64 PxVC1100.sys driver and firmware at C:\SpursEngine\libexec\leadtek\spurs_engine.img.
+2. Host Compiler: MSYS2 UCRT64 g++ (C:\msys64\ucrt64\bin\g++.exe).
+3. Cell SPU Toolchain: IBM Cell SDK 3.1 spu-gcc (e.g., via WSL2 Debian at /opt/cell/toolchain/bin/spu-gcc).
 
-
-1\. Hardware \& Driver: Leadtek WinFast PxVC1100 installed with the signed x64 PxVC1100.sys driver and firmware at C:\\SpursEngine\\libexec\\leadtek\\spurs\_engine.img.
-
-2\. Host Compiler: MSYS2 UCRT64 g++ (C:\\msys64\\ucrt64\\bin\\g++.exe).
-
-3\. Cell SPU Toolchain: IBM Cell SDK 3.1 spu-gcc (e.g., via WSL2 Debian at /opt/cell/toolchain/bin/spu-gcc).
-
-
-
-1\. Compile SPU Kernels (WSL2)
-
-
+1. Compile SPU Kernels (WSL2)
 
 bash
-
-/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/hello\_spe.c -o spu/hello\_spe.elf
-
-/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/multi\_spe.c -o spu/multi\_spe.elf
-
-/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama\_matmul.c -o spu/llama\_matmul.elf
-
-/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama\_matmul\_q8.c -o spu/llama\_matmul\_q8.elf
-
-/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama\_matmul\_q4.c -o spu/llama\_matmul\_q4.elf
-
+/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/hello_spe.c -o spu/hello_spe.elf
+/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/multi_spe.c -o spu/multi_spe.elf
+/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama_matmul.c -o spu/llama_matmul.elf
+/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama_matmul_q8.c -o spu/llama_matmul_q8.elf
+/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 spu/llama_matmul_q4.c -o spu/llama_matmul_q4.elf
 Use code with caution.
 
+2. Native GGUF Model Inference (pxvc_gguf.exe)
 
+pxvc_gguf.exe reads GGUF v2/v3 metadata, embedded BPE/SentencePiece vocabularies, special chat tokens (<|user|>, <|assistant|>, <|end|>), and pre-quantized Q4_0 / Q8_0 / F16 / F32 tensors directly without conversion:
+powershell
+# Build native GGUF runner
+C:\msys64\ucrt64\bin\g++.exe -O2 -std=c++20 -Iinclude src\pxvc_gguf.cpp -o pxvc_gguf.exe -lsetupapi
 
-2\. Native GGUF Model Inference (pxvc\_gguf.exe)
+# Run Nejtron-1-50M-Instruct-GGUF (61.00 MB -> 10.97 tok/s)
+.\pxvc_gguf.exe --q8 -m models\nejtron50M.gguf -i "<|user|>Tell me a short story about owls.<|end|><|assistant|>" -n 96
 
+# Run SmolLM-135M-Instruct-Q4_0.gguf (67.50 MB across 30 layers -> 4.14 tok/s)
+.\pxvc_gguf.exe --q4 -m models\SmolLM-135M-Q4_0.gguf -i "Once upon a time" -n 64
+Use code with caution.
 
-
-pxvc\_gguf.exe reads GGUF v2/v3 metadata, embedded BPE/SentencePiece vocabularies, and pre-quantized Q4\_0 / Q8\_0 / F16 / F32 tensors directly without conversion:
+3. CLI .bin Inference with Per-Phase Timing (pxvc_llama.exe)
 
 powershell
+# Build Llama2 4-SPE CLI binary
+C:\msys64\ucrt64\bin\g++.exe -O2 -std=c++20 -Iinclude src\pxvc_llama.cpp -o pxvc_llama.exe -lsetupapi
 
-\# Build native GGUF runner
+# Run stories15M in FP32 (57.94 MB -> 34.14 tok/s)
+.\pxvc_llama.exe -m models\stories15M.bin -i "Once upon a time" -n 64 -t 0.0
 
-C:\\msys64\\ucrt64\\bin\\g++.exe -O2 -std=c++20 -Iinclude src\\pxvc\_gguf.cpp -o pxvc\_gguf.exe -lsetupapi
+# Run stories42M in 8-bit Q8_0 (49.47 MB -> 25.21 tok/s)
+.\pxvc_llama.exe --q8 -m models\stories42M.bin -i "Once upon a time" -n 64 -t 0.0
 
-
-
-\# Run SmolLM-135M-Instruct-Q4\_0.gguf (67.50 MB across 30 layers)
-
-.\\pxvc\_gguf.exe --q4 -m models\\SmolLM-135M-Q4\_0.gguf -i "Once upon a time" -n 64
-
+# Run stories110M in 4-bit Q4_0 with SPU-side fused FFN batching (68.88 MB -> 14.14 tok/s)
+.\pxvc_llama.exe --q4 -m models\stories110M.bin -i "Once upon a time" -n 64 -t 0.0
 Use code with caution.
 
+CLI Options (pxvc_llama.exe)
 
+• -m <path>: Path to llama2.c .bin checkpoint (default: models\stories15M.bin)
+• -z <path>: Path to tokenizer.bin (default: models\tokenizer.bin)
+• -i "<text>": Input prompt string
+• -n <int>: Number of tokens to generate (default: 64)
+• -t <float>: Sampling temperature (0.0 = greedy deterministic argmax)
+• -s <int>: RNG seed when temperature > 0
+• --q8: Quantize weights on load to 8-bit Q8_0 (llama_matmul_q8.elf)
+• --q4: Quantize weights on load to 4-bit Q4_0 (llama_matmul_q4.elf, includes SPU-side fused FFN cmd = 3)
 
-3\. CLI .bin Inference (pxvc\_llama.exe)
+Unified Ollama + OpenAI Local Server (pxvc_server.exe)
 
+pxvc_server.exe loads either .gguf or .bin models into XDR DRAM and exposes both native Ollama REST endpoints (/api/tags, /api/version, /api/show, /api/generate, /api/chat) and OpenAI-compatible endpoints (/v1/models, /v1/completions, /v1/chat/completions) on http://127.0.0.1:11434. Press Ctrl+C to gracefully shut down all 4 SP3 threads and release XDR DRAM before launching another binary.
 
+1. Build & Start the Server (PowerShell)
 
 powershell
+# Build unified server binary (links SetupAPI + WinSock2)
+C:\msys64\ucrt64\bin\g++.exe -O2 -std=c++20 -Iinclude src\pxvc_server.cpp -o pxvc_server.exe -lsetupapi -lws2_32
 
-\# Build Llama2 4-SPE CLI binary
-
-C:\\msys64\\ucrt64\\bin\\g++.exe -O2 -std=c++20 -Iinclude src\\pxvc\_llama.cpp -o pxvc\_llama.exe -lsetupapi
-
-
-
-\# Run stories15M in FP32 (57.94 MB -> 34.14 tok/s)
-
-.\\pxvc\_llama.exe -m models\\stories15M.bin -i "Once upon a time" -n 64 -t 0.0
-
-
-
-\# Run stories42M in 8-bit Q8\_0 (49.47 MB -> 25.21 tok/s)
-
-.\\pxvc\_llama.exe --q8 -m models\\stories42M.bin -i "Once upon a time" -n 64 -t 0.0
-
-
-
-\# Run stories110M in 4-bit Q4\_0 (68.88 MB -> 13.04 tok/s)
-
-.\\pxvc\_llama.exe --q4 -m models\\stories110M.bin -i "Once upon a time" -n 64 -t 0.0
-
+# Start server on default Ollama port 11434 with a .gguf or .bin model
+.\pxvc_server.exe --q8 -m models\nejtron50M.gguf -p 11434
+# Or with SmolLM-135M / stories110M:
+# .\pxvc_server.exe --q4 -m models\SmolLM-135M-Q4_0.gguf -p 11434
+# .\pxvc_server.exe --q4 -m models\stories110M.bin -p 11434
 Use code with caution.
 
+2. Query via Native Ollama API (http://127.0.0.1:11434/api/*)
 
-
-CLI Options (pxvc\_llama.exe)
-
-
-
-� -m <path>: Path to llama2.c .bin checkpoint (default: models\\stories15M.bin)
-
-� -z <path>: Path to tokenizer.bin (default: models\\tokenizer.bin)
-
-� -i "<text>": Input prompt string
-
-� -n <int>: Number of tokens to generate (default: 64)
-
-� -t <float>: Sampling temperature (0.0 = greedy deterministic argmax)
-
-� -s <int>: RNG seed when temperature > 0
-
-� --q8: Quantize weights on load to 8-bit Q8\_0 (llama\_matmul\_q8.elf)
-
-� --q4: Quantize weights on load to 4-bit Q4\_0 (llama\_matmul\_q4.elf)
-
-
-
-Unified Ollama + OpenAI Local Server (pxvc\_server.exe)
-
-
-
-pxvc\_server.exe loads either .gguf or .bin models into XDR DRAM and exposes both native Ollama REST endpoints (/api/tags, /api/version, /api/show, /api/generate, /api/chat) and OpenAI-compatible endpoints (/v1/models, /v1/completions, /v1/chat/completions) on http://127.0.0.1:11434.
-
-
-
-1\. Build \& Start the Server (PowerShell)
-
-
-
-powershell
-
-\# Build unified server binary (links SetupAPI + WinSock2)
-
-C:\\msys64\\ucrt64\\bin\\g++.exe -O2 -std=c++20 -Iinclude src\\pxvc\_server.cpp -o pxvc\_server.exe -lsetupapi -lws2\_32
-
-
-
-\# Start server on default Ollama port 11434 with a .gguf or .bin model
-
-.\\pxvc\_server.exe --q4 -m models\\SmolLM-135M-Q4\_0.gguf -p 11434
-
-\# Or with stories110M.bin:
-
-\# .\\pxvc\_server.exe --q4 -m models\\stories110M.bin -p 11434
-
-Use code with caution.
-
-
-
-2\. Query via Native Ollama API (http://127.0.0.1:11434/api/\*)
-
-
-
-� List loaded models (GET /api/tags):bash
-
+• List loaded models (GET /api/tags):bash
 curl -s http://127.0.0.1:11434/api/tags
-
+Use code with caution.
+• Text completion (POST /api/generate):bash
+curl -s http://127.0.0.1:11434/api/generate \
+  -d '{"model":"nejtron50M.gguf","prompt":"Once upon a time","stream":false}'
+Use code with caution.
+• Chat completion (POST /api/chat):bash
+curl -s http://127.0.0.1:11434/api/chat \
+  -d '{"model":"nejtron50M.gguf","messages":[{"role":"user","content":"Tell me a short story about owls."}],"stream":false}'
 Use code with caution.
 
-� Text completion (POST /api/generate):bash
+3. Connect Open WebUI, Continue, or OpenAI Python SDK
 
-curl -s http://127.0.0.1:11434/api/generate \\
-
-&#x20; -d '{"model":"SmolLM-135M-Q4\_0.gguf","prompt":"Once upon a time","stream":false}'
-
-Use code with caution.
-
-� Chat completion (POST /api/chat):bash
-
-curl -s http://127.0.0.1:11434/api/chat \\
-
-&#x20; -d '{"model":"SmolLM-135M-Q4\_0.gguf","messages":\[{"role":"user","content":"Once upon a time"}],"stream":false}'
-
-Use code with caution.
-
-
-
-3\. Connect Open WebUI, Continue, or OpenAI Python SDK
-
-
-
-� Open WebUI (Ollama mode): Open WebUI connects automatically to http://127.0.0.1:11434 out of the box and discovers SmolLM-135M-Q4\_0.gguf (or stories110M.bin) via /api/tags.
-
-� Open WebUI / Zoo Code / Continue (OpenAI mode): Add http://127.0.0.1:11434/v1 with any placeholder key (e.g., spursengine).
-
-� Python openai SDK:python
-
+• Open WebUI (Ollama mode): Open WebUI connects automatically to http://127.0.0.1:11434 out of the box and discovers your loaded .gguf or .bin model via /api/tags.
+• Open WebUI / Zoo Code / Continue (OpenAI mode): Add http://127.0.0 with any placeholder key (e.g., spursengine).
+• Python openai SDK:python
 from openai import OpenAI
 
-
-
-client = OpenAI(base\_url="http://127.0.0.1:11434/v1", api\_key="spursengine")
-
+client = OpenAI(base_url="http://127.0.0", api_key="spursengine")
 resp = client.chat.completions.create(
-
-&#x20;   model="SmolLM-135M-Q4\_0.gguf",
-
-&#x20;   messages=\[{"role": "user", "content": "Once upon a time"}],
-
-&#x20;   max\_tokens=64,
-
-&#x20;   temperature=0.0,
-
+    model="nejtron50M.gguf",
+    messages=[{"role": "user", "content": "Tell me a short story about owls."}],
+    max_tokens=96,
+    temperature=0.0,
 )
-
-print(resp.choices\[0].message.content)
-
+print(resp.choices[0].message.content)
 Use code with caution.
 
+Hardware Power Management & Cold-Boot Notes
 
-
-Hardware Power Management \& Cold-Boot Notes
-
-
-
-1\. Cold-Boot Warm-Restart Tip:
-
-&#x09;� On a cold power-on from AC/wall power, the 2008 Toshiba PCIe-to-MeP bridge and XDR DRAM PLL finish initializing slightly after modern UEFI BIOS PCIe enumeration, so the card may not appear on the first cold boot.
-
-� Performing one warm Windows Restart (without cutting power) keeps standby rails alive and enumerates VEN\_102F\&DEV\_01BA reliably. Disabling Fast Boot and adding a 1�2 second POST delay in UEFI BIOS can also help on cold boots.
-
-2\. Preventing KMDF D3 Idle Drop (CM\_PROB\_PHANTOM):
-
-&#x09;� The PCIe bridge reports PCI S0 wakeup supported = false. By default, PxVC1100.sys enters D3 after 120 seconds of inactivity (d3\_delay=120000 ms), from which it cannot wake without a reboot.
-
-&#x09;� Disable KMDF S0 idle power-down on the PxVC1100 device instance (Administrator PowerShell) and reboot once:powershell
-
-$dev = Get-PnpDevice -PresentOnly | Where-Object { $\_.InstanceId -like "\*VEN\_102F\&DEV\_01BA\*" }
-
-$wdfPath = "HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\$($dev.InstanceId)\\Device Parameters\\WDF"
-
+1. Unloading pxvc_server.exe Cleanly (Ctrl+C):
+	• Because the Toshiba MeP SP3 runtime manages a single global 128 MB XDR DRAM pool across all open sessions (~72–78 MB usable), press Ctrl+C in the pxvc_server.exe console to cleanly shut down the 4 SP3 threads and free XDR DRAM before starting pxvc_llama.exe or pxvc_gguf.exe (avoid Stop-Process -Force while an SP3 session is active).
+2. Cold-Boot Warm-Restart Tip:
+	• On a cold power-on from AC/wall power, the 2008 Toshiba PCIe-to-MeP bridge and XDR DRAM PLL finish initializing slightly after modern UEFI BIOS PCIe enumeration, so the card may not appear on the first cold boot.
+	• Performing one warm Windows Restart (without cutting power) keeps standby rails alive and enumerates VEN_102F&DEV_01BA reliably. Disabling Fast Boot and adding a 1–2 second POST delay in UEFI BIOS can also help on cold boots.
+3. Preventing KMDF D3 Idle Drop (CM_PROB_PHANTOM):
+	• The PCIe bridge reports PCI S0 wakeup supported = false. By default, PxVC1100.sys enters D3 after 120 seconds of inactivity (d3_delay=120000 ms), from which it cannot wake without a reboot.
+	• Disable KMDF S0 idle power-down on the PxVC1100 device instance (Administrator PowerShell) and reboot once:powershell
+$dev = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "*VEN_102F&DEV_01BA*" }
+$wdfPath = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($dev.InstanceId)\Device Parameters\WDF"
 New-Item -Path $wdfPath -Force | Out-Null
-
 New-ItemProperty -Path $wdfPath -Name "IdleInWorkingState" -PropertyType DWord -Value 0 -Force
-
 Use code with caution.
-
-&#x09;� Keep Windows Sleep and PCI Express -> Link State Power Management disabled during active sessions.
-
-
+	• Keep Windows Sleep and PCI Express -> Link State Power Management disabled during active sessions.
 
 Acknowledgments
 
-
-
-� spursengine-linux by Ren� Rebe � SP3 protocol reverse-engineering, XDR memory mapping flags, and firmware boot insights.
-
-� llama2.c by Andrej Karpathy � Clean transformer reference architecture and TinyStories checkpoints.
-
-� ggml / llama.cpp by Georgi Gerganov � GGUF v2/v3 specification and Q4\_0/Q8\_0 block quantization formats.
-
+• spursengine-linux by René Rebe — SP3 protocol reverse-engineering, XDR memory mapping flags, and firmware boot insights.
+• llama2.c by Andrej Karpathy — Clean transformer reference architecture and TinyStories checkpoints.
+• ggml / llama.cpp by Georgi Gerganov — GGUF v2/v3 specification and Q4_0/Q8_0 block quantization formats.
