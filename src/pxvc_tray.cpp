@@ -2,10 +2,8 @@
 #include "../include/pxvc_telemetry.hpp"
 #include <shellapi.h>
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <thread>
 
 using namespace pxvc;
 
@@ -35,8 +33,6 @@ NOTIFYICONDATAW g_nid{};
 HICON g_icoGreen = nullptr, g_icoCyan = nullptr, g_icoAmber = nullptr, g_icoRed = nullptr;
 HWND  g_hwndMain = nullptr, g_hwndPopup = nullptr;
 LiveMetrics g_metrics{};
-std::atomic<int>  g_hwProbeState{int(CardState::Standby)};
-std::atomic<bool> g_stopWorker{false};
 
 HICON make_spurs_chip_icon(COLORREF coreFill) {
     HDC hdc = GetDC(nullptr);
@@ -72,38 +68,19 @@ HICON make_spurs_chip_icon(COLORREF coreFill) {
     return ico;
 }
 
-void hw_probe_worker() {
-    while (!g_stopWorker.load()) {
-        bool skipIoctl = false;
-        HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\PxvcSpursTelemetryV1");
-        if (hMap) {
-            const auto* tv = static_cast<const SpursTelemetry*>(MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(SpursTelemetry)));
-            if (tv && tv->magic == 0x53505531u && (GetTickCount64() - tv->lastUpdateMs) < 2000ull) {
-                skipIoctl = true;
-            }
-            if (tv) UnmapViewOfFile(tv);
-            CloseHandle(hMap);
-        }
-        if (!skipIoctl) {
-            Device dev;
-            dev.claimSession = false;
-            if (!dev.open()) {
-                g_hwProbeState.store(int((GetLastError() == ERROR_SHARING_VIOLATION) ? CardState::Busy : CardState::Offline));
-            } else {
-                SpursCmd probe{}; probe.op = SP3_VERSION; probe.len = 4;
-                g_hwProbeState.store(int((dev.cmd(probe) == 0 && be32(probe.data) != 0) ? CardState::Alive : CardState::Standby));
-            }
-        }
-        for (int i = 0; i < 20 && !g_stopWorker.load(); ++i) Sleep(100);
-    }
-}
-
 LiveMetrics sample_telemetry() {
     static uint64_t s_prevSpeUs = 0, s_prevWallMs = 0;
     static double   s_smoothPct = 0.0, s_smoothGflops = 0.0;
 
     LiveMetrics m{};
-    m.state = static_cast<CardState>(g_hwProbeState.load());
+    Device dev;
+    dev.claimSession = false;
+    if (!dev.open()) {
+        m.state = (GetLastError() == ERROR_SHARING_VIOLATION) ? CardState::Busy : CardState::Offline;
+    } else {
+        SpursCmd probe{}; probe.op = SP3_VERSION; probe.len = 4;
+        m.state = (dev.cmd(probe) == 0 && be32(probe.data) != 0) ? CardState::Alive : CardState::Standby;
+    }
 
     uint64_t nowMs = GetTickCount64();
     HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\PxvcSpursTelemetryV1");
@@ -122,7 +99,7 @@ LiveMetrics sample_telemetry() {
                     s_smoothPct    = (s_smoothPct > 1.0) ? (0.45 * s_smoothPct + 0.55 * instPct) : instPct;
                     s_smoothGflops = tv->lastGflops;
                 } else {
-                    s_smoothPct *= 0.72;
+                    s_smoothPct *= 0.72; // smooth eye-readable decay over ~1.5s
                 }
             }
             s_prevSpeUs  = tv->activeSpeUs;
@@ -215,7 +192,14 @@ void paint_popup(HWND hwnd) {
         swprintf_s(line, L"SPE %d", i);
         SetTextColor(hdc, RGB(205, 214, 228));
         TextOutW(hdc, 14, y, line, int(wcslen(line)));
-        draw_bar(hdc, 64, y + 2, 185, 14, double(g_metrics.spePct[i]) / 100.0, stCol);
+        draw_bar(hdc, 64, y + 2, 185, 14, g_vuLevel[i], stCol);
+        int pkX = 64 + int(std::clamp(g_vuPeak[i], 0.0, 1.0) * 183.0);
+        if (g_vuPeak[i] > 0.02) {
+            RECT pk{pkX, y + 1, pkX + 2, y + 17};
+            HBRUSH brPk = CreateSolidBrush(RGB(255, 255, 255));
+            FillRect(hdc, &pk, brPk);
+            DeleteObject(brPk);
+        }
         swprintf_s(line, L"%3u%%", g_metrics.spePct[i]);
         TextOutW(hdc, 258, y, line, int(wcslen(line)));
     }
@@ -244,7 +228,7 @@ void toggle_popup() {
     int w = 312, h = 238;
     SetWindowPos(g_hwndPopup, HWND_TOPMOST, wa.right - w - 12, wa.bottom - h - 12, w, h, SWP_SHOWWINDOW);
     InvalidateRect(g_hwndPopup, nullptr, TRUE);
-    SetTimer(g_hwndMain, ID_TIMER_WIDGET, 250, nullptr);
+    SetTimer(g_hwndMain, ID_TIMER_WIDGET, 60, nullptr);
 }
 
 void update_tray(HWND hwnd) {
@@ -349,21 +333,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
-    HCURSOR hArrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-    WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = hInst; wc.hCursor = hArrow; wc.lpszClassName = L"PxvcTrayMonitorClass";
+    WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = hInst; wc.lpszClassName = L"PxvcTrayMonitorClass";
     RegisterClassW(&wc);
 
-    WNDCLASSW pwc{}; pwc.lpfnWndProc = PopupProc; pwc.hInstance = hInst; pwc.hCursor = hArrow; pwc.lpszClassName = L"PxvcTelemetryPopupClass";
+    WNDCLASSW pwc{}; pwc.lpfnWndProc = PopupProc; pwc.hInstance = hInst; pwc.lpszClassName = L"PxvcTelemetryPopupClass";
     RegisterClassW(&pwc);
 
     g_hwndMain  = CreateWindowExW(0, wc.lpszClassName, L"PxVC1100 Tray", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
     g_hwndPopup = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, pwc.lpszClassName, L"PxVC1100 Telemetry",
                                   WS_POPUP, 0, 0, 312, 238, g_hwndMain, nullptr, hInst, nullptr);
 
-    std::thread worker(hw_probe_worker);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    g_stopWorker.store(true);
-    if (worker.joinable()) worker.join();
     return 0;
 }
