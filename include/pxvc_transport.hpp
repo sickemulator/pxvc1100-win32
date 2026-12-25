@@ -93,10 +93,13 @@ struct XdrBuffer {
 class Device {
 public:
     HANDLE h = INVALID_HANDLE_VALUE;
+    HANDLE sessionMutex = nullptr;
+    bool claimSession = true;
 
-    ~Device() { close(); }
+    ~Device() { close(); if (sessionMutex) { CloseHandle(sessionMutex); sessionMutex = nullptr; } }
 
     bool open(DWORD deviceIndex = 0) {
+        if (claimSession && !sessionMutex) sessionMutex = CreateMutexA(nullptr, FALSE, "Local\\PxVC1100_ActiveSession");
         // 1. Optional environment variable override for custom setups
         DWORD envLen = GetEnvironmentVariableA("PXVC_DEVICE_PATH", nullptr, 0);
         if (envLen > 1) {

@@ -2,7 +2,9 @@
 // PART 1: Native GGUF v2/v3 Parser & FP16/Quantized Tensor Repacker for PxVC1100
 // ============================================================================
 #include "../include/pxvc_transport.hpp"
+#include "../include/pxvc_kquants.hpp"
 #include <algorithm>
+#include <omp.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -218,32 +220,7 @@ public:
 
         std::vector<float> rowF32(cols);
         for (uint32_t r = 0; r < rows; ++r) {
-            if (info.type == GGML_TYPE_F32) {
-                f.read(reinterpret_cast<char*>(rowF32.data()), cols * 4);
-            } else if (info.type == GGML_TYPE_F16) {
-                std::vector<uint16_t> h(cols);
-                f.read(reinterpret_cast<char*>(h.data()), cols * 2);
-                for (uint32_t c = 0; c < cols; ++c) rowF32[c] = fp16_to_fp32(h[c]);
-            } else if (info.type == GGML_TYPE_Q8_0) {
-                std::vector<uint8_t> raw(numBlocks * 34u);
-                f.read(reinterpret_cast<char*>(raw.data()), raw.size());
-                for (uint32_t b = 0; b < numBlocks; ++b) {
-                    const uint8_t* blk = raw.data() + b * 34u;
-                    float d = fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
-                    for (int k = 0; k < 32; ++k) rowF32[b * 32 + k] = d * float(int8_t(blk[2 + k]));
-                }
-            } else if (info.type == GGML_TYPE_Q4_0) {
-                std::vector<uint8_t> raw(numBlocks * 18u);
-                f.read(reinterpret_cast<char*>(raw.data()), raw.size());
-                for (uint32_t b = 0; b < numBlocks; ++b) {
-                    const uint8_t* blk = raw.data() + b * 18u;
-                    float d = fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
-                    for (int k = 0; k < 16; ++k) {
-                        rowF32[b * 32 + k]      = d * float(int(blk[2 + k] & 0x0F) - 8);
-                        rowF32[b * 32 + 16 + k] = d * float(int((blk[2 + k] >> 4) & 0x0F) - 8);
-                    }
-                }
-            }
+            dequant_gguf_stream(info.type, f, rowF32.data(), cols, fp16_to_fp32);
             pack_row_f32(arena.data() + startOffset + size_t(r) * stride, rowF32.data(), cols, targetMode);
         }
         return startOffset;
@@ -472,6 +449,7 @@ struct LayerOffsets {
 };
 
 int main(int argc, char** argv) {
+    bool forceHostWcls = false;
     const char* ggufPath  = nullptr;
     const char* elfFp32   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
     const char* elfQ8     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q8.elf";
@@ -577,34 +555,7 @@ int main(int argc, char** argv) {
         for (uint64_t d : info.dims) count *= d;
         std::vector<float> out(static_cast<size_t>(count));
         gr.f.seekg(std::streamoff(dataStart + info.offset), std::ios::beg);
-        if (info.type == GGML_TYPE_F32) {
-            gr.f.read(reinterpret_cast<char*>(out.data()), count * 4);
-        } else if (info.type == GGML_TYPE_F16) {
-            std::vector<uint16_t> h(static_cast<size_t>(count));
-            gr.f.read(reinterpret_cast<char*>(h.data()), count * 2);
-            for (size_t i = 0; i < count; ++i) out[i] = fp16_to_fp32(h[i]);
-        } else if (info.type == GGML_TYPE_Q8_0) {
-            uint64_t nb = count >> 5;
-            std::vector<uint8_t> raw(static_cast<size_t>(nb) * 34u);
-            gr.f.read(reinterpret_cast<char*>(raw.data()), raw.size());
-            for (uint64_t b = 0; b < nb; ++b) {
-                const uint8_t* blk = raw.data() + b * 34u;
-                float d = fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
-                for (int k = 0; k < 32; ++k) out[b * 32 + k] = d * float(int8_t(blk[2 + k]));
-            }
-        } else if (info.type == GGML_TYPE_Q4_0) {
-            uint64_t nb = count >> 5;
-            std::vector<uint8_t> raw(static_cast<size_t>(nb) * 18u);
-            gr.f.read(reinterpret_cast<char*>(raw.data()), raw.size());
-            for (uint64_t b = 0; b < nb; ++b) {
-                const uint8_t* blk = raw.data() + b * 18u;
-                float d = fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
-                for (int k = 0; k < 16; ++k) {
-                    out[b * 32 + k]      = d * float(int(blk[2 + k] & 0x0F) - 8);
-                    out[b * 32 + 16 + k] = d * float(int((blk[2 + k] >> 4) & 0x0F) - 8);
-                }
-            }
-        }
+        dequant_gguf_stream(info.type, gr.f, out.data(), static_cast<size_t>(count), fp16_to_fp32);
         return out;
     };
 
@@ -614,25 +565,50 @@ int main(int argc, char** argv) {
     std::vector<LayerOffsets> loff(cfg.n_layers);
     std::vector<uint8_t> bigWBytes;
 
+    struct HostLayer { std::vector<float> wq, wk, wv, wo, w1, w3, w2; };
+    std::vector<HostLayer> hlayers(cfg.n_layers);
+    int spuLayers = 0;
+    uint32_t dimStride = (qmode == SpuMatmulPool::QuantMode::Q4) ? SpuMatmulPool::q4_row_stride(cfg.dim)
+                       : (qmode == SpuMatmulPool::QuantMode::Q8) ? SpuMatmulPool::q8_row_stride(cfg.dim)
+                                                                 : uint32_t(cfg.dim) * 4u;
+    uint32_t hidStride = (qmode == SpuMatmulPool::QuantMode::Q4) ? SpuMatmulPool::q4_row_stride(cfg.hidden_dim)
+                       : (qmode == SpuMatmulPool::QuantMode::Q8) ? SpuMatmulPool::q8_row_stride(cfg.hidden_dim)
+                                                                 : uint32_t(cfg.hidden_dim) * 4u;
+    size_t estLayer = size_t(2 * cfg.dim + 2 * ((cfg.dim * cfg.n_kv_heads) / cfg.n_heads) + 2 * cfg.hidden_dim) * dimStride
+                    + size_t(cfg.dim) * hidStride;
+
     for (int l = 0; l < cfg.n_layers; ++l) {
         std::string p = "blk." + std::to_string(l) + ".";
         rms_att[l] = read_f32_tensor(p + "attn_norm.weight");
         rms_ffn[l] = read_f32_tensor(p + "ffn_norm.weight");
-        loff[l].wq = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_q.weight"), bigWBytes, qmode);
-        loff[l].wk = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_k.weight"), bigWBytes, qmode);
-        loff[l].wv = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_v.weight"), bigWBytes, qmode);
-        loff[l].wo = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_output.weight"), bigWBytes, qmode);
-        loff[l].w1 = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "ffn_gate.weight"), bigWBytes, qmode);
-        loff[l].w3 = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "ffn_up.weight"), bigWBytes, qmode);
-        loff[l].w2 = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "ffn_down.weight"), bigWBytes, qmode);
+        if (bigWBytes.size() + estLayer <= (70u * 1024u * 1024u)) {
+            loff[l].wq = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_q.weight"), bigWBytes, qmode);
+            loff[l].wk = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_k.weight"), bigWBytes, qmode);
+            loff[l].wv = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_v.weight"), bigWBytes, qmode);
+            loff[l].wo = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_output.weight"), bigWBytes, qmode);
+            loff[l].w1 = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "ffn_gate.weight"), bigWBytes, qmode);
+            loff[l].w3 = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "ffn_up.weight"), bigWBytes, qmode);
+            loff[l].w2 = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "ffn_down.weight"), bigWBytes, qmode);
+            ++spuLayers;
+        } else {
+            hlayers[l].wq = read_f32_tensor(p + "attn_q.weight");
+            hlayers[l].wk = read_f32_tensor(p + "attn_k.weight");
+            hlayers[l].wv = read_f32_tensor(p + "attn_v.weight");
+            hlayers[l].wo = read_f32_tensor(p + "attn_output.weight");
+            hlayers[l].w1 = read_f32_tensor(p + "ffn_gate.weight");
+            hlayers[l].w3 = read_f32_tensor(p + "ffn_up.weight");
+            hlayers[l].w2 = read_f32_tensor(p + "ffn_down.weight");
+        }
     }
-
-    uint32_t dimStride = (qmode == SpuMatmulPool::QuantMode::Q4) ? SpuMatmulPool::q4_row_stride(cfg.dim)
-                       : (qmode == SpuMatmulPool::QuantMode::Q8) ? SpuMatmulPool::q8_row_stride(cfg.dim)
-                                                                 : uint32_t(cfg.dim) * 4u;
-    bool wclsOnSpu = (bigWBytes.size() + size_t(cfg.vocab_size) * dimStride) <= (72u * 1024u * 1024u);
+    bool wclsOnSpu = !forceHostWcls && (cfg.vocab_size <= 16384) &&
+                     ((bigWBytes.size() + size_t(cfg.vocab_size) * dimStride) <= (68u * 1024u * 1024u));
     const auto& outInfo = tensors.count("output.weight") ? tensors.at("output.weight") : tensors.at("token_embd.weight");
     uint32_t wclsOff = wclsOnSpu ? SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, outInfo, bigWBytes, qmode) : 0u;
+    std::vector<float> wcls_host;
+    if (!wclsOnSpu) {
+        if (tensors.count("output.weight")) wcls_host = read_f32_tensor("output.weight");
+        else wcls_host = tok_emb;
+    }
 
     Device dev;
     if (!dev.open() || !dev.boot_if_needed()) { std::printf("PxVC1100 open/boot failed\n"); return 1; }
@@ -649,8 +625,8 @@ int main(int argc, char** argv) {
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
-    std::printf("Loaded %.2f MB GGUF weights into XDR DRAM across 4 SPEs (wcls=%s).\n",
-                double(bigWBytes.size()) / (1024.0 * 1024.0), wclsOnSpu ? "SPE" : "Host");
+    std::printf("Loaded %.2f MB GGUF weights into XDR DRAM across 4 SPEs (layers=%d/%d on SPE, wcls=%s).\n",
+                double(bigWBytes.size()) / (1024.0 * 1024.0), spuLayers, cfg.n_layers, wclsOnSpu ? "SPE" : "Host");
 
     std::vector<float> x(cfg.dim), xb(cfg.dim), xb2(cfg.dim);
     std::vector<float> q(cfg.dim), k_vec(kv_dim), v_vec(kv_dim), hb(cfg.hidden_dim), hb2(cfg.hidden_dim);
@@ -663,9 +639,8 @@ int main(int argc, char** argv) {
         int kv_mul = cfg.n_heads / cfg.n_kv_heads;
         for (int l = 0; l < cfg.n_layers; ++l) {
             rmsnorm(xb.data(), x.data(), rms_att[l].data(), cfg.dim, cfg.rms_eps);
-            pool.matmul(q.data(), loff[l].wq, xb.data(), cfg.dim, cfg.dim);
-            pool.matmul(k_vec.data(), loff[l].wk, xb.data(), cfg.dim, kv_dim);
-            pool.matmul(v_vec.data(), loff[l].wv, xb.data(), cfg.dim, kv_dim);
+            if (l < spuLayers) { pool.matmul(q.data(), loff[l].wq, xb.data(), cfg.dim, cfg.dim); pool.matmul(k_vec.data(), loff[l].wk, xb.data(), cfg.dim, kv_dim); pool.matmul(v_vec.data(), loff[l].wv, xb.data(), cfg.dim, kv_dim); }
+            else { host_matmul_f32_omp(q.data(), hlayers[l].wq.data(), xb.data(), cfg.dim, cfg.dim); host_matmul_f32_omp(k_vec.data(), hlayers[l].wk.data(), xb.data(), cfg.dim, kv_dim); host_matmul_f32_omp(v_vec.data(), hlayers[l].wv.data(), xb.data(), cfg.dim, kv_dim); }
 
             for (int i = 0; i < cfg.dim; i += 2) {
                 int hd = i % head_size;
@@ -700,14 +675,12 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < head_size; ++i) xbh[i] += atth[t] * vh[i];
                 }
             }
-            pool.matmul(xb2.data(), loff[l].wo, xb.data(), cfg.dim, cfg.dim);
+            if (l < spuLayers) pool.matmul(xb2.data(), loff[l].wo, xb.data(), cfg.dim, cfg.dim); else host_matmul_f32_omp(xb2.data(), hlayers[l].wo.data(), xb.data(), cfg.dim, cfg.dim);
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb2[i];
 
             rmsnorm(xb.data(), x.data(), rms_ffn[l].data(), cfg.dim, cfg.rms_eps);
-            pool.matmul(hb.data(), loff[l].w1, xb.data(), cfg.dim, cfg.hidden_dim);
-            pool.matmul(hb2.data(), loff[l].w3, xb.data(), cfg.dim, cfg.hidden_dim);
-            for (int i = 0; i < cfg.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i];
-            pool.matmul(xb.data(), loff[l].w2, hb.data(), cfg.hidden_dim, cfg.dim);
+            if (l < spuLayers) { pool.matmul(hb.data(), loff[l].w1, xb.data(), cfg.dim, cfg.hidden_dim); pool.matmul(hb2.data(), loff[l].w3, xb.data(), cfg.dim, cfg.hidden_dim); for (int i = 0; i < cfg.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; pool.matmul(xb.data(), loff[l].w2, hb.data(), cfg.hidden_dim, cfg.dim); }
+            else { host_matmul_f32_omp(hb.data(), hlayers[l].w1.data(), xb.data(), cfg.dim, cfg.hidden_dim); host_matmul_f32_omp(hb2.data(), hlayers[l].w3.data(), xb.data(), cfg.dim, cfg.hidden_dim); for (int i = 0; i < cfg.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; host_matmul_f32_omp(xb.data(), hlayers[l].w2.data(), hb.data(), cfg.hidden_dim, cfg.dim); }
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb[i];
         }
 
@@ -715,10 +688,15 @@ int main(int argc, char** argv) {
         if (wclsOnSpu) {
             pool.matmul(logits.data(), wclsOff, x.data(), cfg.dim, cfg.vocab_size);
         } else {
+            const float* wptr = wcls_host.data();
+            const float* xptr = x.data();
+            const int dim = cfg.dim;
+            #pragma omp parallel for schedule(static)
             for (int v = 0; v < cfg.vocab_size; ++v) {
-                const float* row = tok_emb.data() + size_t(v) * cfg.dim;
+                const float* row = wptr + size_t(v) * dim;
                 float s = 0.0f;
-                for (int c = 0; c < cfg.dim; ++c) s += row[c] * x[c];
+                #pragma omp simd reduction(+:s)
+                for (int c = 0; c < dim; ++c) s += row[c] * xptr[c];
                 logits[v] = s;
             }
         }
@@ -746,3 +724,4 @@ int main(int argc, char** argv) {
                 double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);
     return 0;
 }
+

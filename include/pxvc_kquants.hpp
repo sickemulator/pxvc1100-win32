@@ -1,0 +1,96 @@
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <vector>
+#include <omp.h>
+
+namespace pxvc {
+
+static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
+    else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+
+template <typename Fp16Fn>
+inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, size_t count, Fp16Fn fp16_fn) {
+    if (type == 0u) { f.read(reinterpret_cast<char*>(out), count * 4); return; }
+    if (type == 1u) {
+        std::vector<uint16_t> h(count); f.read(reinterpret_cast<char*>(h.data()), count * 2);
+        for (size_t i = 0; i < count; ++i) out[i] = fp16_fn(h[i]);
+        return;
+    }
+    if (type == 8u) {
+        size_t nb = count >> 5; std::vector<uint8_t> raw(nb * 34u);
+        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = raw.data() + b * 34u;
+            float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            for (int k = 0; k < 32; ++k) out[b * 32 + k] = d * float(int8_t(blk[2 + k]));
+        }
+        return;
+    }
+    if (type == 2u) {
+        size_t nb = count >> 5; std::vector<uint8_t> raw(nb * 18u);
+        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = raw.data() + b * 18u;
+            float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            for (int k = 0; k < 16; ++k) {
+                out[b * 32 + k] = d * float(int(blk[2 + k] & 0x0F) - 8);
+                out[b * 32 + 16 + k] = d * float(int((blk[2 + k] >> 4) & 0x0F) - 8);
+            }
+        }
+        return;
+    }
+    if (type == 12u) { // Q4_K (144 B / 256 weights)
+        size_t nb = count >> 8; std::vector<uint8_t> raw(nb * 144u);
+        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = raw.data() + b * 144u;
+            float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            float dm = fp16_fn(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+            const uint8_t* sc = blk + 4; const uint8_t* qs = blk + 16; float* dst = out + b * 256;
+            for (int j = 0, is = 0; j < 256; j += 64, qs += 32, is += 2) {
+                uint8_t sc1, m1, sc2, m2; get_scale_min_k4(is, sc, sc1, m1); get_scale_min_k4(is + 1, sc, sc2, m2);
+                for (int l = 0; l < 32; ++l) dst[j + l]      = (d * sc1) * float(qs[l] & 0x0F) - (dm * m1);
+                for (int l = 0; l < 32; ++l) dst[j + 32 + l] = (d * sc2) * float(qs[l] >> 4)   - (dm * m2);
+            }
+        }
+        return;
+    }
+    if (type == 14u) { // Q6_K (210 B / 256 weights)
+        size_t nb = count >> 8; std::vector<uint8_t> raw(nb * 210u);
+        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = raw.data() + b * 210u;
+            const uint8_t* ql = blk; const uint8_t* qh = blk + 128;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+            float d = fp16_fn(uint16_t(blk[208]) | (uint16_t(blk[209]) << 8));
+            float* dst = out + b * 256;
+            for (int n = 0; n < 256; n += 128, dst += 128, ql += 64, qh += 32, sc += 8) {
+                for (int l = 0; l < 32; ++l) {
+                    int is = l / 16;
+                    dst[l +  0] = d * sc[is + 0] * (int8_t((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32);
+                    dst[l + 32] = d * sc[is + 2] * (int8_t((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32);
+                    dst[l + 64] = d * sc[is + 4] * (int8_t((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32);
+                    dst[l + 96] = d * sc[is + 6] * (int8_t((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32);
+                }
+            }
+        }
+    }
+}
+
+inline void host_matmul_f32_omp(float* out, const float* w, const float* x, int cols, int rows) {
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < rows; ++r) {
+        const float* row = w + size_t(r) * cols;
+        float s = 0.0f;
+        #pragma omp simd reduction(+:s)
+        for (int c = 0; c < cols; ++c) s += row[c] * x[c];
+        out[r] = s;
+    }
+}
+
+} // namespace pxvc
