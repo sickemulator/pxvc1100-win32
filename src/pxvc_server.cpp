@@ -6,6 +6,7 @@
 #include <ws2tcpip.h>
 #include "../include/pxvc_transport.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -772,16 +773,28 @@ int main(int argc, char** argv) {
         return msg;
     };
 
-    WSADATA wsa{}; WSAStartup(MAKEWORD(2, 2), &wsa);
-    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons(u_short(port));
-    bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-    listen(srv, 8);
-    std::printf("PxVC1100 Ollama + OpenAI server listening on http://127.0.0.1:%d\n", port);
+  static std::atomic<bool> g_running{true};
+ static SOCKET g_srv = INVALID_SOCKET;
+ SetConsoleCtrlHandler([](DWORD type) -> BOOL {
+     if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+         g_running = false;
+         if (g_srv != INVALID_SOCKET) { closesocket(g_srv); g_srv = INVALID_SOCKET; }
+         return TRUE;
+     }
+     return FALSE;
+ }, TRUE);
 
-    while (true) {
-        SOCKET cli = accept(srv, nullptr, nullptr);
-        if (cli == INVALID_SOCKET) continue;
+ WSADATA wsa{}; WSAStartup(MAKEWORD(2, 2), &wsa);
+ SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+ g_srv = srv;
+ sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons(u_short(port));
+ bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+ listen(srv, 8);
+ std::printf("PxVC1100 Ollama + OpenAI server listening on http://127.0.0.1:%d (Ctrl+C to unload cleanly)\n", port);
+
+ while (g_running) {
+     SOCKET cli = accept(srv, nullptr, nullptr);
+     if (cli == INVALID_SOCKET) continue;
         std::string req; char buf[4096];
         int n = recv(cli, buf, sizeof(buf), 0);
         if (n > 0) {
