@@ -84,7 +84,7 @@ public:
     static constexpr int NUM_SPE = 4;
     static constexpr uint32_t CTRL_BYTES = NUM_SPE * 128; // 512 bytes
     Device& dev;
-    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{};
+    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{}, xdrScratch{};
     uint32_t threads[NUM_SPE]{};
     uint8_t* dmaJob     = nullptr;
     uint8_t* dmaY       = nullptr;
@@ -100,7 +100,7 @@ public:
         if (dmaJob)  _aligned_free(dmaJob);
         if (dmaY)    _aligned_free(dmaY);
         if (dmaStat) _aligned_free(dmaStat);
-        dev.free_xdr(xdrStat);
+        dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat);
         dev.free_xdr(xdrY);
         dev.free_xdr(xdrJob);
         dev.free_xdr(xdrW);
@@ -201,6 +201,7 @@ public:
         if (dev.alloc_xdr(maxInBytes + CTRL_BYTES, rwAttr, rwMap, xdrJob) != 0) return false;
         if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return false;
         if (dev.alloc_xdr(NUM_SPE * 128, rwAttr, rwMap, xdrStat) != 0) return false;
+        if (dev.alloc_xdr(maxInDim * sizeof(float), rwAttr, rwMap, xdrScratch) != 0) return false;
 
         void* dmaW = _aligned_malloc(xdrW.size, XFER_ALIGN);
         std::memset(dmaW, 0, xdrW.size);
@@ -296,6 +297,46 @@ public:
         timing.retrieve_ms += now_ms() - phaseStart;
         ++timing.calls;
         for (uint32_t r = 0; r < d; ++r) y[r] = be2f(dmaY + r * 4);
+    }
+
+    void fused_ffn(float* y, uint32_t w13Off, uint32_t w2Off, const float* x, uint32_t dim, uint32_t hiddenDim) {
+        uint32_t xBytes = dim * sizeof(float), xBytesAligned = (xBytes + 127u) & ~127u;
+        uint32_t yBytes = dim * sizeof(float), xOff = maxInBytes - xBytesAligned;
+        for (uint32_t i = 0; i < dim; ++i) put_be32(dmaJob + xOff + i * 4, f2be(x[i]));
+        ++seq;
+        for (int i = 0; i < NUM_SPE; ++i) {
+            uint8_t* slot = dmaJob + maxInBytes + i * 128;
+            put_be32(slot + 0,  seq);
+            put_be32(slot + 4,  3u);
+            put_be32(slot + 8,  xdrW.ea + w13Off);
+            put_be32(slot + 12, xdrJob.ea + xOff);
+            put_be32(slot + 16, xdrY.ea);
+            put_be32(slot + 20, dim);
+            put_be32(slot + 24, hiddenDim);
+            put_be32(slot + 28, xdrW.ea + w2Off);
+            put_be32(slot + 32, row_stride(dim));
+            put_be32(slot + 36, row_stride(hiddenDim));
+            put_be32(slot + 40, xdrScratch.ea);
+            put_be32(slot + 44, xdrStat.ea);
+            put_be32(slot + 48, uint32_t(i));
+        }
+        double phaseStart = now_ms();
+        dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
+        timing.submit_ms += now_ms() - phaseStart;
+        phaseStart = now_ms();
+        while (true) {
+            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            ++timing.polls;
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
+            if (done) break;
+        }
+        timing.wait_ms += now_ms() - phaseStart;
+        phaseStart = now_ms();
+        dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
+        timing.retrieve_ms += now_ms() - phaseStart;
+        ++timing.calls;
+        for (uint32_t r = 0; r < dim; ++r) y[r] = be2f(dmaY + r * 4);
     }
 
     void shutdown() {
@@ -645,18 +686,23 @@ int main(int argc, char** argv) {
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb2[i];
 
             rmsnorm(xb.data(), x.data(), hw.rms_ffn_weight.data() + size_t(l) * cfg.dim, cfg.dim);
-            pool.matmul(hb13.data(), off.w1 + uint32_t(l) * w13_stride_bytes,
-                        xb.data(), cfg.dim, 2 * cfg.hidden_dim);
-
-            float* hb  = hb13.data();
-            float* hb2 = hb13.data() + cfg.hidden_dim;
-            for (int i = 0; i < cfg.hidden_dim; ++i) {
-                float val = hb[i];
-                val *= (1.0f / (1.0f + std::exp(-val)));
-                hb[i] = val * hb2[i];
+            if (pool.qmode == SpuMatmulPool::QuantMode::Q4) {
+                pool.fused_ffn(xb.data(),
+                               off.w1 + uint32_t(l) * w13_stride_bytes,
+                               off.w2 + uint32_t(l) * w2_stride_bytes,
+                               xb.data(), cfg.dim, cfg.hidden_dim);
+            } else {
+                pool.matmul(hb13.data(), off.w1 + uint32_t(l) * w13_stride_bytes,
+                            xb.data(), cfg.dim, 2 * cfg.hidden_dim);
+                float* hb  = hb13.data();
+                float* hb2 = hb13.data() + cfg.hidden_dim;
+                for (int i = 0; i < cfg.hidden_dim; ++i) {
+                    float val = hb[i];
+                    val *= (1.0f / (1.0f + std::exp(-val)));
+                    hb[i] = val * hb2[i];
+                }
+                pool.matmul(xb.data(), off.w2 + uint32_t(l) * w2_stride_bytes, hb, cfg.hidden_dim, cfg.dim);
             }
-
-      	    pool.matmul(xb.data(), off.w2 + uint32_t(l) * w2_stride_bytes, hb, cfg.hidden_dim, cfg.dim);
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb[i];
         }
 
