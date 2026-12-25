@@ -552,6 +552,44 @@ static void softmax(float* x, int size) {
 // ============================================================================
 // PART 4: Model Loading (FP32, Q8_0, or Q4_0 Quantized) & Pool Initialization
 // ============================================================================
+static void matmul_q4_host_avx2(float* out, const uint8_t* wBase, uint32_t rowStride,
+                                const float* x, int dim, int rows) {
+    const int numBlocks = dim >> 5;
+    const size_t scalesBytes = (size_t(numBlocks) * 4u + 15u) & ~15u;
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* rowPtr = wBase + size_t(r) * rowStride;
+        const float* scales = reinterpret_cast<const float*>(rowPtr);
+        const uint8_t* q = rowPtr + scalesBytes;
+        __m256 acc = _mm256_setzero_ps();
+        for (int b = 0; b < numBlocks; ++b) {
+            float sc = 0.0f;
+            uint32_t be = *reinterpret_cast<const uint32_t*>(&scales[b]);
+            uint32_t le = _byteswap_ulong(be);
+            std::memcpy(&sc, &le, 4);
+            __m256 vsc = _mm256_set1_ps(sc);
+            const float* xb = x + b * 32;
+            const uint8_t* qb = q + b * 16;
+            for (int g = 0; g < 4; ++g) {
+                float wv[8];
+                for (int k = 0; k < 4; ++k) {
+                    uint8_t byte = qb[g * 4 + k];
+                    int8_t lo = int8_t(byte << 4) >> 4;
+                    int8_t hi = int8_t(byte) >> 4;
+                    wv[k * 2 + 0] = float(lo);
+                    wv[k * 2 + 1] = float(hi);
+                }
+                __m256 vw = _mm256_mul_ps(_mm256_loadu_ps(wv), vsc);
+                __m256 vx = _mm256_loadu_ps(xb + g * 8);
+                acc = _mm256_fmadd_ps(vw, vx, acc);
+            }
+        }
+        float tmp[8];
+        _mm256_storeu_ps(tmp, acc);
+        out[r] = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+    }
+}
+
 int main(int argc, char** argv) {
     const char* modelPath = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\stories15M.bin";
     const char* tokPath   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\tokenizer.bin";
@@ -564,6 +602,7 @@ int main(int argc, char** argv) {
     uint64_t rngState = 42ULL;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::FP32;
     bool useFused4 = false;
+    bool hostWcls = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string flag = argv[i];
@@ -571,7 +610,7 @@ int main(int argc, char** argv) {
             qmode = SpuMatmulPool::QuantMode::Q8;
         } else if (flag == "--q4") {
             qmode = SpuMatmulPool::QuantMode::Q4;
-        } else if (flag == "--fused4") {
+        } else if (flag == "--host-wcls") { hostWcls = true; } else if (flag == "--fused4") {
             qmode = SpuMatmulPool::QuantMode::Q4;
             useFused4 = true;
         } else if (i + 1 < argc) {
@@ -638,7 +677,8 @@ int main(int argc, char** argv) {
     }
 
     // Pack weights into bigWBytes (Q4_0, Q8_0, or big-endian FP32)
-    std::vector<uint8_t> bigWBytes;
+    std::vector<uint8_t> bigWBytes, hostWclsBytes;
+    uint32_t hostWclsStride = 0;
     auto pack_matrix = [&](const float* src, uint32_t rows, uint32_t cols) {
         if (qmode == SpuMatmulPool::QuantMode::Q4) {
             SpuMatmulPool::quantize_append_q4(bigWBytes, src, rows, cols);
@@ -677,6 +717,7 @@ int main(int argc, char** argv) {
     pack_matrix(tmpW2.data(), uint32_t(cfg.n_layers * cfg.dim), cfg.hidden_dim);
 
     off.wcls = uint32_t(bigWBytes.size());
+    uint32_t wclsStart = off.wcls;
     const float* wclsSrc = shared_weights ? hw.token_embedding_table.data() : tmpWcls.data();
     pack_matrix(wclsSrc, cfg.vocab_size, cfg.dim);
 
@@ -718,6 +759,11 @@ int main(int argc, char** argv) {
                                                                       : "FP32";
 
     uint32_t maxDim = uint32_t(std::max({cfg.dim + 2 * kv_dim, 2 * cfg.hidden_dim, cfg.vocab_size}));
+    if (hostWcls && qmode == SpuMatmulPool::QuantMode::Q4) {
+        hostWclsStride = pool.row_stride(cfg.dim);
+        hostWclsBytes.assign(bigWBytes.begin() + wclsStart, bigWBytes.end());
+        bigWBytes.resize(wclsStart);
+    }
     if (!pool.init(selectedElf, bigWBytes, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE matmul pool\n");
         return 1;
@@ -835,7 +881,11 @@ int main(int argc, char** argv) {
         }
 
         rmsnorm(x.data(), x.data(), hw.rms_final_weight.data(), cfg.dim);
-        pool.matmul(logits.data(), off.wcls, x.data(), cfg.dim, cfg.vocab_size);
+        if (hostWcls && !hostWclsBytes.empty()) {
+            matmul_q4_host_avx2(logits.data(), hostWclsBytes.data(), hostWclsStride, x.data(), cfg.dim, cfg.vocab_size);
+        } else {
+            pool.matmul(logits.data(), off.wcls, x.data(), cfg.dim, cfg.vocab_size);
+        }
         return logits.data();
     };
 
