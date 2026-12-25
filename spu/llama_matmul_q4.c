@@ -248,22 +248,23 @@ int main(vector unsigned int arg)
             }
 
             STAMP(4);
-            // Step 3: Fused W1/W3 + SwiGLU -> scratch + 16384 (hb)
+            // Step 3: Coalesced interleaved [w1[r], w3[r]] pair DMA + SwiGLU -> scratch + 16384 (hb)
             const vec_float4 *vx = (const vec_float4 *)x_ls;
+            unsigned int pair_stride = dim_stride * 2u;
             if (h_per_spe > 0) {
-                mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * dim_stride, dim_stride, 0, 0, 0);
-                mfc_get(w_row[0][1], w13_ea + (unsigned long long)(hidden_dim + h_start) * dim_stride, dim_stride, 0, 0, 0);
+                mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * pair_stride, pair_stride, 0, 0, 0);
                 for (unsigned int r = 0; r < h_per_spe; ++r) {
                     unsigned int cur = r & 1u;
                     unsigned int nxt = cur ^ 1u;
                     if (r + 1 < h_per_spe) {
-                        mfc_get(w_row[nxt][0], w13_ea + (unsigned long long)(h_start + r + 1) * dim_stride, dim_stride, nxt, 0, 0);
-                        mfc_get(w_row[nxt][1], w13_ea + (unsigned long long)(hidden_dim + h_start + r + 1) * dim_stride, dim_stride, nxt, 0, 0);
+                        mfc_get(w_row[nxt][0], w13_ea + (unsigned long long)(h_start + r + 1) * pair_stride, pair_stride, nxt, 0, 0);
                     }
                     mfc_write_tag_mask(1u << cur);
                     mfc_read_tag_status_all();
-                    float gate = dot_q4_row(w_row[cur][0], vx, dim);
-                    float up   = dot_q4_row(w_row[cur][1], vx, dim);
+                    const unsigned char *r1 = w_row[cur][0];
+                    const unsigned char *r3 = r1 + dim_stride;
+                    float gate = dot_q4_row(r1, vx, dim);
+                    float up   = dot_q4_row(r3, vx, dim);
                     y_out[r]   = fast_silu(gate) * up;
                 }
             }
@@ -321,20 +322,21 @@ int main(vector unsigned int arg)
             mfc_read_tag_status_all();
 
             const vec_float4 *vx = (const vec_float4 *)x_ls;
+            unsigned int pair_stride = w13_stride * 2u;
             if (h_per_spe > 0) {
-                mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * w13_stride, w13_stride, 0, 0, 0);
-                mfc_get(w_row[0][1], w13_ea + (unsigned long long)(hidden_dim + h_start) * w13_stride, w13_stride, 0, 0, 0);
+                mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * pair_stride, pair_stride, 0, 0, 0);
                 for (unsigned int r = 0; r < h_per_spe; ++r) {
                     unsigned int cur = r & 1u;
                     unsigned int nxt = cur ^ 1u;
                     if (r + 1 < h_per_spe) {
-                        mfc_get(w_row[nxt][0], w13_ea + (unsigned long long)(h_start + r + 1) * w13_stride, w13_stride, nxt, 0, 0);
-                        mfc_get(w_row[nxt][1], w13_ea + (unsigned long long)(hidden_dim + h_start + r + 1) * w13_stride, w13_stride, nxt, 0, 0);
+                        mfc_get(w_row[nxt][0], w13_ea + (unsigned long long)(h_start + r + 1) * pair_stride, pair_stride, nxt, 0, 0);
                     }
                     mfc_write_tag_mask(1u << cur);
                     mfc_read_tag_status_all();
-                    float gate = dot_q4_row(w_row[cur][0], vx, dim);
-                    float up   = dot_q4_row(w_row[cur][1], vx, dim);
+                    const unsigned char *r1 = w_row[cur][0];
+                    const unsigned char *r3 = r1 + w13_stride;
+                    float gate = dot_q4_row(r1, vx, dim);
+                    float up   = dot_q4_row(r3, vx, dim);
                     y_out[r]   = fast_silu(gate) * up;
                 }
             }

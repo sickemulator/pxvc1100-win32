@@ -708,8 +708,15 @@ int main(int argc, char** argv) {
 
     off.w1 = uint32_t(bigWBytes.size());
     for (int l = 0; l < cfg.n_layers; ++l) {
-        pack_matrix(tmpW1.data() + l * w1_layer, cfg.hidden_dim, cfg.dim);
-        pack_matrix(tmpW3.data() + l * w1_layer, cfg.hidden_dim, cfg.dim);
+        if (qmode == SpuMatmulPool::QuantMode::Q4) {
+            for (int r = 0; r < cfg.hidden_dim; ++r) {
+                pack_matrix(tmpW1.data() + l * w1_layer + size_t(r) * cfg.dim, 1, cfg.dim);
+                pack_matrix(tmpW3.data() + l * w1_layer + size_t(r) * cfg.dim, 1, cfg.dim);
+            }
+        } else {
+            pack_matrix(tmpW1.data() + l * w1_layer, cfg.hidden_dim, cfg.dim);
+            pack_matrix(tmpW3.data() + l * w1_layer, cfg.hidden_dim, cfg.dim);
+        }
     }
     uint32_t w13_stride_bytes = uint32_t((bigWBytes.size() - off.w1) / cfg.n_layers);
 
