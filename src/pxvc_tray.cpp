@@ -59,12 +59,13 @@ CardState probe_card() {
     if (!dev.open()) {
         return (GetLastError() == ERROR_SHARING_VIOLATION) ? CardState::Busy : CardState::Offline;
     }
-    uint32_t st = 0;
-    DWORD ret = 0;
-    if (DeviceIoControl(dev.h, IOCTL_SP3_GET_STATE, nullptr, 0, &st, sizeof(st), &ret, nullptr) && ret >= 4) {
-        return (st == 1u) ? CardState::Alive : CardState::Standby;
+    SpursCmd probe{};
+    probe.op  = SP3_VERSION;
+    probe.len = 4;
+    if (dev.cmd(probe) == 0 && be32(probe.data) != 0) {
+        return CardState::Alive;
     }
-    return CardState::Alive;
+    return CardState::Standby;
 }
 
 void update_tray(HWND hwnd) {
