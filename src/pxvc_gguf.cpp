@@ -581,7 +581,7 @@ int main(int argc, char** argv) {
         std::string p = "blk." + std::to_string(l) + ".";
         rms_att[l] = read_f32_tensor(p + "attn_norm.weight");
         rms_ffn[l] = read_f32_tensor(p + "ffn_norm.weight");
-        if (bigWBytes.size() + estLayer <= (70u * 1024u * 1024u)) {
+        if (bigWBytes.size() + estLayer <= (96u * 1024u * 1024u)) {
             loff[l].wq = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_q.weight"), bigWBytes, qmode);
             loff[l].wk = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_k.weight"), bigWBytes, qmode);
             loff[l].wv = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, tensors.at(p + "attn_v.weight"), bigWBytes, qmode);
@@ -724,5 +724,6 @@ int main(int argc, char** argv) {
                 double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);
     return 0;
 }
+
 
 
