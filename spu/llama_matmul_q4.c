@@ -153,7 +153,6 @@ int main(vector unsigned int arg)
     unsigned long long ctrl_ea = ea_hi | (unsigned long long)spu_extract(arg, 1);
     unsigned long long stat_ea = ea_hi | (unsigned long long)spu_extract(arg, 2);
     unsigned int last_seq = 0;
-    spu_writech(SPU_WrDec, 0xFFFFFFFFu);
 
     while (1) {
         do {
@@ -397,3 +396,4 @@ int main(vector unsigned int arg)
     spu_stop(0x2042);
     return 0;
 }
+
