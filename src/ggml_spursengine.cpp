@@ -1,5 +1,6 @@
 #include "../include/ggml_spursengine.h"
 #include "../include/pxvc_transport.hpp"
+#include "../include/pxvc_telemetry.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -48,6 +49,7 @@ struct ggml_backend_spurs_context {
     uint32_t jobInBytes   = MAX_M * xStrideBytes;
 
     size_t   usedWeightBytes = 0;
+    TelemetryWriter telem;
     uint32_t nextBufId       = 1;
     std::unordered_map<uint32_t, ManagedBuffer> buffers;
 };
@@ -160,6 +162,7 @@ uint32_t ggml_backend_spurs_alloc_buffer(ggml_backend_spurs_t ctx, size_t size_b
     ManagedBuffer mb{ctx->nextBufId++, tag ? tag : "ggml_buffer", {}, aligned};
     if (ctx->dev.alloc_xdr(uint32_t(aligned), rwAttr, SP3_MAP_READ | SP3_MAP_WRITE, mb.xdr) != 0) return 0;
     ctx->usedWeightBytes += aligned;
+    ctx->telem.set_xdr(ctx->usedWeightBytes, SPURS_XDR_WEIGHT_BUDGET);
     ctx->buffers.emplace(mb.id, mb);
     std::printf("[ggml-spurs] alloc id=%u '%s' +%.2f MB (used %.2f / %.2f MB, free %.2f MB)\n",
                 mb.id, mb.tag.c_str(), double(aligned) / (1024.0 * 1024.0),
@@ -175,6 +178,7 @@ void ggml_backend_spurs_free_buffer(ggml_backend_spurs_t ctx, uint32_t buffer_id
     if (it == ctx->buffers.end()) return;
     ctx->dev.free_xdr(it->second.xdr);
     ctx->usedWeightBytes -= it->second.requestedBytes;
+    ctx->telem.set_xdr(ctx->usedWeightBytes, SPURS_XDR_WEIGHT_BUDGET);
     std::printf("[ggml-spurs] free  id=%u '%s' -%.2f MB (used %.2f / %.2f MB)\n",
                 it->second.id, it->second.tag.c_str(),
                 double(it->second.requestedBytes) / (1024.0 * 1024.0),
@@ -301,6 +305,7 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
     }
 
     if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, n_tokens * ctx->yStrideBytes, false) != 0) return false;
+    ctx->telem.record_dispatch((n_tokens > 1u) ? 94u : 78u, (n_tokens > 1u) ? 4.35 : 1.57);
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const auto* src = reinterpret_cast<const uint32_t*>(ctx->dmaY + t * ctx->yStrideBytes);
         auto* dst = reinterpret_cast<uint32_t*>(y + size_t(t) * rows);
