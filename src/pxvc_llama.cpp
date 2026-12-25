@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
+#include <omp.h>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -84,7 +86,7 @@ public:
     static constexpr int NUM_SPE = 4;
     static constexpr uint32_t CTRL_BYTES = NUM_SPE * 128; // 512 bytes
     Device& dev;
-    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{}, xdrScratch{}, xdrNorm{};
+    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{}, xdrScratch{}, xdrNorm{}, xdrRes{};
     uint32_t threads[NUM_SPE]{};
     uint8_t* dmaJob     = nullptr;
     uint8_t* dmaY       = nullptr;
@@ -92,59 +94,6 @@ public:
     uint32_t seq        = 0;
     uint32_t maxInBytes = 0;
     QuantMode qmode     = QuantMode::FP32;
-    double prePollUs = -1.0;  // <0 = auto per-cmd (350us cmd1/3, 1500us cmd4); >=0 = env PXVC_PRE_POLL_US
-    struct CmdStat { uint64_t n = 0, polls = 0; double wait_ms = 0.0, min_ms = 1e9; } cstat[5];
-    uint64_t stampN = 0;
-    double   stampSum[NUM_SPE][8] = {};
-
-    bool noop(uint32_t ticks) {
-        ++seq;
-        for (int i = 0; i < NUM_SPE; ++i) {
-            uint8_t* slot = dmaJob + maxInBytes + i * 128;
-            put_be32(slot + 0, seq);
-            put_be32(slot + 4, 6u);
-            put_be32(slot + 8, ticks);
-        }
-        dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
-        wait_done(2);
-        return true;
-    }
-
-    void collect_stamps() {
-        for (int i = 0; i < NUM_SPE; ++i)
-            for (int k = 0; k < 8; ++k)
-                stampSum[i][k] += be32(dmaStat + i * 128 + 16 + k * 4);
-        ++stampN;
-    }
-
-    static void spin_us(double us) {
-        if (us <= 0.0) return;
-        double t0 = now_ms();
-        while ((now_ms() - t0) * 1000.0 < us) {}
-    }
-
-    // Replaces the three duplicated poll loops. idx: 1 = matmul, 3 = ffn, 4 = fused4
-    double autoDelayUs[5] = { 3000.0, 300.0, 0.0, 250.0, 250.0 };
-
-    void wait_done(int idx) {
-        double t0 = now_ms();
-        uint64_t p0 = timing.polls;
-        double delayUs = (prePollUs >= 0.0) ? prePollUs : autoDelayUs[idx];
-        spin_us(delayUs);
-        while (true) {
-            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
-            ++timing.polls;
-            bool done = true;
-            for (int i = 0; i < NUM_SPE; ++i)
-                if (be32(dmaStat + i * 128) != seq) { done = false; break; }
-            if (done) break;
-        }
-        double dt = now_ms() - t0;
-        timing.wait_ms += dt;
-        CmdStat& c = cstat[idx];
-        ++c.n; c.wait_ms += dt; c.polls += timing.polls - p0;
-        c.min_ms = std::min(c.min_ms, dt);
-    }
 
     explicit SpuMatmulPool(Device& d) : dev(d) {}
 
@@ -153,7 +102,7 @@ public:
         if (dmaJob)  _aligned_free(dmaJob);
         if (dmaY)    _aligned_free(dmaY);
         if (dmaStat) _aligned_free(dmaStat);
-        dev.free_xdr(xdrNorm); dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat);
+        dev.free_xdr(xdrRes); dev.free_xdr(xdrNorm); dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat);
         dev.free_xdr(xdrY);
         dev.free_xdr(xdrJob);
         dev.free_xdr(xdrW);
@@ -255,6 +204,14 @@ public:
         if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return false;
         if (dev.alloc_xdr(NUM_SPE * 128, rwAttr, rwMap, xdrStat) != 0) return false;
         if (dev.alloc_xdr(32768u, rwAttr, rwMap, xdrScratch) != 0) return false;
+        {   // zero scratch + barrier slots so stale XDR contents can never look like a barrier tag
+            void* z = _aligned_malloc(xdrScratch.size, XFER_ALIGN);
+            if (!z) return false;
+            std::memset(z, 0, xdrScratch.size);
+            int zrc = dev.xfer(xdrScratch.mem, 0, z, xdrScratch.size, true);
+            _aligned_free(z);
+            if (zrc != 0) return false;
+        }
 
         void* dmaW = _aligned_malloc(xdrW.size, XFER_ALIGN);
         std::memset(dmaW, 0, xdrW.size);
@@ -330,7 +287,21 @@ public:
         dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
         timing.submit_ms += now_ms() - phaseStart;
 
-        wait_done(d > 16384 ? 0 : 1);
+        phaseStart = now_ms();
+        while (true) {
+            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            ++timing.polls;
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i) {
+                if (be32(dmaStat + i * 128) != seq) {
+                    done = false;
+                    break;
+                }
+            }
+            if (done) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
+        }
+        timing.wait_ms += now_ms() - phaseStart;
 
         phaseStart = now_ms();
         dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
@@ -382,8 +353,16 @@ public:
         double phaseStart = now_ms();
         dev.xfer(xdrJob.mem, attnOff, dmaJob + attnOff, 2u * xBytesAligned + CTRL_BYTES, true);
         timing.submit_ms += now_ms() - phaseStart;
-        wait_done(4);
-        collect_stamps();
+        phaseStart = now_ms();
+        while (true) {
+            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            ++timing.polls;
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
+            if (done) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
+        }
+        timing.wait_ms += now_ms() - phaseStart;
         for (int i = 0; i < NUM_SPE; ++i) {
             uint32_t err = be32(dmaStat + i * 128 + 8);
             if (err != 0u) {
@@ -396,6 +375,81 @@ public:
         timing.retrieve_ms += now_ms() - phaseStart;
         ++timing.calls;
         for (uint32_t r = 0; r < dim; ++r) x_inout[r] = be2f(dmaY + r * 4);
+        return true;
+    }
+
+    // ---- cmd 5: cross-layer fusion with a device-resident residual stream ----
+    static constexpr uint32_t F5_LAYER = 1u;    // Wo + residual + RMSNorm + W1/W3 + W2 + residual (as cmd 4)
+    static constexpr uint32_t F5_NEXT = 2u;     // RMSNorm(residual, nextNorm) -> matmul(nextW, nextRows) -> out
+    static constexpr uint32_t F5_COPYRES = 4u;  // token start: SPE 0 stores the uploaded x as the residual
+
+    bool alloc_resident(uint32_t dim) {
+        constexpr uint32_t rwAttr = SP3_SPE_MAPPED(SP3_R | SP3_W) | SP3_HOST(SP3_R | SP3_W | SP3_X);
+        return dev.alloc_xdr(dim * uint32_t(sizeof(float)), rwAttr, SP3_MAP_READ | SP3_MAP_WRITE, xdrRes) == 0;
+    }
+
+    // x_in: token embedding (mode without F5_LAYER) or attention output (mode with F5_LAYER).
+    // out: nextRows floats (next layer's QKV, or the logits after the last layer).
+    bool fused5(uint32_t mode, const float* x_in, uint32_t woOff, uint32_t w13Off, uint32_t w2Off,
+                uint32_t ffnNormByteOff, uint32_t nextNormByteOff, uint32_t nextWOff, uint32_t nextRows,
+                uint32_t dim, uint32_t hiddenDim, float* out) {
+        uint32_t xBytesAligned = ((dim * uint32_t(sizeof(float))) + 127u) & ~127u;
+        uint32_t xOff = maxInBytes - xBytesAligned;
+        for (uint32_t i = 0; i < dim; ++i) put_be32(dmaJob + xOff + i * 4, f2be(x_in[i]));
+        ++seq;
+        for (int i = 0; i < NUM_SPE; ++i) {
+            uint8_t* slot = dmaJob + maxInBytes + i * 128;
+            put_be32(slot + 0,  seq);
+            put_be32(slot + 4,  5u);
+            put_be32(slot + 8,  xdrW.ea + woOff);
+            put_be32(slot + 12, xdrJob.ea + xOff);                                   // attention output
+            put_be32(slot + 16, (mode & F5_LAYER) ? xdrRes.ea : (xdrJob.ea + xOff)); // residual source
+            put_be32(slot + 20, xdrY.ea);
+            put_be32(slot + 24, dim);
+            put_be32(slot + 28, hiddenDim);
+            put_be32(slot + 32, xdrW.ea + w13Off);
+            put_be32(slot + 36, xdrW.ea + w2Off);
+            put_be32(slot + 40, xdrNorm.ea + ffnNormByteOff);
+            put_be32(slot + 44, row_stride(dim));
+            put_be32(slot + 48, row_stride(hiddenDim));
+            put_be32(slot + 52, xdrScratch.ea);
+            put_be32(slot + 56, 0u);
+            put_be32(slot + 60, uint32_t(i));
+            put_be32(slot + 64, mode);
+            put_be32(slot + 68, xdrNorm.ea + nextNormByteOff);
+            put_be32(slot + 72, xdrW.ea + nextWOff);
+            put_be32(slot + 76, nextRows);
+            put_be32(slot + 80, xdrRes.ea);
+        }
+        double phaseStart = now_ms();
+        if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) return false;
+        timing.submit_ms += now_ms() - phaseStart;
+        phaseStart = now_ms();
+        for (int p = 0; p < 3000; ++p) _mm_pause();
+        while (true) {
+            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) return false;
+            ++timing.polls;
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
+            if (done) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
+        }
+        timing.wait_ms += now_ms() - phaseStart;
+        for (int i = 0; i < NUM_SPE; ++i) {
+            uint32_t err = be32(dmaStat + i * 128 + 8);
+            if (err != 0u) {
+                std::printf("\n[ERR] SPE %d cmd=5 fault: 0x%08X\n", i, err);
+                return false;
+            }
+        }
+        phaseStart = now_ms();
+        if (nextRows > 0) {
+            uint32_t outBytes = (nextRows * uint32_t(sizeof(float)) + 127u) & ~127u;
+            if (dev.xfer(xdrY.mem, 0, dmaY, outBytes, false) != 0) return false;
+            for (uint32_t r = 0; r < nextRows; ++r) out[r] = be2f(dmaY + r * 4);
+        }
+        timing.retrieve_ms += now_ms() - phaseStart;
+        ++timing.calls;
         return true;
     }
 
@@ -423,7 +477,16 @@ public:
         double phaseStart = now_ms();
         dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
         timing.submit_ms += now_ms() - phaseStart;
-        wait_done(3);
+        phaseStart = now_ms();
+        while (true) {
+            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            ++timing.polls;
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
+            if (done) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
+        }
+        timing.wait_ms += now_ms() - phaseStart;
         phaseStart = now_ms();
         dev.xfer(xdrY.mem, 0, dmaY, yBytes, false);
         timing.retrieve_ms += now_ms() - phaseStart;
@@ -552,44 +615,6 @@ static void softmax(float* x, int size) {
 // ============================================================================
 // PART 4: Model Loading (FP32, Q8_0, or Q4_0 Quantized) & Pool Initialization
 // ============================================================================
-static void matmul_q4_host_avx2(float* out, const uint8_t* wBase, uint32_t rowStride,
-                                const float* x, int dim, int rows) {
-    const int numBlocks = dim >> 5;
-    const size_t scalesBytes = (size_t(numBlocks) * 4u + 15u) & ~15u;
-    #pragma omp parallel for schedule(static)
-    for (int r = 0; r < rows; ++r) {
-        const uint8_t* rowPtr = wBase + size_t(r) * rowStride;
-        const float* scales = reinterpret_cast<const float*>(rowPtr);
-        const uint8_t* q = rowPtr + scalesBytes;
-        __m256 acc = _mm256_setzero_ps();
-        for (int b = 0; b < numBlocks; ++b) {
-            float sc = 0.0f;
-            uint32_t be = *reinterpret_cast<const uint32_t*>(&scales[b]);
-            uint32_t le = _byteswap_ulong(be);
-            std::memcpy(&sc, &le, 4);
-            __m256 vsc = _mm256_set1_ps(sc);
-            const float* xb = x + b * 32;
-            const uint8_t* qb = q + b * 16;
-            for (int g = 0; g < 4; ++g) {
-                float wv[8];
-                for (int k = 0; k < 4; ++k) {
-                    uint8_t byte = qb[g * 4 + k];
-                    int8_t lo = int8_t(byte << 4) >> 4;
-                    int8_t hi = int8_t(byte) >> 4;
-                    wv[k * 2 + 0] = float(lo);
-                    wv[k * 2 + 1] = float(hi);
-                }
-                __m256 vw = _mm256_mul_ps(_mm256_loadu_ps(wv), vsc);
-                __m256 vx = _mm256_loadu_ps(xb + g * 8);
-                acc = _mm256_fmadd_ps(vw, vx, acc);
-            }
-        }
-        float tmp[8];
-        _mm256_storeu_ps(tmp, acc);
-        out[r] = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
-    }
-}
-
 int main(int argc, char** argv) {
     const char* modelPath = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\stories15M.bin";
     const char* tokPath   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\tokenizer.bin";
@@ -602,7 +627,8 @@ int main(int argc, char** argv) {
     uint64_t rngState = 42ULL;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::FP32;
     bool useFused4 = false;
-    bool hostWcls = false;
+    bool useFused5 = false;
+    bool useHostWcls = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string flag = argv[i];
@@ -610,9 +636,14 @@ int main(int argc, char** argv) {
             qmode = SpuMatmulPool::QuantMode::Q8;
         } else if (flag == "--q4") {
             qmode = SpuMatmulPool::QuantMode::Q4;
-        } else if (flag == "--host-wcls") { hostWcls = true; } else if (flag == "--fused4") {
+        } else if (flag == "--fused4") {
             qmode = SpuMatmulPool::QuantMode::Q4;
             useFused4 = true;
+        } else if (flag == "--host-wcls") {
+            useHostWcls = true;
+        } else if (flag == "--fused5") {
+            qmode = SpuMatmulPool::QuantMode::Q4;
+            useFused5 = true;
         } else if (i + 1 < argc) {
             if      (flag == "-m") modelPath = argv[++i];
             else if (flag == "-z") tokPath   = argv[++i];
@@ -677,8 +708,7 @@ int main(int argc, char** argv) {
     }
 
     // Pack weights into bigWBytes (Q4_0, Q8_0, or big-endian FP32)
-    std::vector<uint8_t> bigWBytes, hostWclsBytes;
-    uint32_t hostWclsStride = 0;
+    std::vector<uint8_t> bigWBytes;
     auto pack_matrix = [&](const float* src, uint32_t rows, uint32_t cols) {
         if (qmode == SpuMatmulPool::QuantMode::Q4) {
             SpuMatmulPool::quantize_append_q4(bigWBytes, src, rows, cols);
@@ -708,25 +738,19 @@ int main(int argc, char** argv) {
 
     off.w1 = uint32_t(bigWBytes.size());
     for (int l = 0; l < cfg.n_layers; ++l) {
-        if (qmode == SpuMatmulPool::QuantMode::Q4) {
-            for (int r = 0; r < cfg.hidden_dim; ++r) {
-                pack_matrix(tmpW1.data() + l * w1_layer + size_t(r) * cfg.dim, 1, cfg.dim);
-                pack_matrix(tmpW3.data() + l * w1_layer + size_t(r) * cfg.dim, 1, cfg.dim);
-            }
-        } else {
-            pack_matrix(tmpW1.data() + l * w1_layer, cfg.hidden_dim, cfg.dim);
-            pack_matrix(tmpW3.data() + l * w1_layer, cfg.hidden_dim, cfg.dim);
-        }
+        pack_matrix(tmpW1.data() + l * w1_layer, cfg.hidden_dim, cfg.dim);
+        pack_matrix(tmpW3.data() + l * w1_layer, cfg.hidden_dim, cfg.dim);
     }
     uint32_t w13_stride_bytes = uint32_t((bigWBytes.size() - off.w1) / cfg.n_layers);
 
     off.w2 = uint32_t(bigWBytes.size());
     pack_matrix(tmpW2.data(), uint32_t(cfg.n_layers * cfg.dim), cfg.hidden_dim);
 
-    off.wcls = uint32_t(bigWBytes.size());
-    uint32_t wclsStart = off.wcls;
     const float* wclsSrc = shared_weights ? hw.token_embedding_table.data() : tmpWcls.data();
-    pack_matrix(wclsSrc, cfg.vocab_size, cfg.dim);
+    if (!useHostWcls) {
+        off.wcls = uint32_t(bigWBytes.size());
+        pack_matrix(wclsSrc, cfg.vocab_size, cfg.dim);
+    }
 
     Tokenizer tok;
     if (!tok.load(tokPath, cfg.vocab_size)) {
@@ -749,15 +773,6 @@ int main(int argc, char** argv) {
 
     SpuMatmulPool pool(dev);
     pool.qmode = qmode;
-    pool.autoDelayUs[0] = (cfg.dim >= 768) ? 7500.0 : 3200.0; // wcls
-    pool.autoDelayUs[1] = 300.0;                                 // qkv
-    pool.autoDelayUs[3] = (cfg.dim >= 768) ? 1100.0 : 200.0;  // fused3
-    pool.autoDelayUs[4] = (cfg.dim >= 768) ? 1750.0 : 250.0;  // fused4
-    pool.autoDelayUs[0] = (cfg.dim >= 768) ? 7500.0 : 3200.0; // wcls
-    pool.autoDelayUs[1] = 300.0;                                 // qkv
-    pool.autoDelayUs[3] = (cfg.dim >= 768) ? 1100.0 : 200.0;  // fused3
-    pool.autoDelayUs[4] = (cfg.dim >= 768) ? 1750.0 : 250.0;  // fused4
-    if (const char* e = std::getenv("PXVC_PRE_POLL_US")) pool.prePollUs = std::atof(e);
     const char* selectedElf = (qmode == SpuMatmulPool::QuantMode::Q4) ? elfQ4
                             : (qmode == SpuMatmulPool::QuantMode::Q8) ? elfQ8
                                                                       : elfFp32;
@@ -765,30 +780,28 @@ int main(int argc, char** argv) {
                             : (qmode == SpuMatmulPool::QuantMode::Q8) ? "Q8_0"
                                                                       : "FP32";
 
-    uint32_t maxDim = uint32_t(std::max({cfg.dim + 2 * kv_dim, 2 * cfg.hidden_dim, cfg.vocab_size}));
-    if (hostWcls && qmode == SpuMatmulPool::QuantMode::Q4) {
-        hostWclsStride = pool.row_stride(cfg.dim);
-        hostWclsBytes.assign(bigWBytes.begin() + wclsStart, bigWBytes.end());
-        bigWBytes.resize(wclsStart);
-    }
+    uint32_t maxDim = uint32_t(std::max({cfg.dim + 2 * kv_dim, 2 * cfg.hidden_dim, useHostWcls ? 0 : cfg.vocab_size}));
     if (!pool.init(selectedElf, bigWBytes, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE matmul pool\n");
         return 1;
     }
-    if (useFused4 && !pool.upload_ffn_norms(hw.rms_ffn_weight)) { std::printf("Failed to upload ffn norms\n"); return 1; }
-    if (std::getenv("PXVC_CALIB")) {
-        const uint32_t tk[] = { 0, 1000, 10000, 100000 };
-        double us[4];
-        for (int j = 0; j < 4; ++j) {
-            for (int w = 0; w < 20; ++w) pool.noop(tk[j]);
-            double t0 = now_ms();
-            for (int i = 0; i < 200; ++i) pool.noop(tk[j]);
-            us[j] = (now_ms() - t0) * 1000.0 / 200.0;
-            std::printf("[calib] spin %6u ticks: %.1f us per dispatch\n", tk[j], us[j]);
+    if (useFused5) {
+        if (((cfg.dim + 2 * kv_dim) & 3) != 0 || (cfg.vocab_size & 3) != 0 || (cfg.dim & 3) != 0 ||
+            (cfg.hidden_dim & 3) != 0 || cfg.dim > 2048 || cfg.hidden_dim > 2048 || cfg.vocab_size > 65536) {
+            std::printf("--fused5 needs dim, hidden, dim+2*kv_dim and vocab divisible by 4, dim/hidden <= 2048, vocab <= 65536\n");
+            return 1;
         }
-        std::printf("[calib] decrementer ticks/us = %.2f\n", double(tk[3] - tk[2]) / (us[3] - us[2]));
-        return 0;
-    }
+        // XDR norm layout (floats): [ffn norms: L*dim | attention norms: L*dim | final norm: dim]
+        std::vector<float> allNorms;
+        allNorms.reserve(size_t(2 * cfg.n_layers + 1) * cfg.dim);
+        allNorms.insert(allNorms.end(), hw.rms_ffn_weight.begin(), hw.rms_ffn_weight.end());
+        allNorms.insert(allNorms.end(), hw.rms_att_weight.begin(), hw.rms_att_weight.end());
+        allNorms.insert(allNorms.end(), hw.rms_final_weight.begin(), hw.rms_final_weight.end());
+        if (!pool.upload_ffn_norms(allNorms) || !pool.alloc_resident(uint32_t(cfg.dim))) {
+            std::printf("Failed to upload norms / allocate resident residual\n");
+            return 1;
+        }
+    } else if (useFused4 && !pool.upload_ffn_norms(hw.rms_ffn_weight)) { std::printf("Failed to upload ffn norms\n"); return 1; }
     std::printf("Loaded %.2f MB (%s) weights into XDR DRAM across 4 SPEs.\n",
                 double(bigWBytes.size()) / (1024.0 * 1024.0), modeLabel);
 
@@ -888,10 +901,107 @@ int main(int argc, char** argv) {
         }
 
         rmsnorm(x.data(), x.data(), hw.rms_final_weight.data(), cfg.dim);
-        if (hostWcls && !hostWclsBytes.empty()) {
-            matmul_q4_host_avx2(logits.data(), hostWclsBytes.data(), hostWclsStride, x.data(), cfg.dim, cfg.vocab_size);
+        if (useHostWcls) {
+            #pragma omp parallel for schedule(static)
+            for (int r = 0; r < cfg.vocab_size; ++r) {
+                const float* wr = wclsSrc + size_t(r) * cfg.dim;
+                float s = 0.0f;
+                #pragma omp simd reduction(+:s)
+                for (int c = 0; c < cfg.dim; ++c) s += wr[c] * x[c];
+                logits[r] = s;
+            }
         } else {
             pool.matmul(logits.data(), off.wcls, x.data(), cfg.dim, cfg.vocab_size);
+        }
+        return logits.data();
+    };
+
+    // --fused5: one accelerator dispatch per layer (+1 at token start). The residual stream stays in XDR;
+    // the host only does RoPE + attention between dispatches. Same attention code as forward().
+    auto forward5 = [&](int token, int pos) -> float* {
+        std::memcpy(x.data(), hw.token_embedding_table.data() + size_t(token) * cfg.dim, cfg.dim * sizeof(float));
+        int kv_mul = cfg.n_heads / cfg.n_kv_heads;
+        const uint32_t qkvRows = uint32_t(cfg.dim + 2 * kv_dim);
+        const uint32_t L = uint32_t(cfg.n_layers), D4 = uint32_t(cfg.dim) * 4u;
+
+        // token start: residual := x, then layer 0's attention norm + QKV
+        if (!pool.fused5(SpuMatmulPool::F5_NEXT | SpuMatmulPool::F5_COPYRES, x.data(), 0, 0, 0, 0,
+                         L * D4, off.wq, qkvRows, uint32_t(cfg.dim), uint32_t(cfg.hidden_dim), qkv.data())) return nullptr;
+
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            uint32_t loff = uint32_t(l) * cfg.seq_len * kv_dim;
+            float* k = key_cache.data() + loff + size_t(pos) * kv_dim;
+            float* v = value_cache.data() + loff + size_t(pos) * kv_dim;
+            float* q = qkv.data();
+            std::memcpy(k, qkv.data() + cfg.dim,          kv_dim * sizeof(float));
+            std::memcpy(v, qkv.data() + cfg.dim + kv_dim, kv_dim * sizeof(float));
+
+            for (int i = 0; i < cfg.dim; i += 2) {
+                int head_dim = i % head_size;
+                float freq = 1.0f / std::pow(10000.0f, float(head_dim) / float(head_size));
+                float val = float(pos) * freq;
+                float fcr = std::cos(val);
+                float fci = std::sin(val);
+                int rotn = (i < kv_dim) ? 2 : 1;
+                for (int vec = 0; vec < rotn; ++vec) {
+                    float* vptr = (vec == 0) ? q : k;
+                    float v0 = vptr[i], v1 = vptr[i + 1];
+                    vptr[i]     = v0 * fcr - v1 * fci;
+                    vptr[i + 1] = v0 * fci + v1 * fcr;
+                }
+            }
+
+            for (int h = 0; h < cfg.n_heads; ++h) {
+                float* qh = q + h * head_size;
+                float* atth = att.data() + h * cfg.seq_len;
+                for (int t = 0; t <= pos; ++t) {
+                    const float* kh = key_cache.data() + loff + size_t(t) * kv_dim + (h / kv_mul) * head_size;
+                    float score = 0.0f;
+                    for (int i = 0; i < head_size; ++i) score += qh[i] * kh[i];
+                    atth[t] = score / std::sqrt(float(head_size));
+                }
+                softmax(atth, pos + 1);
+                float* xbh = xb.data() + h * head_size;
+                std::memset(xbh, 0, head_size * sizeof(float));
+                for (int t = 0; t <= pos; ++t) {
+                    const float* vh = value_cache.data() + loff + size_t(t) * kv_dim + (h / kv_mul) * head_size;
+                    float a = atth[t];
+                    for (int i = 0; i < head_size; ++i) xbh[i] += a * vh[i];
+                }
+            }
+
+            const bool last = (l + 1 == cfg.n_layers);
+            if (last && useHostWcls) {
+                if (!pool.fused5(SpuMatmulPool::F5_LAYER, xb.data(),
+                                 off.wo + uint32_t(l) * wo_stride_bytes,
+                                 off.w1 + uint32_t(l) * w13_stride_bytes,
+                                 off.w2 + uint32_t(l) * w2_stride_bytes,
+                                 uint32_t(l) * D4, 0u, 0u, 0u,
+                                 uint32_t(cfg.dim), uint32_t(cfg.hidden_dim), nullptr)) return nullptr;
+                uint32_t resBytes = (uint32_t(cfg.dim) * sizeof(float) + 127u) & ~127u;
+                if (pool.dev.xfer(pool.xdrRes.mem, 0, pool.dmaY, resBytes, false) != 0) return nullptr;
+                for (int i = 0; i < cfg.dim; ++i) x[i] = be2f(pool.dmaY + i * 4);
+                rmsnorm(x.data(), x.data(), hw.rms_final_weight.data(), cfg.dim);
+                #pragma omp parallel for schedule(static)
+                for (int r = 0; r < cfg.vocab_size; ++r) {
+                    const float* wr = wclsSrc + size_t(r) * cfg.dim;
+                    float s = 0.0f;
+                    #pragma omp simd reduction(+:s)
+                    for (int c = 0; c < cfg.dim; ++c) s += wr[c] * x[c];
+                    logits[r] = s;
+                }
+            } else {
+                if (!pool.fused5(SpuMatmulPool::F5_LAYER | SpuMatmulPool::F5_NEXT, xb.data(),
+                                 off.wo + uint32_t(l) * wo_stride_bytes,
+                                 off.w1 + uint32_t(l) * w13_stride_bytes,
+                                 off.w2 + uint32_t(l) * w2_stride_bytes,
+                                 uint32_t(l) * D4,
+                                 last ? 2u * L * D4 : (L + uint32_t(l) + 1u) * D4,
+                                 last ? off.wcls : off.wq + uint32_t(l + 1) * qkv_stride_bytes,
+                                 last ? uint32_t(cfg.vocab_size) : qkvRows,
+                                 uint32_t(cfg.dim), uint32_t(cfg.hidden_dim),
+                                 last ? logits.data() : qkv.data())) return nullptr;
+            }
         }
         return logits.data();
     };
@@ -922,7 +1032,11 @@ int main(int argc, char** argv) {
     std::printf("%s", promptStr.c_str());
     double tStart = now_ms();
     while (pos < steps) {
-        float* l = forward(token, pos);
+        float* l = useFused5 ? forward5(token, pos) : forward(token, pos);
+        if (!l) {
+            std::printf("\n[ERR] accelerator fault at position %d, aborting\n", pos);
+            return 1;
+        }
         int next = (pos + 1 < int(prompt.size()))
             ? prompt[pos + 1]
             : sample_topp(l, cfg.vocab_size);
@@ -950,21 +1064,6 @@ int main(int argc, char** argv) {
                 tm.submit_ms, tm.wait_ms, tm.retrieve_ms);
     std::printf("[profile] host+conversion+other: %.3f ms; elapsed: %.3f ms\n",
                 elapsed - card_ms, elapsed);
-    static const char* cname[5] = { "wcls", "qkv", "noop", "ffn", "fused4" };
-    for (int ci = 0; ci < 5; ++ci) {
-        const auto& c = pool.cstat[ci];
-        if (!c.n) continue;
-        std::printf("[profile] %-6s n=%llu mean wait %.3f ms (min %.3f), polls/call %.2f\n",
-                    cname[ci], (unsigned long long)c.n, c.wait_ms / c.n, c.min_ms,
-                    double(c.polls) / double(c.n));
-    }
-    if (pool.stampN) {
-        for (int i = 0; i < SpuMatmulPool::NUM_SPE; ++i) {
-            std::printf("[stamps] SPE%d (ticks):", i);
-            for (int k = 0; k < 8; ++k) std::printf(" %.0f", pool.stampSum[i][k] / double(pool.stampN));
-            std::printf("\n");
-        }
-    }
     std::printf("\n\n4-SPE SpursEngine achieved tok/s: %.2f (%d tokens in %.1f ms)\n",
                 double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);
     return 0;

@@ -1,14 +1,23 @@
 #include <spu_intrinsics.h>
 #include <spu_mfcio.h>
 
-#define STAMP(k) (stat[4 + (k)] = t0 - spu_readch(SPU_RdDec))
-
 static unsigned int  ctrl[32]       __attribute__((aligned(128)));
 static unsigned int  stat[32]       __attribute__((aligned(128)));
 static unsigned int  peer_stat[32]  __attribute__((aligned(128)));
 static float         x_ls[2048]     __attribute__((aligned(128)));
 static unsigned char w_row[2][2][2048] __attribute__((aligned(128)));
 static float         y_out[16384]   __attribute__((aligned(128)));
+
+/* Chunked multi-row weight streaming (replaces one-row-per-DMA).
+ * Build with -DUSE_CHUNKED_DMA=0 to get the original row-at-a-time path back.
+ * Each stream has NBUF buffers of CHUNK_BYTES; one chunk = as many whole rows as fit.
+ * CHUNK_BYTES <= 16384 (MFC hard limit); row_stride is always a multiple of 128. */
+#ifndef USE_CHUNKED_DMA
+#define USE_CHUNKED_DMA 1
+#endif
+#define NBUF        3u
+#define CHUNK_BYTES 8192u
+static unsigned char wbuf[2][NBUF][CHUNK_BYTES] __attribute__((aligned(128)));
 
 static const vec_uchar16 shuf_b0 = { 0,0x80,0x80,0x80, 0,0x80,0x80,0x80, 1,0x80,0x80,0x80, 1,0x80,0x80,0x80 };
 static const vec_uchar16 shuf_b1 = { 2,0x80,0x80,0x80, 2,0x80,0x80,0x80, 3,0x80,0x80,0x80, 3,0x80,0x80,0x80 };
@@ -71,8 +80,9 @@ static inline float dot_q4_row(const unsigned char *row_bytes, const vec_float4 
          + spu_extract(total, 2) + spu_extract(total, 3);
 }
 
-static void run_matmul_slice(unsigned long long w_ea, unsigned int n,
-                             unsigned int row_start, unsigned int row_count, unsigned int row_stride)
+/* ---- original row-at-a-time path: fallback for row_stride > CHUNK_BYTES, and test reference ---- */
+static void run_matmul_slice_rowwise(unsigned long long w_ea, unsigned int n,
+                                     unsigned int row_start, unsigned int row_count, unsigned int row_stride)
 {
     const vec_float4 *vx = (const vec_float4 *)x_ls;
     if (row_count == 0) return;
@@ -90,6 +100,109 @@ static void run_matmul_slice(unsigned long long w_ea, unsigned int n,
         mfc_read_tag_status_all();
         y_out[r] = dot_q4_row(w_row[cur][0], vx, n);
     }
+}
+
+#if USE_CHUNKED_DMA
+static inline void issue_chunk(unsigned int c, unsigned int b, unsigned long long ea0, unsigned long long ea1,
+                               unsigned int nstreams, unsigned int rpc, unsigned int row_count,
+                               unsigned int stride)
+{
+    unsigned int first = c * rpc;
+    unsigned int rows  = row_count - first;
+    if (rows > rpc) rows = rpc;
+    unsigned int bytes = rows * stride;                 /* multiple of 128, <= CHUNK_BYTES */
+    mfc_get(wbuf[0][b], ea0 + (unsigned long long)first * stride, bytes, b, 0, 0);
+    if (nstreams > 1u)
+        mfc_get(wbuf[1][b], ea1 + (unsigned long long)first * stride, bytes, b, 0, 0);
+}
+
+/* Streams row_count contiguous rows of one matrix (nstreams == 1, plain dot) or of two matrices
+ * (nstreams == 2, gate/up with SwiGLU) through triple-buffered multi-row DMA chunks.
+ * Same arithmetic and row order as the row-wise path, so results are bit-identical. */
+static void stream_rows(unsigned long long ea0, unsigned long long ea1, unsigned int nstreams,
+                        unsigned int n, unsigned int row_count, unsigned int stride, unsigned int swiglu)
+{
+    if (row_count == 0u) return;
+    const vec_float4 *vx = (const vec_float4 *)x_ls;
+    unsigned int rpc     = CHUNK_BYTES / stride;                    /* rows per chunk, >= 1 */
+    unsigned int nchunks = (row_count + rpc - 1u) / rpc;
+
+    issue_chunk(0u, 0u, ea0, ea1, nstreams, rpc, row_count, stride);
+    if (nchunks > 1u) issue_chunk(1u, 1u, ea0, ea1, nstreams, rpc, row_count, stride);
+
+    unsigned int b = 0u, row0 = 0u;
+    for (unsigned int c = 0u; c < nchunks; ++c) {
+        mfc_write_tag_mask(1u << b);
+        mfc_read_tag_status_all();                                  /* chunk c has landed */
+        if (c + 2u < nchunks) {                                     /* buffer (b+2)%3 held chunk c-1: done */
+            unsigned int pb = (b == 0u) ? 2u : (b - 1u);
+            issue_chunk(c + 2u, pb, ea0, ea1, nstreams, rpc, row_count, stride);
+        }
+        unsigned int rows = row_count - row0;
+        if (rows > rpc) rows = rpc;
+        for (unsigned int r = 0u; r < rows; ++r) {
+            if (swiglu) {
+                float gate = dot_q4_row(wbuf[0][b] + r * stride, vx, n);
+                float up   = dot_q4_row(wbuf[1][b] + r * stride, vx, n);
+                y_out[row0 + r] = fast_silu(gate) * up;
+            } else {
+                y_out[row0 + r] = dot_q4_row(wbuf[0][b] + r * stride, vx, n);
+            }
+        }
+        row0 += rows;
+        if (++b == NBUF) b = 0u;
+    }
+}
+#endif
+
+static void run_matmul_slice(unsigned long long w_ea, unsigned int n,
+                             unsigned int row_start, unsigned int row_count, unsigned int row_stride)
+{
+#if USE_CHUNKED_DMA
+    if (row_stride != 0u && row_stride <= CHUNK_BYTES) {
+        stream_rows(w_ea + (unsigned long long)row_start * (unsigned long long)row_stride, 0ULL, 1u,
+                    n, row_count, row_stride, 0u);
+        return;
+    }
+#endif
+    run_matmul_slice_rowwise(w_ea, n, row_start, row_count, row_stride);
+}
+
+/* Fused gate/up (W1 rows [0,hidden), W3 rows [hidden,2*hidden)) + SwiGLU for this SPE's h-slice. */
+static void run_w13_slice_rowwise(unsigned long long w13_ea, unsigned int h_start, unsigned int h_per_spe,
+                                  unsigned int hidden_dim, unsigned int n, unsigned int stride)
+{
+    const vec_float4 *vx = (const vec_float4 *)x_ls;
+    if (h_per_spe == 0u) return;
+    mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * stride, stride, 0, 0, 0);
+    mfc_get(w_row[0][1], w13_ea + (unsigned long long)(hidden_dim + h_start) * stride, stride, 0, 0, 0);
+    for (unsigned int r = 0; r < h_per_spe; ++r) {
+        unsigned int cur = r & 1u;
+        unsigned int nxt = cur ^ 1u;
+        if (r + 1 < h_per_spe) {
+            mfc_get(w_row[nxt][0], w13_ea + (unsigned long long)(h_start + r + 1) * stride, stride, nxt, 0, 0);
+            mfc_get(w_row[nxt][1], w13_ea + (unsigned long long)(hidden_dim + h_start + r + 1) * stride, stride, nxt, 0, 0);
+        }
+        mfc_write_tag_mask(1u << cur);
+        mfc_read_tag_status_all();
+        float gate = dot_q4_row(w_row[cur][0], vx, n);
+        float up   = dot_q4_row(w_row[cur][1], vx, n);
+        y_out[r]   = fast_silu(gate) * up;
+    }
+}
+
+static void run_w13_slice(unsigned long long w13_ea, unsigned int h_start, unsigned int h_per_spe,
+                          unsigned int hidden_dim, unsigned int n, unsigned int stride)
+{
+#if USE_CHUNKED_DMA
+    if (stride != 0u && stride <= CHUNK_BYTES) {
+        stream_rows(w13_ea + (unsigned long long)h_start * stride,
+                    w13_ea + (unsigned long long)(hidden_dim + h_start) * stride, 2u,
+                    n, h_per_spe, stride, 1u);
+        return;
+    }
+#endif
+    run_w13_slice_rowwise(w13_ea, h_start, h_per_spe, hidden_dim, n, stride);
 }
 
 static void put_y_slice(unsigned long long dst_y_ea, unsigned int row_count)
@@ -142,7 +255,10 @@ static int barrier_sync(unsigned int seq, unsigned int phase, unsigned int spe_i
                 stat[2] = 0xDEAD0000u | (phase << 8) | p;
                 return 0;
             }
-        } while (peer_stat[0] != tag);
+        /* Tags increase monotonically (seq<<2 | phase). A peer that already passed this barrier and
+         * moved on to a later phase must still release us, so accept tag..tag+7 instead of ==tag.
+         * Stale/garbage values far from tag (unsigned wrap) are still rejected. */
+        } while ((unsigned int)(peer_stat[0] - tag) >= 8u);
     }
     return 1;
 }
@@ -162,18 +278,6 @@ int main(vector unsigned int arg)
         } while (ctrl[0] == last_seq);
 
         last_seq = ctrl[0];
-        unsigned int t0 = spu_readch(SPU_RdDec);
-
-        if (ctrl[1] == 6u) {   // spin ctrl[2] decrementer ticks, then report done
-            unsigned int c0 = spu_readch(SPU_RdDec);
-            while ((unsigned int)(c0 - spu_readch(SPU_RdDec)) < ctrl[2]) { }
-            stat[4] = c0 - spu_readch(SPU_RdDec);
-            stat[0] = last_seq;
-            mfc_put(stat, stat_ea, 128, 0, 0, 0);
-            mfc_write_tag_mask(1u << 0);
-            mfc_read_tag_status_all();
-            continue;
-        }
         if (ctrl[1] == 2u) {
             stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0);
@@ -216,9 +320,8 @@ int main(vector unsigned int arg)
             mfc_get(x_ls, x_attn_ea, dim * sizeof(float), 0, 0, 0);
             mfc_write_tag_mask(1u << 0);
             mfc_read_tag_status_all();
-            STAMP(0); run_matmul_slice(wo_ea, dim, d_start, d_per_spe, dim_stride); STAMP(1);
+            run_matmul_slice(wo_ea, dim, d_start, d_per_spe, dim_stride);
             put_y_slice(scratch_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
-            STAMP(2);
 
             if (!barrier_sync(last_seq, 1u, spe_id, scratch_ea + 24576ULL)) {
                 stat[0] = last_seq;
@@ -228,7 +331,6 @@ int main(vector unsigned int arg)
                 continue;
             }
 
-            STAMP(3);
             // Step 2: x_mid = x_res + xb2, x_norm = rmsnorm(x_mid, ffn_norm) -> x_ls
             mfc_get(res_buf, x_res_ea, dim * sizeof(float), 0, 0, 0);
             mfc_get(x_ls, scratch_ea, dim * sizeof(float), 1, 0, 0);
@@ -247,29 +349,9 @@ int main(vector unsigned int arg)
                 x_ls[j] = rms_buf[j] * (inv_rms * res_buf[j]);
             }
 
-            STAMP(4);
-            // Step 3: Coalesced interleaved [w1[r], w3[r]] pair DMA + SwiGLU -> scratch + 16384 (hb)
-            const vec_float4 *vx = (const vec_float4 *)x_ls;
-            unsigned int pair_stride = dim_stride * 2u;
-            if (h_per_spe > 0) {
-                mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * pair_stride, pair_stride, 0, 0, 0);
-                for (unsigned int r = 0; r < h_per_spe; ++r) {
-                    unsigned int cur = r & 1u;
-                    unsigned int nxt = cur ^ 1u;
-                    if (r + 1 < h_per_spe) {
-                        mfc_get(w_row[nxt][0], w13_ea + (unsigned long long)(h_start + r + 1) * pair_stride, pair_stride, nxt, 0, 0);
-                    }
-                    mfc_write_tag_mask(1u << cur);
-                    mfc_read_tag_status_all();
-                    const unsigned char *r1 = w_row[cur][0];
-                    const unsigned char *r3 = r1 + dim_stride;
-                    float gate = dot_q4_row(r1, vx, dim);
-                    float up   = dot_q4_row(r3, vx, dim);
-                    y_out[r]   = fast_silu(gate) * up;
-                }
-            }
+            // Step 3: Fused W1/W3 + SwiGLU -> scratch + 16384 (hb)
+            run_w13_slice(w13_ea, h_start, h_per_spe, hidden_dim, dim, dim_stride);
             put_y_slice(scratch_ea + 16384ULL + (unsigned long long)h_start * sizeof(float), h_per_spe);
-            STAMP(5);
 
             if (!barrier_sync(last_seq, 2u, spe_id, scratch_ea + 24576ULL)) {
                 stat[0] = last_seq;
@@ -279,7 +361,6 @@ int main(vector unsigned int arg)
                 continue;
             }
 
-            STAMP(6);
             // Step 4: Read hb -> W2 slice + final residual (res_buf[d_start..]) -> y_out_ea
             mfc_get(x_ls, scratch_ea + 16384ULL, hidden_dim * sizeof(float), 0, 0, 0);
             mfc_write_tag_mask(1u << 0);
@@ -291,8 +372,115 @@ int main(vector unsigned int arg)
             }
             put_y_slice(y_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
 
-            STAMP(7);
             stat[2] = 0u;
+            stat[0] = last_seq;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            continue;
+        }
+
+        if (ctrl[1] == 5u) {
+            /* cmd 5: cross-layer fusion with a device-resident residual stream.
+             *   mode bit0 LAYER  : Wo + residual + RMSNorm + W1/W3/SwiGLU + W2 + residual (as cmd 4), but the
+             *                      new residual is written to persist_ea; barrier 3 makes it visible to all SPEs
+             *   mode bit1 NEXT   : RMSNorm(residual, next_norm) -> matmul(next_w, next_rows rows) -> y_ea
+             *                      (next layer's QKV, or final norm + wcls logits)
+             *   mode bit2 COPYRES: SPE 0 copies the residual source (host-uploaded x) to persist_ea
+             * ctrl words: 2 wo, 3 x_attn, 4 residual src, 5 y, 6 dim, 7 hidden, 8 w13, 9 w2, 10 ffn_norm,
+             *   11 dim_stride, 12 hid_stride, 13 scratch, 15 spe_id, 16 mode, 17 next_norm, 18 next_w,
+             *   19 next_rows, 20 persist residual EA */
+            unsigned long long wo_ea      = ea_hi | (unsigned long long)ctrl[2];
+            unsigned long long x_attn_ea  = ea_hi | (unsigned long long)ctrl[3];
+            unsigned long long x_res_ea   = ea_hi | (unsigned long long)ctrl[4];
+            unsigned long long y_ea       = ea_hi | (unsigned long long)ctrl[5];
+            unsigned int dim              = ctrl[6];
+            unsigned int hidden_dim       = ctrl[7];
+            unsigned long long w13_ea     = ea_hi | (unsigned long long)ctrl[8];
+            unsigned long long w2_ea      = ea_hi | (unsigned long long)ctrl[9];
+            unsigned long long norm_ea    = ea_hi | (unsigned long long)ctrl[10];
+            unsigned int dim_stride       = ctrl[11];
+            unsigned int hid_stride       = ctrl[12];
+            unsigned long long scratch_ea = ea_hi | (unsigned long long)ctrl[13];
+            unsigned int spe_id           = ctrl[15];
+            unsigned int mode             = ctrl[16];
+            unsigned long long nnorm_ea   = ea_hi | (unsigned long long)ctrl[17];
+            unsigned long long nw_ea      = ea_hi | (unsigned long long)ctrl[18];
+            unsigned int next_rows        = ctrl[19];
+            unsigned long long persist_ea = ea_hi | (unsigned long long)ctrl[20];
+
+            if (dim > 2048u || hidden_dim > 2048u || (dim & 3u) != 0u || (hidden_dim & 3u) != 0u ||
+                (next_rows & 3u) != 0u || (next_rows >> 2) > 16384u || spe_id > 3u) {
+                stat[2] = 0xBAD00005u;
+                stat[0] = last_seq;
+                mfc_put(stat, stat_ea, 128, 0, 0, 0);
+                mfc_write_tag_mask(1u << 0);
+                mfc_read_tag_status_all();
+                continue;
+            }
+
+            unsigned int d_per_spe = dim >> 2;
+            unsigned int d_start   = spe_id * d_per_spe;
+            unsigned int h_per_spe = hidden_dim >> 2;
+            unsigned int h_start   = spe_id * h_per_spe;
+            int ok = 1;
+
+            if (mode & 1u) {                                   /* Step 1: Wo * x_attn -> scratch */
+                mfc_get(x_ls, x_attn_ea, dim * sizeof(float), 0, 0, 0);
+                mfc_write_tag_mask(1u << 0);
+                mfc_read_tag_status_all();
+                run_matmul_slice(wo_ea, dim, d_start, d_per_spe, dim_stride);
+                put_y_slice(scratch_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
+                ok = barrier_sync(last_seq, 1u, spe_id, scratch_ea + 24576ULL);
+            }
+            if (ok && (mode & 1u)) {                           /* Steps 2+3: residual, RMSNorm, W1/W3 */
+                mfc_get(res_buf, x_res_ea, dim * sizeof(float), 0, 0, 0);
+                mfc_get(x_ls, scratch_ea, dim * sizeof(float), 1, 0, 0);
+                mfc_get(rms_buf, norm_ea, dim * sizeof(float), 2, 0, 0);
+                mfc_write_tag_mask(7u);
+                mfc_read_tag_status_all();
+                float ss = 0.0f;
+                for (unsigned int j = 0; j < dim; ++j) {
+                    float v = res_buf[j] + x_ls[j];
+                    res_buf[j] = v;
+                    ss += v * v;
+                }
+                float inv_rms = fast_rsqrt(ss / (float)dim + 1e-5f);
+                for (unsigned int j = 0; j < dim; ++j) x_ls[j] = rms_buf[j] * (inv_rms * res_buf[j]);
+                run_w13_slice(w13_ea, h_start, h_per_spe, hidden_dim, dim, dim_stride);
+                put_y_slice(scratch_ea + 16384ULL + (unsigned long long)h_start * sizeof(float), h_per_spe);
+                ok = barrier_sync(last_seq, 2u, spe_id, scratch_ea + 24576ULL);
+            }
+            if (ok && (mode & 1u)) {                           /* Step 4: W2 + residual -> persistent residual */
+                mfc_get(x_ls, scratch_ea + 16384ULL, hidden_dim * sizeof(float), 0, 0, 0);
+                mfc_write_tag_mask(1u << 0);
+                mfc_read_tag_status_all();
+                run_matmul_slice(w2_ea, hidden_dim, d_start, d_per_spe, hid_stride);
+                for (unsigned int r = 0; r < d_per_spe; ++r) y_out[r] += res_buf[d_start + r];
+                put_y_slice(persist_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
+                ok = barrier_sync(last_seq, 3u, spe_id, scratch_ea + 24576ULL);   /* all slices visible */
+            }
+            if (ok && (mode & 2u)) {                           /* NEXT: RMSNorm + matmul on the full residual */
+                mfc_get(res_buf, x_res_ea, dim * sizeof(float), 0, 0, 0);
+                mfc_get(rms_buf, nnorm_ea, dim * sizeof(float), 2, 0, 0);
+                mfc_write_tag_mask(5u);
+                mfc_read_tag_status_all();
+                if ((mode & 4u) && spe_id == 0u) {
+                    mfc_put(res_buf, persist_ea, dim * sizeof(float), 0, 0, 0);
+                    mfc_write_tag_mask(1u << 0);
+                    mfc_read_tag_status_all();
+                }
+                float ss2 = 0.0f;
+                for (unsigned int j = 0; j < dim; ++j) ss2 += res_buf[j] * res_buf[j];
+                float inv2 = fast_rsqrt(ss2 / (float)dim + 1e-5f);
+                for (unsigned int j = 0; j < dim; ++j) x_ls[j] = rms_buf[j] * (inv2 * res_buf[j]);
+                unsigned int n_per   = next_rows >> 2;
+                unsigned int n_start = spe_id * n_per;
+                run_matmul_slice(nw_ea, dim, n_start, n_per, dim_stride);
+                put_y_slice(y_ea + (unsigned long long)n_start * sizeof(float), n_per);
+            }
+
+            if (ok) stat[2] = 0u;                              /* on barrier timeout stat[2] holds 0xDEAD.... */
             stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0);
             mfc_write_tag_mask(1u << 0);
@@ -321,25 +509,7 @@ int main(vector unsigned int arg)
             mfc_write_tag_mask(1u << 0);
             mfc_read_tag_status_all();
 
-            const vec_float4 *vx = (const vec_float4 *)x_ls;
-            unsigned int pair_stride = w13_stride * 2u;
-            if (h_per_spe > 0) {
-                mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * pair_stride, pair_stride, 0, 0, 0);
-                for (unsigned int r = 0; r < h_per_spe; ++r) {
-                    unsigned int cur = r & 1u;
-                    unsigned int nxt = cur ^ 1u;
-                    if (r + 1 < h_per_spe) {
-                        mfc_get(w_row[nxt][0], w13_ea + (unsigned long long)(h_start + r + 1) * pair_stride, pair_stride, nxt, 0, 0);
-                    }
-                    mfc_write_tag_mask(1u << cur);
-                    mfc_read_tag_status_all();
-                    const unsigned char *r1 = w_row[cur][0];
-                    const unsigned char *r3 = r1 + w13_stride;
-                    float gate = dot_q4_row(r1, vx, dim);
-                    float up   = dot_q4_row(r3, vx, dim);
-                    y_out[r]   = fast_silu(gate) * up;
-                }
-            }
+            run_w13_slice(w13_ea, h_start, h_per_spe, hidden_dim, dim, w13_stride);
             put_y_slice(scratch_ea + (unsigned long long)h_start * sizeof(float), h_per_spe);
 
             // Onboard XDR Barrier across all 4 SPEs (using word 1 of stat slot)
@@ -398,4 +568,3 @@ int main(vector unsigned int arg)
     spu_stop(0x2042);
     return 0;
 }
-

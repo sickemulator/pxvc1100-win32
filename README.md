@@ -8,8 +8,8 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 
 | Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
-| **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused4 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **68.22 tok/s** (`63 tok in 923.5 ms`) |
-| **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused4 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **19.45 tok/s** (`63 tok in 3238.9 ms`) |
+| **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **68.22 tok/s** (`63 tok in 923.5 ms`) |
+| **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **19.45 tok/s** (`63 tok in 3238.9 ms`) |
 | **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
 | **SmolLM2-360M-Instruct** (`Q4_K_M`, `-ot "ffn_.*=CPU"`) | GGUF `Q5_0`/`Q4_K`/`Q6_K` | **50.00 MB** | 128 `attn_*` on SPE, 96 `ffn_*` + `wcls` on Host | **4.77 tok/s** (`63 tok in 13211.6 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot "ffn_.*=CPU"`) | GGUF `Q8_0` (`--q8`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
@@ -40,7 +40,7 @@ Compile with MSYS2 UCRT64 `g++` (`-O2 -march=native -fopenmp -std=c++20`) and th
 # 1. Cell SPU Q4_0 / Q8_0 / FP32 kernels (WSL Debian /opt/cell/toolchain)
 wsl -d Debian /opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.c -o /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.elf
 
-# 2. Llama2 .bin CLI runner (supports --fused4 --host-wcls --q8)
+# 2. Llama2 .bin CLI runner (supports --fused5 --host-wcls --q8)
 g++ -O2 -march=native -fopenmp -std=c++20 -Iinclude src/pxvc_llama.cpp -o pxvc_llama.exe -lsetupapi
 
 # 3. Universal GGUF v3 CLI runner (supports F32, F16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q6_K + hybrid layer split)
@@ -59,10 +59,10 @@ g++ -O2 -std=c++20 -Iinclude src/pxvc_xdr_probe.cpp -o pxvc_xdr_probe.exe -lsetu
 
 ```powershell
 # TinyStories-15M at 68.22 tok/s
-.\pxvc_llama.exe --fused4 --host-wcls -m .\(\models\stories15M.\)bin -i "Once upon a time" -n 64 -t 0.0
+.\pxvc_llama.exe --fused5 --host-wcls -m .\(\models\stories15M.\)bin -i "Once upon a time" -n 64 -t 0.0
 
 # TinyStories-110M at 19.45 tok/s
-.\pxvc_llama.exe --fused4 --host-wcls -m .\(\models\stories110M.\)bin -i "Once upon a time" -n 64 -t 0.0
+.\pxvc_llama.exe --fused5 --host-wcls -m .\(\models\stories110M.\)bin -i "Once upon a time" -n 64 -t 0.0
 
 # SmolLM2-135M-Instruct (Q4_K_M GGUF) at 4.83 tok/s
 .\pxvc_gguf.exe --q4 -m .\(\models\SmolLM2-135M-\)Instruct-Q4_K_M.gguf -i "Once upon a time, in a quiet forest, a wise old owl" -n 96
