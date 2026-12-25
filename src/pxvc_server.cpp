@@ -116,7 +116,7 @@ public:
     static constexpr uint32_t CTRL_BYTES = NUM_SPE * 128;
 
     Device& dev;
-    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{};
+    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{}, xdrScratch{}, xdrNorm{}, xdrRes{};
     uint32_t threads[NUM_SPE]{};
     uint8_t* dmaJob = nullptr;
     uint8_t* dmaY = nullptr;
@@ -244,6 +244,8 @@ public:
         if (dev.alloc_xdr(maxInBytes + CTRL_BYTES, rwAttr, rwMap, xdrJob) != 0) return false;
         if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return false;
         if (dev.alloc_xdr(NUM_SPE * 128, rwAttr, rwMap, xdrStat) != 0) return false;
+        if (dev.alloc_xdr(32768u, rwAttr, rwMap, xdrScratch) != 0) return false;
+        { void* z = _aligned_malloc(32768u, XFER_ALIGN); std::memset(z, 0, 32768u); dev.xfer(xdrScratch.mem, 0, z, 32768u, true); _aligned_free(z); }
 
         void* dmaW = _aligned_malloc(xdrW.size, XFER_ALIGN);
         std::memset(dmaW, 0, xdrW.size); std::memcpy(dmaW, bigWBytes.data(), bigWBytes.size());
@@ -340,6 +342,60 @@ public:
         for (uint32_t r = 0; r < d; ++r)    dq[r] = _byteswap_ulong(src[r]);
         for (uint32_t r = 0; r < kv_d; ++r) dk[r] = _byteswap_ulong(src[d + r]);
         for (uint32_t r = 0; r < kv_d; ++r) dv[r] = _byteswap_ulong(src[d + kv_d + r]);
+    }
+
+    static constexpr uint32_t F5_LAYER = 1u, F5_NEXT = 2u, F5_COPYRES = 4u;
+
+    bool setup_fused5(const std::vector<float>& allNorms, uint32_t dim) {
+        constexpr uint32_t rwAttr = SP3_SPE_MAPPED(SP3_R | SP3_W) | SP3_HOST(SP3_R | SP3_W | SP3_X);
+        constexpr uint32_t rwMap  = SP3_MAP_READ | SP3_MAP_WRITE;
+        uint32_t bytes = uint32_t(allNorms.size() * sizeof(float));
+        if (dev.alloc_xdr(bytes, rwAttr, rwMap, xdrNorm) != 0) return false;
+        void* dma = _aligned_malloc(xdrNorm.size, XFER_ALIGN);
+        std::memset(dma, 0, xdrNorm.size);
+        for (size_t i = 0; i < allNorms.size(); ++i) put_be32(static_cast<uint8_t*>(dma) + i * 4, f2be(allNorms[i]));
+        int rc = dev.xfer(xdrNorm.mem, 0, dma, xdrNorm.size, true);
+        _aligned_free(dma);
+        return (rc == 0) && (dev.alloc_xdr(dim * 4u, rwAttr, rwMap, xdrRes) == 0);
+    }
+
+    bool fused5(uint32_t mode, const float* x_in, uint32_t woOff, uint32_t w13Off, uint32_t w2Off,
+                uint32_t ffnNormByteOff, uint32_t nextNormByteOff, uint32_t nextWOff, uint32_t nextRows,
+                uint32_t dim, uint32_t hiddenDim, float* out) {
+        uint32_t xOff = 0, xBytesAligned = 0;
+        upload_x(x_in, dim, xOff, xBytesAligned);
+        ++seq;
+        uint32_t dStride = row_stride(dim), hStride = row_stride(hiddenDim);
+        for (int i = 0; i < NUM_SPE; ++i) {
+            uint8_t* slot = dmaJob + maxInBytes + i * 128;
+            put_be32(slot + 0,  seq); put_be32(slot + 4, 5u); put_be32(slot + 8, xdrW.ea + woOff);
+            put_be32(slot + 12, xdrJob.ea + xOff);
+            put_be32(slot + 16, (mode & F5_LAYER) ? xdrRes.ea : (xdrJob.ea + xOff));
+            put_be32(slot + 20, xdrY.ea); put_be32(slot + 24, dim); put_be32(slot + 28, hiddenDim);
+            put_be32(slot + 32, xdrW.ea + w13Off); put_be32(slot + 36, xdrW.ea + w2Off);
+            put_be32(slot + 40, xdrNorm.ea + ffnNormByteOff); put_be32(slot + 44, dStride); put_be32(slot + 48, hStride);
+            put_be32(slot + 52, xdrScratch.ea); put_be32(slot + 56, 0u); put_be32(slot + 60, uint32_t(i));
+            put_be32(slot + 64, mode); put_be32(slot + 68, xdrNorm.ea + nextNormByteOff);
+            put_be32(slot + 72, xdrW.ea + nextWOff); put_be32(slot + 76, nextRows); put_be32(slot + 80, xdrRes.ea);
+        }
+        if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) return false;
+        for (int p = 0; p < 3000; ++p) _mm_pause();
+        while (true) {
+            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) return false;
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
+            if (done) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
+        }
+        for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) return false;
+        if (nextRows > 0) {
+            uint32_t outBytes = (nextRows * 4u + 127u) & ~127u;
+            if (dev.xfer(xdrY.mem, 0, dmaY, outBytes, false) != 0) return false;
+            const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
+            auto* dst = reinterpret_cast<uint32_t*>(out);
+            for (uint32_t r = 0; r < nextRows; ++r) dst[r] = _byteswap_ulong(src[r]);
+        }
+        return true;
     }
 
     void matmul_pair(float* y1, uint32_t w1Off, float* y2, uint32_t w2Off, const float* x, uint32_t n, uint32_t d) {
@@ -724,9 +780,20 @@ int main(int argc, char** argv) {
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(mdl.dim, mdl.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
-    std::printf("Loaded %s (%.2f MB XDR, tensors=%d SPE / %d Host, wcls=%s)\n", mdl.modelName.c_str(),
-                double(bigWBytes.size()) / (1024.0 * 1024.0), mdl.spuTensors, mdl.hostTensors, mdl.wclsOnSpu ? "SPE" : "Host");
-
+    bool canFused5 = (qmode == SpuMatmulPool::QuantMode::Q4) && (mdl.spuTensors == 7 * mdl.n_layers) &&
+                     ((mdl.dim & 3) == 0) && ((mdl.hidden_dim & 3) == 0) && (((mdl.dim + 2 * kv_dim) & 3) == 0) &&
+                     (mdl.dim <= 2048) && (mdl.hidden_dim <= 2048) && (!mdl.wclsOnSpu || ((mdl.vocab_size & 3) == 0 && mdl.vocab_size <= 65536));
+    if (canFused5) {
+        std::vector<float> allNorms;
+        allNorms.reserve(size_t(2 * mdl.n_layers + 1) * mdl.dim);
+        for (int l = 0; l < mdl.n_layers; ++l) allNorms.insert(allNorms.end(), mdl.rms_ffn[l].begin(), mdl.rms_ffn[l].end());
+        for (int l = 0; l < mdl.n_layers; ++l) allNorms.insert(allNorms.end(), mdl.rms_att[l].begin(), mdl.rms_att[l].end());
+        allNorms.insert(allNorms.end(), mdl.rms_final.begin(), mdl.rms_final.end());
+        if (!pool.setup_fused5(allNorms, uint32_t(mdl.dim))) canFused5 = false;
+    }
+    std::printf("Loaded %s (%.2f MB XDR, tensors=%d SPE / %d Host, wcls=%s%s)\n", mdl.modelName.c_str(),
+                double(bigWBytes.size()) / (1024.0 * 1024.0), mdl.spuTensors, mdl.hostTensors,
+                mdl.wclsOnSpu ? "SPE" : "Host", canFused5 ? ", fused5" : "");
     std::vector<float> x(mdl.dim), xb(mdl.dim), xb2(mdl.dim), q(mdl.dim), k_vec(kv_dim), v_vec(kv_dim);
     std::vector<float> hb(mdl.hidden_dim), hb2(mdl.hidden_dim), att(mdl.n_heads * mdl.seq_len), logits(mdl.vocab_size);
     std::vector<float> key_cache(size_t(mdl.n_layers) * mdl.seq_len * kv_dim), value_cache(size_t(mdl.n_layers) * mdl.seq_len * kv_dim);
