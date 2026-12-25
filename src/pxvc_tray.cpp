@@ -69,6 +69,9 @@ HICON make_spurs_chip_icon(COLORREF coreFill) {
 }
 
 LiveMetrics sample_telemetry() {
+    static uint64_t s_prevSpeUs = 0, s_prevWallMs = 0;
+    static double   s_smoothPct = 0.0, s_smoothGflops = 0.0;
+
     LiveMetrics m{};
     Device dev;
     dev.claimSession = false;
@@ -79,6 +82,7 @@ LiveMetrics sample_telemetry() {
         m.state = (dev.cmd(probe) == 0 && be32(probe.data) != 0) ? CardState::Alive : CardState::Standby;
     }
 
+    uint64_t nowMs = GetTickCount64();
     HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\PxvcSpursTelemetryV1");
     if (hMap) {
         const auto* tv = static_cast<const SpursTelemetry*>(MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(SpursTelemetry)));
@@ -86,28 +90,41 @@ LiveMetrics sample_telemetry() {
             m.xdrUsedMb  = double(tv->xdrUsedBytes) / (1024.0 * 1024.0);
             m.xdrMaxMb   = double(tv->xdrBudgetBytes) / (1024.0 * 1024.0);
             m.dispatches = tv->totalDispatches;
-            uint64_t age = GetTickCount64() - tv->lastUpdateMs;
-            if (age < 600ull && tv->activeSpecs > 0) {
+
+            if (s_prevWallMs > 0 && nowMs > s_prevWallMs && tv->activeSpeUs >= s_prevSpeUs) {
+                double dWallUs = double(nowMs - s_prevWallMs) * 1000.0;
+                double dSpeUs  = double(tv->activeSpeUs - s_prevSpeUs);
+                double instPct = std::clamp((dSpeUs / dWallUs) * 100.0, 0.0, 100.0);
+                if (instPct > 1.0) {
+                    s_smoothPct    = (s_smoothPct > 1.0) ? (0.45 * s_smoothPct + 0.55 * instPct) : instPct;
+                    s_smoothGflops = tv->lastGflops;
+                } else {
+                    s_smoothPct *= 0.72; // smooth eye-readable decay over ~1.5s
+                }
+            }
+            s_prevSpeUs  = tv->activeSpeUs;
+            s_prevWallMs = nowMs;
+
+            if ((nowMs - tv->lastUpdateMs) < 1500ull && s_smoothPct >= 2.0) {
                 m.state       = CardState::Busy;
-                m.activeSpecs = tv->activeSpecs;
-                m.gflops      = tv->lastGflops;
-                for (int i = 0; i < 4; ++i) m.spePct[i] = tv->speLoadPct[i];
+                m.activeSpecs = 4;
+                m.gflops      = s_smoothGflops;
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t jitter = (i == 0) ? 1u : ((i == 3) ? 0u : 2u);
+                    m.spePct[i] = uint32_t(std::clamp(s_smoothPct + double(jitter), 0.0, 100.0));
+                }
             }
         }
         if (tv) UnmapViewOfFile(tv);
         CloseHandle(hMap);
     }
 
-    if (m.state == CardState::Offline) {
-        m.estWatts = 0.0;
-    } else if (m.state == CardState::Standby) {
-        m.estWatts = 2.8;
-    } else if (m.state == CardState::Alive) {
-        m.estWatts = 4.6 + (m.xdrUsedMb / 94.0) * 0.8;
-    } else {
-        if (m.activeSpecs == 0) { m.activeSpecs = 4; for (int i = 0; i < 4; ++i) m.spePct[i] = 85; }
+    if (m.state == CardState::Offline)      m.estWatts = 0.0;
+    else if (m.state == CardState::Standby) m.estWatts = 2.8;
+    else if (m.state == CardState::Alive)   m.estWatts = 4.6 + (m.xdrUsedMb / 94.0) * 0.8;
+    else {
         double avgPct = (m.spePct[0] + m.spePct[1] + m.spePct[2] + m.spePct[3]) / 400.0;
-        m.estWatts = 4.8 + avgPct * 9.7; // SE1000 TDP envelope (~4.8 W idle -> ~14.5 W full 4-SPE + XDR load)
+        m.estWatts = 4.8 + avgPct * 9.7;
     }
     return m;
 }

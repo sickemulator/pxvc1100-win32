@@ -266,6 +266,7 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
     auto it = ctx->buffers.find(buffer_id);
     if (it == ctx->buffers.end()) return false;
 
+    uint64_t tStartUs = ctx->telem.now_us();
     uint32_t stride = q4_row_stride(cols), rowsPerSpe = rows / NUM_SPE;
     uint32_t wEa    = it->second.xdr.ea + uint32_t(offset);
 
@@ -305,7 +306,7 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
     }
 
     if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, n_tokens * ctx->yStrideBytes, false) != 0) return false;
-    ctx->telem.record_dispatch((n_tokens > 1u) ? 94u : 78u, (n_tokens > 1u) ? 4.35 : 1.57);
+    ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, 2.0 * double(cols) * double(rows) * double(n_tokens));
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const auto* src = reinterpret_cast<const uint32_t*>(ctx->dmaY + t * ctx->yStrideBytes);
         auto* dst = reinterpret_cast<uint32_t*>(y + size_t(t) * rows);
