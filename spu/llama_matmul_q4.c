@@ -104,6 +104,47 @@ static void put_y_slice(unsigned long long dst_y_ea, unsigned int row_count)
     }
 }
 
+static float rms_buf[2048] __attribute__((aligned(128)));
+static float res_buf[2048] __attribute__((aligned(128)));
+
+static inline float fast_rsqrt(float x)
+{
+    vec_float4 vx = spu_splats(x);
+    vec_float4 est = spu_rsqrte(vx);
+    // One Newton-Raphson step: est = est * (1.5 - 0.5 * x * est * est)
+    vec_float4 half = spu_splats(0.5f);
+    vec_float4 three_half = spu_splats(1.5f);
+    est = spu_mul(est, spu_nmsub(spu_mul(half, vx), spu_mul(est, est), three_half));
+    return spu_extract(est, 0);
+}
+
+static unsigned int bar_buf[32] __attribute__((aligned(128)));
+
+static int barrier_sync(unsigned int seq, unsigned int phase, unsigned int spe_id,
+                        unsigned long long bar_base_ea)
+{
+    unsigned int tag = (seq << 2) | (phase & 3u);
+    bar_buf[0] = tag;
+    mfc_put(bar_buf, bar_base_ea + spe_id * 128u, 128, 0, 0, 0);
+    mfc_write_tag_mask(1u << 0);
+    mfc_read_tag_status_all();
+
+    for (unsigned int p = 0; p < 4u; ++p) {
+        if (p == spe_id) continue;
+        unsigned int spins = 0;
+        do {
+            mfc_get(peer_stat, bar_base_ea + p * 128u, 128, 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            if (++spins > 50000000u) {
+                stat[2] = 0xDEAD0000u | (phase << 8) | p;
+                return 0;
+            }
+        } while (peer_stat[0] != tag);
+    }
+    return 1;
+}
+
 int main(vector unsigned int arg)
 {
     unsigned long long ea_hi   = (unsigned long long)spu_extract(arg, 0) << 32;
@@ -125,6 +166,117 @@ int main(vector unsigned int arg)
             mfc_write_tag_mask(1u << 0);
             mfc_read_tag_status_all();
             break;
+        }
+
+        if (ctrl[1] == 4u) {
+            unsigned long long wo_ea      = ea_hi | (unsigned long long)ctrl[2];
+            unsigned long long x_attn_ea  = ea_hi | (unsigned long long)ctrl[3];
+            unsigned long long x_res_ea   = ea_hi | (unsigned long long)ctrl[4];
+            unsigned long long y_ea       = ea_hi | (unsigned long long)ctrl[5];
+            unsigned int dim              = ctrl[6];
+            unsigned int hidden_dim       = ctrl[7];
+            unsigned long long w13_ea     = ea_hi | (unsigned long long)ctrl[8];
+            unsigned long long w2_ea      = ea_hi | (unsigned long long)ctrl[9];
+            unsigned long long norm_ea    = ea_hi | (unsigned long long)ctrl[10];
+            unsigned int dim_stride       = ctrl[11];
+            unsigned int hid_stride       = ctrl[12];
+            unsigned long long scratch_ea = ea_hi | (unsigned long long)ctrl[13];
+            unsigned long long sbase_ea   = ea_hi | (unsigned long long)ctrl[14];
+            unsigned int spe_id           = ctrl[15];
+
+            if (dim > 2048u || hidden_dim > 2048u || (dim & 3u) != 0u || (hidden_dim & 3u) != 0u) {
+                stat[2] = 0xBAD00001u;
+                stat[0] = last_seq;
+                mfc_put(stat, stat_ea, 128, 0, 0, 0);
+                mfc_write_tag_mask(1u << 0);
+                mfc_read_tag_status_all();
+                continue;
+            }
+
+            unsigned int d_per_spe = dim >> 2;
+            unsigned int d_start   = spe_id * d_per_spe;
+            unsigned int h_per_spe = hidden_dim >> 2;
+            unsigned int h_start   = spe_id * h_per_spe;
+
+            // Step 1: Wo * x_attn -> scratch + 0 (xb2)
+            mfc_get(x_ls, x_attn_ea, dim * sizeof(float), 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            run_matmul_slice(wo_ea, dim, d_start, d_per_spe, dim_stride);
+            put_y_slice(scratch_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
+
+            if (!barrier_sync(last_seq, 1u, spe_id, scratch_ea + 24576ULL)) {
+                stat[0] = last_seq;
+                mfc_put(stat, stat_ea, 128, 0, 0, 0);
+                mfc_write_tag_mask(1u << 0);
+                mfc_read_tag_status_all();
+                continue;
+            }
+
+            // Step 2: x_mid = x_res + xb2, x_norm = rmsnorm(x_mid, ffn_norm) -> x_ls
+            mfc_get(res_buf, x_res_ea, dim * sizeof(float), 0, 0, 0);
+            mfc_get(x_ls, scratch_ea, dim * sizeof(float), 1, 0, 0);
+            mfc_get(rms_buf, norm_ea, dim * sizeof(float), 2, 0, 0);
+            mfc_write_tag_mask(7u);
+            mfc_read_tag_status_all();
+
+            float ss = 0.0f;
+            for (unsigned int j = 0; j < dim; ++j) {
+                float v = res_buf[j] + x_ls[j];
+                res_buf[j] = v;
+                ss += v * v;
+            }
+            float inv_rms = fast_rsqrt(ss / (float)dim + 1e-5f);
+            for (unsigned int j = 0; j < dim; ++j) {
+                x_ls[j] = rms_buf[j] * (inv_rms * res_buf[j]);
+            }
+
+            // Step 3: Fused W1/W3 + SwiGLU -> scratch + 16384 (hb)
+            const vec_float4 *vx = (const vec_float4 *)x_ls;
+            if (h_per_spe > 0) {
+                mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * dim_stride, dim_stride, 0, 0, 0);
+                mfc_get(w_row[0][1], w13_ea + (unsigned long long)(hidden_dim + h_start) * dim_stride, dim_stride, 0, 0, 0);
+                for (unsigned int r = 0; r < h_per_spe; ++r) {
+                    unsigned int cur = r & 1u;
+                    unsigned int nxt = cur ^ 1u;
+                    if (r + 1 < h_per_spe) {
+                        mfc_get(w_row[nxt][0], w13_ea + (unsigned long long)(h_start + r + 1) * dim_stride, dim_stride, nxt, 0, 0);
+                        mfc_get(w_row[nxt][1], w13_ea + (unsigned long long)(hidden_dim + h_start + r + 1) * dim_stride, dim_stride, nxt, 0, 0);
+                    }
+                    mfc_write_tag_mask(1u << cur);
+                    mfc_read_tag_status_all();
+                    float gate = dot_q4_row(w_row[cur][0], vx, dim);
+                    float up   = dot_q4_row(w_row[cur][1], vx, dim);
+                    y_out[r]   = fast_silu(gate) * up;
+                }
+            }
+            put_y_slice(scratch_ea + 16384ULL + (unsigned long long)h_start * sizeof(float), h_per_spe);
+
+            if (!barrier_sync(last_seq, 2u, spe_id, scratch_ea + 24576ULL)) {
+                stat[0] = last_seq;
+                mfc_put(stat, stat_ea, 128, 0, 0, 0);
+                mfc_write_tag_mask(1u << 0);
+                mfc_read_tag_status_all();
+                continue;
+            }
+
+            // Step 4: Read hb -> W2 slice + final residual (res_buf[d_start..]) -> y_out_ea
+            mfc_get(x_ls, scratch_ea + 16384ULL, hidden_dim * sizeof(float), 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+
+            run_matmul_slice(w2_ea, hidden_dim, d_start, d_per_spe, hid_stride);
+            for (unsigned int r = 0; r < d_per_spe; ++r) {
+                y_out[r] += res_buf[d_start + r];
+            }
+            put_y_slice(y_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
+
+            stat[2] = 0u;
+            stat[0] = last_seq;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            continue;
         }
 
         if (ctrl[1] == 3u) {

@@ -84,7 +84,7 @@ public:
     static constexpr int NUM_SPE = 4;
     static constexpr uint32_t CTRL_BYTES = NUM_SPE * 128; // 512 bytes
     Device& dev;
-    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{}, xdrScratch{};
+    XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{}, xdrScratch{}, xdrNorm{};
     uint32_t threads[NUM_SPE]{};
     uint8_t* dmaJob     = nullptr;
     uint8_t* dmaY       = nullptr;
@@ -100,7 +100,7 @@ public:
         if (dmaJob)  _aligned_free(dmaJob);
         if (dmaY)    _aligned_free(dmaY);
         if (dmaStat) _aligned_free(dmaStat);
-        dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat);
+        dev.free_xdr(xdrNorm); dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat);
         dev.free_xdr(xdrY);
         dev.free_xdr(xdrJob);
         dev.free_xdr(xdrW);
@@ -197,11 +197,11 @@ public:
         if (rc != 0) return false;
 
         if (dev.alloc_xdr(uint32_t(bigWBytes.size()), rwAttr, rwMap, xdrW) != 0) return false;
-        maxInBytes = (maxInDim * sizeof(float) + 127u) & ~127u;
+        maxInBytes = ((2u * maxInDim * sizeof(float)) + 127u) & ~127u;
         if (dev.alloc_xdr(maxInBytes + CTRL_BYTES, rwAttr, rwMap, xdrJob) != 0) return false;
         if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return false;
         if (dev.alloc_xdr(NUM_SPE * 128, rwAttr, rwMap, xdrStat) != 0) return false;
-        if (dev.alloc_xdr(maxInDim * sizeof(float), rwAttr, rwMap, xdrScratch) != 0) return false;
+        if (dev.alloc_xdr(32768u, rwAttr, rwMap, xdrScratch) != 0) return false;
 
         void* dmaW = _aligned_malloc(xdrW.size, XFER_ALIGN);
         std::memset(dmaW, 0, xdrW.size);
@@ -297,6 +297,73 @@ public:
         timing.retrieve_ms += now_ms() - phaseStart;
         ++timing.calls;
         for (uint32_t r = 0; r < d; ++r) y[r] = be2f(dmaY + r * 4);
+    }
+
+    bool upload_ffn_norms(const std::vector<float>& norms) {
+        uint32_t bytes = uint32_t(norms.size() * sizeof(float));
+        if (dev.alloc_xdr(bytes, SP3_SPE_MAPPED(SP3_R | SP3_W) | SP3_HOST(SP3_R | SP3_W | SP3_X), SP3_MAP_READ | SP3_MAP_WRITE, xdrNorm) != 0) return false;
+        void* dma = _aligned_malloc(xdrNorm.size, XFER_ALIGN);
+        std::memset(dma, 0, xdrNorm.size);
+        for (size_t i = 0; i < norms.size(); ++i) put_be32(static_cast<uint8_t*>(dma) + i * 4, f2be(norms[i]));
+        int rc = dev.xfer(xdrNorm.mem, 0, dma, xdrNorm.size, true);
+        _aligned_free(dma);
+        return rc == 0;
+    }
+
+    bool fused_attn_ffn(float* x_inout, const float* x_attn, uint32_t woOff, uint32_t w13Off, uint32_t w2Off,
+                        uint32_t normByteOff, uint32_t dim, uint32_t hiddenDim) {
+        uint32_t xBytes = dim * sizeof(float), xBytesAligned = (xBytes + 127u) & ~127u;
+        uint32_t resOff = maxInBytes - xBytesAligned;
+        uint32_t attnOff = resOff - xBytesAligned;
+        for (uint32_t i = 0; i < dim; ++i) {
+            put_be32(dmaJob + attnOff + i * 4, f2be(x_attn[i]));
+            put_be32(dmaJob + resOff  + i * 4, f2be(x_inout[i]));
+        }
+        ++seq;
+        for (int i = 0; i < NUM_SPE; ++i) {
+            uint8_t* slot = dmaJob + maxInBytes + i * 128;
+            put_be32(slot + 0,  seq);
+            put_be32(slot + 4,  4u);
+            put_be32(slot + 8,  xdrW.ea + woOff);
+            put_be32(slot + 12, xdrJob.ea + attnOff);
+            put_be32(slot + 16, xdrJob.ea + resOff);
+            put_be32(slot + 20, xdrY.ea);
+            put_be32(slot + 24, dim);
+            put_be32(slot + 28, hiddenDim);
+            put_be32(slot + 32, xdrW.ea + w13Off);
+            put_be32(slot + 36, xdrW.ea + w2Off);
+            put_be32(slot + 40, xdrNorm.ea + normByteOff);
+            put_be32(slot + 44, row_stride(dim));
+            put_be32(slot + 48, row_stride(hiddenDim));
+            put_be32(slot + 52, xdrScratch.ea);
+            put_be32(slot + 56, xdrStat.ea);
+            put_be32(slot + 60, uint32_t(i));
+        }
+        double phaseStart = now_ms();
+        dev.xfer(xdrJob.mem, attnOff, dmaJob + attnOff, 2u * xBytesAligned + CTRL_BYTES, true);
+        timing.submit_ms += now_ms() - phaseStart;
+        phaseStart = now_ms();
+        while (true) {
+            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            ++timing.polls;
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
+            if (done) break;
+        }
+        timing.wait_ms += now_ms() - phaseStart;
+        for (int i = 0; i < NUM_SPE; ++i) {
+            uint32_t err = be32(dmaStat + i * 128 + 8);
+            if (err != 0u) {
+                std::printf("\n[ERR] SPE %d cmd=4 fault: 0x%08X\n", i, err);
+                return false;
+            }
+        }
+        phaseStart = now_ms();
+        dev.xfer(xdrY.mem, 0, dmaY, xBytes, false);
+        timing.retrieve_ms += now_ms() - phaseStart;
+        ++timing.calls;
+        for (uint32_t r = 0; r < dim; ++r) x_inout[r] = be2f(dmaY + r * 4);
+        return true;
     }
 
     void fused_ffn(float* y, uint32_t w13Off, uint32_t w2Off, const float* x, uint32_t dim, uint32_t hiddenDim) {
@@ -471,6 +538,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f;
     uint64_t rngState = 42ULL;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::FP32;
+    bool useFused4 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string flag = argv[i];
@@ -478,6 +546,9 @@ int main(int argc, char** argv) {
             qmode = SpuMatmulPool::QuantMode::Q8;
         } else if (flag == "--q4") {
             qmode = SpuMatmulPool::QuantMode::Q4;
+        } else if (flag == "--fused4") {
+            qmode = SpuMatmulPool::QuantMode::Q4;
+            useFused4 = true;
         } else if (i + 1 < argc) {
             if      (flag == "-m") modelPath = argv[++i];
             else if (flag == "-z") tokPath   = argv[++i];
@@ -617,6 +688,7 @@ int main(int argc, char** argv) {
         std::printf("Failed to initialize 4-SPE matmul pool\n");
         return 1;
     }
+    if (useFused4 && !pool.upload_ffn_norms(hw.rms_ffn_weight)) { std::printf("Failed to upload ffn norms\n"); return 1; }
     std::printf("Loaded %.2f MB (%s) weights into XDR DRAM across 4 SPEs.\n",
                 double(bigWBytes.size()) / (1024.0 * 1024.0), modeLabel);
 
@@ -682,6 +754,14 @@ int main(int argc, char** argv) {
                 }
             }
 
+            if (useFused4) {
+                if (!pool.fused_attn_ffn(x.data(), xb.data(),
+                                         off.wo + uint32_t(l) * wo_stride_bytes,
+                                         off.w1 + uint32_t(l) * w13_stride_bytes,
+                                         off.w2 + uint32_t(l) * w2_stride_bytes,
+                                         uint32_t(size_t(l) * cfg.dim * sizeof(float)),
+                                         cfg.dim, cfg.hidden_dim)) return nullptr;
+            } else {
   	    pool.matmul(xb2.data(), off.wo + uint32_t(l) * wo_stride_bytes, xb.data(), cfg.dim, cfg.dim);
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb2[i];
 
@@ -704,6 +784,7 @@ int main(int argc, char** argv) {
                 pool.matmul(xb.data(), off.w2 + uint32_t(l) * w2_stride_bytes, hb, cfg.hidden_dim, cfg.dim);
             }
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb[i];
+            }
         }
 
         rmsnorm(x.data(), x.data(), hw.rms_final_weight.data(), cfg.dim);
