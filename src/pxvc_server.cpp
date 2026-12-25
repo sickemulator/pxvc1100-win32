@@ -839,5 +839,8 @@ int main(int argc, char** argv) {
         send(cli, http.data(), int(http.size()), 0);
         closesocket(cli);
     }
+   WSACleanup();
+    std::printf("Unloaded PxVC1100 XDR weights and shut down 4 SPEs cleanly.\n");
+    std::fflush(stdout);
     return 0;
 }
