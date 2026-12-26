@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PxVC1100 / SpursEngine SE1000 — Hardware Video Codec Takeover Protocol</title>
+<style>
+  :root { --bg:#0f1318; --card:#161c24; --border:#2a3441; --text:#e6edf3; --muted:#8b949e; --accent:#38bdf8; --green:#3fb950; --amber:#d29922; --code:#0b0e12; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:2.5rem 1.25rem; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.65; }
+  .container { max-width:980px; margin:0 auto; }
+  header { border-bottom:1px solid var(--border); padding-bottom:1.5rem; margin-bottom:2rem; }
+  .badge { display:inline-block; background:rgba(56,189,248,.14); color:var(--accent); border:1px solid rgba(56,189,248,.35); padding:.2rem .65rem; border-radius:999px; font-size:.8rem; font-weight:600; margin-bottom:.75rem; }
+  h1 { margin:0 0 .5rem; font-size:1.85rem; line-height:1.25; }
+  .subtitle { color:var(--muted); margin:0; }
+  h2 { margin-top:2.2rem; margin-bottom:.85rem; font-size:1.3rem; color:#fff; border-left:4px solid var(--accent); padding-left:.75rem; }
+  h3 { margin-top:1.4rem; margin-bottom:.55rem; font-size:1.05rem; color:var(--accent); }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:1.2rem 1.45rem; margin-bottom:1.2rem; }
+  ul, ol { padding-left:1.35rem; margin:.5rem 0; }
+  li { margin-bottom:.4rem; }
+  code { font-family:"Cascadia Code",Consolas,monospace; background:var(--code); border:1px solid var(--border); padding:.1rem .35rem; border-radius:5px; font-size:.88em; color:#79c0ff; }
+  table { width:100%; border-collapse:collapse; margin:1rem 0 1.4rem; background:var(--card); border:1px solid var(--border); border-radius:8px; overflow:hidden; font-size:.92rem; }
+  th, td { padding:.65rem .85rem; text-align:left; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { background:#1d2530; color:#fff; font-weight:600; }
+  tr:last-child td { border-bottom:none; }
+  .st-ok { color:var(--green); font-weight:600; }
+  .st-warn { color:var(--amber); font-weight:600; }
+  footer { margin-top:2.5rem; padding-top:1.1rem; border-top:1px solid var(--border); color:var(--muted); font-size:.85rem; display:flex; justify-content:space-between; flex-wrap:wrap; }
+  a { color:var(--accent); text-decoration:none; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="badge">HARDWARE ARCHITECTURE &amp; PROTOCOL</div>
+    <h1>Toshiba SpursEngine SE1000 (WinFast PxVC1100)<br>Hardware H.264 / MPEG-2 Codec Takeover Protocol</h1>
+    <p class="subtitle">Silicon invariants, verified <code>PxVC1100.sys</code> IOCTLs, MeP firmware opcode map (<code>0x00</code>–<code>0x4F</code>), and zero-copy XDR streaming output pipeline.</p>
+  </header>
+
+  <h2>1. Silicon &amp; Bus Architecture (Verified Hardware Invariants)</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Device &amp; Driver:</strong> Leadtek WinFast PxVC1100 (<code>PCI\VEN_102F&amp;DEV_01BA&amp;SUBSYS_6688107D</code>), Windows x64 WDF driver <code>PxVC1100.sys</code> v1.5.2.5 (<code>03/16/2009</code>), MeP firmware <code>spurs_engine.img</code> (<code>649.9 KB</code>, <code>SP3_VERSION = 1.5</code>).</li>
+      <li><strong>4&times; Synergistic Processing Elements (SPEs):</strong> 1.5 GHz, 256 KB Local Store each, 128-bit SIMD, linked via the Element Interconnect Bus (EIB).</li>
+      <li><strong>SCP Control Processor (MeP Core):</strong> 300 MHz Toshiba proprietary control processor (<code>4 KB I$</code>, <code>16 KB D$</code>, <code>24 KB IRAM</code>, 4-channel DMA) executing <code>spurs_engine.img</code> and mediating all host <code>SP3</code> mailbox commands and codec scheduling.</li>
+      <li><strong>Dedicated Fixed-Function Codec IP Blocks:</strong>
+        <ul>
+          <li><strong>H.264 Encoder HW-IP @ 150 MHz:</strong> High Profile @ Level 4.1 (and Baseline Profile @ Level 4 for zero-B-frame low-latency streaming), up to <code>1920&times;1080 60i/24p</code> or <code>1280&times;720 60p</code>, planar <code>YUV420</code> (<code>I420</code>) input in XDR DRAM.</li>
+          <li><strong>MPEG-2 Encoder HW-IP @ 150 MHz:</strong> MP@HL, up to <code>1920&times;1080 60i/24p</code> or <code>1280&times;720 60p</code>.</li>
+          <li><strong>H.264 &amp; MPEG-2 Decoder HW-IPs @ 300 MHz:</strong> High Profile @ Level 4.1 / MP@HL.</li>
+        </ul>
+      </li>
+      <li><strong>Memory Partitioning (<code>128 MB</code> Physical XDR DRAM @ <code>12.8 GB/s</code>):</strong>
+        <ul>
+          <li><code>0x00B40000+</code>: Reserved in XDR DRAM by <code>spurs_engine.img</code> for MeP firmware ring buffers, SPE thread tables, and hardware codec control structures (outside the SPE <code>0x10000000+</code> IOMMU aperture).</li>
+          <li><code>0x10000000+</code>: User-accessible <code>SP3_MEMORY_CREATE</code> (<code>0x10</code>) + <code>SP3_MEMORY_MAP</code> (<code>0x15</code>) aperture (<code>~98.50 MB</code> usable).</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+
+  <h2>2. Architectural Assessment: Fixed-Function Codec vs. General Compute</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Encapsulation Behind MeP &amp; Codec Kernel:</strong> The H.264 and MPEG-2 encoders/decoders are <strong>not</strong> exposed as standalone DCT, inverse-quantization, SAD motion-estimation, or CABAC units. They execute exclusively as complete frame-encode or stream-decode jobs orchestrated by the MeP (<code>SCP</code>) firmware and Toshiba's SPE Codec Kernel (<code>SUF</code>).</li>
+      <li><strong>Zero-Copy Compressed Output Pipe:</strong> Because all 4 SPEs, XDR DRAM, and the H.264/MPEG-2 encoders share the on-chip EIB (<code>12.8 GB/s</code>), real-time rendering or simulation running across the 4 SPEs can write planar <code>I420</code> frames directly into XDR DRAM and stream compressed H.264 elementary bitstreams back to the Windows host over PCIe 1.1 x1 without raw framebuffer readbacks.</li>
+    </ul>
+  </div>
+  <h2>3. Verified <code>PxVC1100.sys</code> IOCTLs &amp; MeP Firmware Opcode Map</h2>
+  <h3>A. Driver Transport (<code>PxVC1100.sys</code> v1.5.2.5)</h3>
+  <div class="card">
+    <ul>
+      <li><code>PxVC1100.sys</code> implements a pass-through WDF <code>EvtIoDeviceControl</code> dispatcher (<code>0x00222000..0x0022204C</code>).</li>
+      <li><code>IOCTL_SPURS_CMD</code> (<code>0x00222014</code>, <code>0x3A8</code>-byte <code>SpursCmd</code>) validates only that <code>SpursCmd.len &lt;= 0x380</code> (<code>896</code> bytes) and forwards every opcode directly to <code>spurs_engine.img</code> without opcode filtering.</li>
+      <li><strong>Session Init Sequence:</strong> Open PnP device handle (<code>GUID_DEVINTERFACE_PXVC1100</code>), run <code>boot_if_needed()</code> (<code>IOCTL_SPURS_BOOT = 0x00222008</code>), and explicitly send <code>SP3_SESSION_CONNECT</code> (<code>op = 0x00</code>, <code>len = 4</code>) before issuing memory, thread, or codec commands.</li>
+    </ul>
+  </div>
+
+  <h3>B. Complete Active MeP Opcode Table (<code>spurs_engine.img</code>)</h3>
+  <p>Probed across <code>0x00..0x7F</code> (<code>status = 0x02</code> = unimplemented opcode; any other status = active firmware handler):</p>
+  <table>
+    <thead>
+      <tr><th>Opcode</th><th>Name / Subsystem</th><th>Observed Behavior &amp; Verified Parameters</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>0x00</code></td><td><code>SP3_SESSION_CONNECT</code></td><td><code>len = 4</code> &rarr; <span class="st-ok">status = 0x00</span>, firmware version words</td></tr>
+      <tr><td><code>0x05</code> / <code>0x06</code></td><td>Session / Event Control</td><td><code>0x05</code> returns <span class="st-ok">0x00</span>; <code>0x06</code> returns <code>0x09</code></td></tr>
+      <tr><td><code>0x07</code></td><td><code>SP3_VERSION</code></td><td><code>len = 4</code> &rarr; returns <code>0x00000001 0x00000005</code> (<code>v1.5</code>)</td></tr>
+      <tr><td><code>0x0B</code></td><td><code>SP3_OBJECT_DELETE</code></td><td><code>len = 4</code>, <code>w0 = handle</code> &rarr; destroys memory, thread, and codec (<code>0x40</code>) handles (<span class="st-ok">status = 0x00</span>)</td></tr>
+      <tr><td><code>0x0F</code></td><td><code>SP3_DATA_TRANSFER_R</code></td><td>Used via <code>IOCTL_SPURS_XFER</code> (<code>0x00222034</code>) for 128-byte-aligned host &harr; XDR DMA</td></tr>
+      <tr><td><code>0x10</code>..<code>0x1A</code></td><td>XDR Memory Management</td><td><code>0x10</code> (<code>MEMORY_CREATE</code>), <code>0x13</code>–<code>0x14</code>, <code>0x15</code> (<code>MEMORY_MAP</code>), <code>0x16</code> (<code>MEMORY_UNMAP</code>), <code>0x17</code>–<code>0x1A</code></td></tr>
+      <tr><td><code>0x20</code>..<code>0x29</code></td><td>SPE Thread Management</td><td><code>0x20</code> (<code>THREAD_CREATE</code>), <code>0x23</code> (<code>THREAD_DELETE</code>), <code>0x24</code> (<code>THREAD_RESUME</code>), <code>0x25</code> (<code>THREAD_WAIT</code>), <code>0x28</code>–<code>0x29</code></td></tr>
+      <tr><td><code>0x38</code></td><td>Codec Subsystem Query</td><td><code>len = 4</code>, <code>w0 = 0</code> &rarr; <span class="st-ok">status = 0x00</span>, <code>w0 = 0x00B40240</code>; <code>w0 = 1</code> &rarr; <code>w0 = 0x00B40340, w1 = 0x0000000C</code></td></tr>
+      <tr><td><code>0x39</code></td><td>Codec Event / State Poll</td><td>Returns <code>status = 0x13</code> (<code>NOT_OPEN</code> / awaiting bound SPE codec thread)</td></tr>
+      <tr><td><code>0x3A</code></td><td>Codec Resource Query</td><td><code>w0 = 1</code> &rarr; <span class="st-ok">status = 0x00</span>, <code>out0 = 1, out1 = 4</code> (available SPE count); <code>w0 = hEnc</code> &rarr; <code>0x13</code></td></tr>
+      <tr><td><code>0x40</code></td><td><code>SP3_ENC_CREATE</code></td><td><code>len = 8</code>, <code>w0 = codec</code> (<code>1</code>=MPEG-2, <code>2</code>=H.264), <code>w1 = 640</code> &rarr; <span class="st-ok">status = 0x00</span>, <code>w0 = hEnc</code>, <code>w1 = encEa</code> (<code>0x00B40180+</code>)</td></tr>
+      <tr><td><code>0x42</code></td><td><code>SP3_ENC_SUBMIT</code></td><td>Validates <code>w0 == hEnc</code> (<code>0x03</code> if invalid); returns <span class="st-warn">status = 0x0B</span> until paired with SPE Codec Kernel</td></tr>
+      <tr><td><code>0x43</code></td><td><code>SP3_ENC_POP</code></td><td>Validates <code>w0 == hEnc</code> (<code>0x03</code> if invalid); returns <span class="st-warn">status = 0x0B</span> until paired with SPE Codec Kernel</td></tr>
+      <tr><td><code>0x44</code></td><td><code>SP3_DEC_CREATE</code></td><td>Hardware H.264 / MPEG-2 decoder instance creation</td></tr>
+      <tr><td><code>0x48</code></td><td><code>SP3_VPP_CREATE</code></td><td><code>len = 8</code>, <code>w0 = 1|2</code>, <code>w1 = 640</code> &rarr; <span class="st-ok">status = 0x00</span>, <code>w0 = hVpp</code>, <code>w1 = 0x00B40080+</code></td></tr>
+      <tr><td><code>0x4F</code></td><td>Codec Parameter Query</td><td><code>w0 = 1..3</code> &rarr; returns <code>status = 0x09</code>, <code>out1 = 0x00000003</code></td></tr>
+    </tbody>
+  </table>
+
+  <h2>4. Hybrid SPE + Hardware Codec Execution Model (<code>SUF</code> + <code>SPSA</code>)</h2>
+  <div class="card">
+    <ol>
+      <li><strong>Why <code>0x42</code> / <code>0x43</code> Require an SPE Codec Thread:</strong> Toshiba's <code>club</code> framework pairs the MeP codec handle (<code>0x40</code>) with a dedicated <strong>SPE Codec Kernel ELF</strong> (<code>SP3_THREAD_CREATE</code> + <code>SP3_THREAD_RESUME</code>) managing XDR packet FIFOs (<code>HOST_FILL_NUM</code> / <code>SPURS_FILL_NUM</code>), timestamps (<code>PTS</code>), and EIB handoffs.</li>
+      <li><strong>1+3 SPE Partitioning:</strong> SPE 0 (<code>SUF</code> master) writes the 128-byte <code>spurs::yuv_header_t</code>, polls lock-free XDR <code>job_id</code> counters from SPE 1–3 (<code>SPSA</code> workers), renders 1/4 of scanlines, and submits completed <code>I420</code> frames to the encoder.</li>
+      <li><strong>XDR <code>I420</code> Framebuffer Layout (<code>out_ea</code>):</strong> <code>+0x00</code>: 128-byte <code>yuv_header_t</code>; <code>+0x80</code>: <code>Y</code> plane (<code>W&times;H</code>); followed by <code>U</code> (<code>W&times;H/4</code>) and <code>V</code> (<code>W&times;H/4</code>).</li>
+      <li><strong>Low-Latency Stream Settings:</strong> <code>Baseline Profile @ Level 4</code>, <code>0</code> B-frames, <code>Progressive</code>, and macroblock-aligned dimensions (multiples of <code>16&times;16</code>, e.g. <code>320&times;240</code>, <code>640&times;480</code>, <code>1280&times;720</code>).</li>
+    </ol>
+  </div>
+
+  <h2>5. Next Steps for Hardware Codec Output Pipe</h2>
+  <div class="card">
+    <ol>
+      <li>Inspect the embedded <code>EM_SPU</code> (<code>0x0017</code>) codec kernel ELFs and <code>SP3_</code> / <code>create_codec</code> symbols in the local SDK archive to complete the <code>0x42</code>–<code>0x43</code> handshake.</li>
+      <li>Implement a double-buffered 4-SPE <code>I420</code> renderer writing the 128-byte <code>yuv_header_t</code> + <code>Y/U/V</code> planes directly in XDR DRAM and streaming the compressed H.264 elementary bitstream back to Windows.</li>
+    </ol>
+  </div>
+
+  <footer>
+    <span>Repository: <a href="../README.md">pxvc1100-win32</a></span>
+    <span>Leadtek WinFast PxVC1100 &bull; Toshiba SpursEngine SE1000</span>
+  </footer>
+</div>
+</body>
+</html>
