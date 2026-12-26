@@ -661,10 +661,27 @@ int main(int argc, char** argv) {
     }
 
     Config cfg{};
-    mf.read(reinterpret_cast<char*>(&cfg), sizeof(cfg));
+    if (!mf.read(reinterpret_cast<char*>(&cfg), sizeof(cfg))) {
+        std::printf("ERROR: Truncated model header in %s\n", modelPath);
+        return 1;
+    }
+    if (cfg.dim <= 0 || cfg.dim > 16384 ||
+        cfg.hidden_dim <= 0 || cfg.hidden_dim > 65536 ||
+        cfg.n_layers <= 0 || cfg.n_layers > 256 ||
+        cfg.n_heads <= 0 || cfg.n_heads > 256 ||
+        cfg.n_kv_heads <= 0 || cfg.n_kv_heads > cfg.n_heads ||
+        (cfg.dim % cfg.n_heads) != 0 ||
+        (cfg.n_heads % cfg.n_kv_heads) != 0 ||
+        cfg.vocab_size == 0 || cfg.vocab_size == INT32_MIN ||
+        std::abs(cfg.vocab_size) > 1000000 ||
+        cfg.seq_len <= 0 || cfg.seq_len > 131072) {
+        std::printf("ERROR: Invalid model config in %s (dim=%d hidden=%d layers=%d heads=%d kv_heads=%d vocab=%d seq=%d)\n",
+                    modelPath, cfg.dim, cfg.hidden_dim, cfg.n_layers, cfg.n_heads, cfg.n_kv_heads, cfg.vocab_size, cfg.seq_len);
+        return 1;
+    }
     bool shared_weights = cfg.vocab_size > 0;
     cfg.vocab_size = std::abs(cfg.vocab_size);
-    int kv_dim = (cfg.dim * cfg.n_kv_heads) / cfg.n_heads;
+    int kv_dim = (cfg.dim / cfg.n_heads) * cfg.n_kv_heads;
     int head_size = cfg.dim / cfg.n_heads;
 
     HostWeights hw;

@@ -95,11 +95,21 @@ public:
     HANDLE h = INVALID_HANDLE_VALUE;
     HANDLE sessionMutex = nullptr;
     bool claimSession = true;
+    bool ownsMutex = false;
 
-    ~Device() { close(); if (sessionMutex) { CloseHandle(sessionMutex); sessionMutex = nullptr; } }
+    ~Device() { close(); }
 
     bool open(DWORD deviceIndex = 0) {
-        if (claimSession && !sessionMutex) sessionMutex = CreateMutexA(nullptr, FALSE, "Local\\PxVC1100_ActiveSession");
+        if (claimSession && !ownsMutex) {
+            if (!sessionMutex) sessionMutex = CreateMutexA(nullptr, FALSE, "Local\\PxVC1100_ActiveSession");
+            if (!sessionMutex) return false;
+            DWORD wr = WaitForSingleObject(sessionMutex, 0);
+            if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
+                CloseHandle(sessionMutex); sessionMutex = nullptr;
+                return false;
+            }
+            ownsMutex = true;
+        }
         // 1. Optional environment variable override for custom setups
         DWORD envLen = GetEnvironmentVariableA("PXVC_DEVICE_PATH", nullptr, 0);
         if (envLen > 1) {
@@ -152,6 +162,11 @@ public:
             DeviceIoControl(h, IOCTL_SPURS_CLOSE, nullptr, 0, nullptr, 0, &bytes, nullptr);
             CloseHandle(h);
             h = INVALID_HANDLE_VALUE;
+        }
+        if (sessionMutex) {
+            if (ownsMutex) { ReleaseMutex(sessionMutex); ownsMutex = false; }
+            CloseHandle(sessionMutex);
+            sessionMutex = nullptr;
         }
     }
 

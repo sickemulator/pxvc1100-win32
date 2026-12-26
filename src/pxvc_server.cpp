@@ -891,6 +891,46 @@ int main(int argc, char** argv) {
         if (mdl.tok.find_tok("<|im_start|>") != -1) return "<|im_start|>user\n" + msg + "<|im_end|>\n<|im_start|>assistant\n";
         return msg;
     };
+    auto extract_chat_prompt = [&](const std::string& body) -> std::string {
+        size_t mPos = body.find("\"messages\"");
+        if (mPos == std::string::npos) return wrap_chat(json_get_string(body, "content"));
+        size_t arrStart = body.find('[', mPos);
+        if (arrStart == std::string::npos) return wrap_chat(json_get_string(body, "content"));
+        bool hasPhi = (mdl.tok.find_tok("<|user|>") != -1);
+        bool hasChatML = (mdl.tok.find_tok("<|im_start|>") != -1);
+        std::string out;
+        size_t cur = arrStart + 1;
+        while (cur < body.size()) {
+            size_t objStart = body.find('{', cur);
+            size_t arrEnd = body.find(']', cur);
+            if (objStart == std::string::npos || (arrEnd != std::string::npos && arrEnd < objStart)) break;
+            int depth = 0; bool inStr = false; size_t objEnd = objStart;
+            for (; objEnd < body.size(); ++objEnd) {
+                char c = body[objEnd];
+                if (c == '\\' && inStr) { ++objEnd; continue; }
+                if (c == '"') inStr = !inStr;
+                else if (!inStr) {
+                    if (c == '{') ++depth;
+                    else if (c == '}' && --depth == 0) break;
+                }
+            }
+            if (objEnd >= body.size()) break;
+            std::string item = body.substr(objStart, objEnd - objStart + 1);
+            std::string role = json_get_string(item, "role");
+            std::string content = json_get_string(item, "content");
+            if (role.empty()) role = "user";
+            if (!content.empty()) {
+                if (hasPhi) out += "<|" + role + "|>" + content + "<|end|>";
+                else if (hasChatML) out += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
+                else out += content + "\n";
+            }
+            cur = objEnd + 1;
+        }
+        if (out.empty()) return wrap_chat(json_get_string(body, "content"));
+        if (hasPhi) out += "<|assistant|>";
+        else if (hasChatML) out += "<|im_start|>assistant\n";
+        return out;
+    };
 
   static std::atomic<bool> g_running{true};
  static SOCKET g_srv = INVALID_SOCKET;
@@ -903,25 +943,42 @@ int main(int argc, char** argv) {
      return FALSE;
  }, TRUE);
 
- WSADATA wsa{}; WSAStartup(MAKEWORD(2, 2), &wsa);
+ WSADATA wsa{};
+ if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { std::printf("ERROR: WSAStartup failed\n"); return 1; }
  SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+ if (srv == INVALID_SOCKET) { std::printf("ERROR: socket() failed\n"); WSACleanup(); return 1; }
  g_srv = srv;
  sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons(u_short(port));
- bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
- listen(srv, 8);
+ if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR || listen(srv, 8) == SOCKET_ERROR) {
+     std::printf("ERROR: Failed to bind/listen on 127.0.0.1:%d (err=%d)\n", port, WSAGetLastError());
+     closesocket(srv); WSACleanup(); return 1;
+ }
  std::printf("PxVC1100 Ollama + OpenAI server listening on http://127.0.0.1:%d (Ctrl+C to unload cleanly)\n", port);
 
  while (g_running) {
      SOCKET cli = accept(srv, nullptr, nullptr);
-     if (cli == INVALID_SOCKET) continue;
+     if (cli == INVALID_SOCKET) { if (!g_running) break; Sleep(10); continue; }
+     DWORD rcvTimeoutMs = 5000;
+     setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeoutMs), sizeof(rcvTimeoutMs));
         std::string req; char buf[4096];
         int n = recv(cli, buf, sizeof(buf), 0);
         if (n > 0) {
             req.append(buf, n);
-            size_t hdrEnd = req.find("\r\n\r\n"), clPos = req.find("Content-Length:");
-            if (hdrEnd != std::string::npos && clPos != std::string::npos) {
-                size_t cl = size_t(std::atoi(req.c_str() + clPos + 15));
-                while (req.size() < hdrEnd + 4 + cl) { int m = recv(cli, buf, sizeof(buf), 0); if (m <= 0) break; req.append(buf, m); }
+            size_t hdrEnd = req.find("\r\n\r\n");
+            size_t clPos = req.find("Content-Length:");
+            if (clPos == std::string::npos) clPos = req.find("content-length:");
+            if (hdrEnd != std::string::npos && hdrEnd <= 65536u && clPos != std::string::npos && clPos < hdrEnd) {
+                const char* p = req.c_str() + clPos + 15;
+                while (*p == ' ' || *p == '\t') ++p;
+                char* endp = nullptr;
+                unsigned long long rawCl = (*p >= '0' && *p <= '9') ? std::strtoull(p, &endp, 10) : 0ULL;
+                constexpr size_t MAX_BODY_BYTES = 16u * 1024u * 1024u;
+                size_t cl = (rawCl > MAX_BODY_BYTES) ? MAX_BODY_BYTES : size_t(rawCl);
+                while (req.size() < hdrEnd + 4 + cl) {
+                    int m = recv(cli, buf, sizeof(buf), 0);
+                    if (m <= 0) break;
+                    req.append(buf, m);
+                }
             }
         }
         size_t bPos = req.find("\r\n\r\n");
@@ -938,13 +995,13 @@ int main(int argc, char** argv) {
             std::string reply = generate_text(json_get_string(body, "prompt"), int(json_get_number(body, "num_predict", 96.0f)), json_get_number(body, "temperature", 0.0f));
             resp = "{\"model\":\"" + mEsc + "\",\"response\":\"" + json_escape(reply) + "\",\"done\":true}";
         } else if (req.rfind("POST /api/chat", 0) == 0) {
-            std::string reply = generate_text(wrap_chat(json_get_string(body, "content")), int(json_get_number(body, "num_predict", 96.0f)), json_get_number(body, "temperature", 0.0f));
+            std::string reply = generate_text(extract_chat_prompt(body), int(json_get_number(body, "num_predict", 96.0f)), json_get_number(body, "temperature", 0.0f));
             resp = "{\"model\":\"" + mEsc + "\",\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(reply) + "\"},\"done\":true}";
         } else if (req.rfind("GET /v1/models", 0) == 0) {
             resp = "{\"object\":\"list\",\"data\":[{\"id\":\"" + mEsc + "\",\"object\":\"model\"}]}";
         } else if (req.rfind("POST /v1/chat/completions", 0) == 0 || req.rfind("POST /v1/completions", 0) == 0) {
             bool isChat = (req.rfind("POST /v1/chat/completions", 0) == 0);
-            std::string prompt = isChat ? wrap_chat(json_get_string(body, "content")) : json_get_string(body, "prompt");
+            std::string prompt = isChat ? extract_chat_prompt(body) : json_get_string(body, "prompt");
             std::string reply = generate_text(prompt, int(json_get_number(body, "max_tokens", 96.0f)), json_get_number(body, "temperature", 0.0f));
             resp = isChat
                 ? ("{\"object\":\"chat.completion\",\"model\":\"" + mEsc + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(reply) + "\"},\"finish_reason\":\"stop\"}]}")

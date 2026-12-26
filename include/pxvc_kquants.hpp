@@ -14,26 +14,26 @@ static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t
 }
 
 template <typename Fp16Fn>
-inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, size_t count, Fp16Fn fp16_fn) {
-    if (type == 0u) { f.read(reinterpret_cast<char*>(out), count * 4); return; }
+inline bool dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, size_t count, Fp16Fn fp16_fn) {
+    if (type == 0u) { return bool(f.read(reinterpret_cast<char*>(out), count * 4)); }
     if (type == 1u) {
-        std::vector<uint16_t> h(count); f.read(reinterpret_cast<char*>(h.data()), count * 2);
+        std::vector<uint16_t> h(count); if (!f.read(reinterpret_cast<char*>(h.data()), count * 2)) return false;
         for (size_t i = 0; i < count; ++i) out[i] = fp16_fn(h[i]);
-        return;
+        return true;
     }
     if (type == 8u) {
         size_t nb = count >> 5; std::vector<uint8_t> raw(nb * 34u);
-        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        if (!f.read(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
         for (size_t b = 0; b < nb; ++b) {
             const uint8_t* blk = raw.data() + b * 34u;
             float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
             for (int k = 0; k < 32; ++k) out[b * 32 + k] = d * float(int8_t(blk[2 + k]));
         }
-        return;
+        return true;
     }
     if (type == 2u) {
         size_t nb = count >> 5; std::vector<uint8_t> raw(nb * 18u);
-        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        if (!f.read(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
         for (size_t b = 0; b < nb; ++b) {
             const uint8_t* blk = raw.data() + b * 18u;
             float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
@@ -42,11 +42,11 @@ inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, siz
                 out[b * 32 + 16 + k] = d * float(int((blk[2 + k] >> 4) & 0x0F) - 8);
             }
         }
-        return;
+        return true;
     }
     if (type == 6u) { // Q5_0 (22 B / 32 weights)
         size_t nb = count >> 5; std::vector<uint8_t> raw(nb * 22u);
-        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        if (!f.read(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
         for (size_t b = 0; b < nb; ++b) {
             const uint8_t* blk = raw.data() + b * 22u;
             float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
@@ -60,11 +60,11 @@ inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, siz
                 out[b * 32 + 16 + j] = float(x1) * d;
             }
         }
-        return;
+        return true;
     }
     if (type == 7u) { // Q5_1 (24 B / 32 weights)
         size_t nb = count >> 5; std::vector<uint8_t> raw(nb * 24u);
-        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        if (!f.read(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
         for (size_t b = 0; b < nb; ++b) {
             const uint8_t* blk = raw.data() + b * 24u;
             float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
@@ -79,11 +79,11 @@ inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, siz
                 out[b * 32 + 16 + j] = float(x1) * d + m;
             }
         }
-        return;
+        return true;
     }
     if (type == 12u) { // Q4_K (144 B / 256 weights)
         size_t nb = count >> 8; std::vector<uint8_t> raw(nb * 144u);
-        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        if (!f.read(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
         for (size_t b = 0; b < nb; ++b) {
             const uint8_t* blk = raw.data() + b * 144u;
             float d = fp16_fn(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
@@ -95,11 +95,11 @@ inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, siz
                 for (int l = 0; l < 32; ++l) dst[j + 32 + l] = (d * sc2) * float(qs[l] >> 4)   - (dm * m2);
             }
         }
-        return;
+        return true;
     }
     if (type == 14u) { // Q6_K (210 B / 256 weights)
         size_t nb = count >> 8; std::vector<uint8_t> raw(nb * 210u);
-        f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+        if (!f.read(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
         for (size_t b = 0; b < nb; ++b) {
             const uint8_t* blk = raw.data() + b * 210u;
             const uint8_t* ql = blk; const uint8_t* qh = blk + 128;
@@ -116,7 +116,9 @@ inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, siz
                 }
             }
         }
+        return true;
     }
+    return false;
 }
 
 

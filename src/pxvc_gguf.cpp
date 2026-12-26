@@ -602,6 +602,11 @@ int main(int argc, char** argv) {
     uint32_t version = gr.read<uint32_t>();
     uint64_t tensorCount = gr.read<uint64_t>();
     uint64_t kvCount = gr.read<uint64_t>();
+    if (!gr.f.good() || version < 2u || version > 3u || tensorCount == 0u || tensorCount > 65536u || kvCount > 65536u) {
+        std::printf("ERROR: Invalid GGUF header (v%u, tensors=%llu, kv=%llu)\n",
+                    version, (unsigned long long)tensorCount, (unsigned long long)kvCount);
+        return 1;
+    }
 
     GgufConfig cfg{};
     GgufTokenizer tok;
@@ -646,6 +651,15 @@ int main(int argc, char** argv) {
         }
     }
     if (cfg.n_kv_heads == 0) cfg.n_kv_heads = cfg.n_heads;
+    if (!gr.f.good() || cfg.dim <= 0 || cfg.dim > 16384 || cfg.hidden_dim <= 0 || cfg.hidden_dim > 65536 ||
+        cfg.n_layers <= 0 || cfg.n_layers > 256 || cfg.n_heads <= 0 || cfg.n_heads > 256 ||
+        cfg.n_kv_heads <= 0 || cfg.n_kv_heads > cfg.n_heads || (cfg.dim % cfg.n_heads) != 0 ||
+        (cfg.n_heads % cfg.n_kv_heads) != 0 || cfg.vocab_size <= 0 || cfg.vocab_size > 1000000 ||
+        cfg.seq_len <= 0 || cfg.seq_len > 131072 || alignment == 0u || (alignment & (alignment - 1u)) != 0u) {
+        std::printf("ERROR: Invalid GGUF config (dim=%d hidden=%d layers=%d heads=%d/%d vocab=%d align=%u)\n",
+                    cfg.dim, cfg.hidden_dim, cfg.n_layers, cfg.n_heads, cfg.n_kv_heads, cfg.vocab_size, alignment);
+        return 1;
+    }
     tok.build_index();
 
     std::unordered_map<std::string, GgufTensorInfo> tensors;
@@ -670,9 +684,14 @@ int main(int argc, char** argv) {
     // PART 3C: Load Norm/Embedding Tensors, Repack XDR Weights & Run Inference
     // ========================================================================
     auto read_f32_tensor = [&](const std::string& name) -> std::vector<float> {
-        const auto& info = tensors.at(name);
+        auto it = tensors.find(name);
+        if (it == tensors.end()) { std::printf("ERROR: Missing tensor '%s'\n", name.c_str()); std::exit(1); }
+        const auto& info = it->second;
         uint64_t count = 1;
-        for (uint64_t d : info.dims) count *= d;
+        for (uint64_t d : info.dims) {
+            if (d == 0u || count > (256ULL * 1024ULL * 1024ULL) / d) { std::printf("ERROR: Tensor '%s' overflow\n", name.c_str()); std::exit(1); }
+            count *= d;
+        }
         std::vector<float> out(static_cast<size_t>(count));
         gr.f.seekg(std::streamoff(dataStart + info.offset), std::ios::beg);
         dequant_gguf_stream(info.type, gr.f, out.data(), static_cast<size_t>(count), fp16_to_fp32);
