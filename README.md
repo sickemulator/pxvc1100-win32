@@ -6,7 +6,7 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 
 ---
 
-## Verified Benchmark Results (4ï¿½ Cell SPEs @ 1.5 GHz)
+## Verified Benchmark Results (4 Cell SPEs @ 1.5 GHz)
 
 | Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
