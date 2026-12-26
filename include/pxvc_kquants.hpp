@@ -119,6 +119,55 @@ inline void dequant_gguf_stream(uint32_t type, std::ifstream& f, float* out, siz
     }
 }
 
+
+static inline float kq_fp16_to_fp32(uint16_t h) {
+    uint32_t sign = uint32_t(h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu, mant = h & 0x03FFu, bits = 0;
+    if (exp == 0) {
+        if (mant != 0) { exp = 1; while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; } mant &= 0x03FFu; bits = sign | ((exp + 112u) << 23) | (mant << 13); }
+        else bits = sign;
+    } else if (exp == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    float f; std::memcpy(&f, &bits, 4); return f;
+}
+
+inline bool dequant_kquant_row(uint32_t ggmlType, const uint8_t* srcRow, float* out, uint32_t cols) {
+    if ((cols & 255u) != 0u) return false;
+    size_t nb = size_t(cols) >> 8;
+    if (ggmlType == 12u) { // GGML_TYPE_Q4_K (144 B / 256 weights)
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = srcRow + b * 144u;
+            float d  = kq_fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            float dm = kq_fp16_to_fp32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+            const uint8_t* sc = blk + 4; const uint8_t* qs = blk + 16; float* dst = out + b * 256u;
+            for (int j = 0, is = 0; j < 256; j += 64, qs += 32, is += 2) {
+                uint8_t sc1, m1, sc2, m2; get_scale_min_k4(is, sc, sc1, m1); get_scale_min_k4(is + 1, sc, sc2, m2);
+                for (int l = 0; l < 32; ++l) dst[j + l]      = (d * sc1) * float(qs[l] & 0x0F) - (dm * m1);
+                for (int l = 0; l < 32; ++l) dst[j + 32 + l] = (d * sc2) * float(qs[l] >> 4)   - (dm * m2);
+            }
+        }
+        return true;
+    }
+    if (ggmlType == 14u) { // GGML_TYPE_Q6_K (210 B / 256 weights)
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = srcRow + b * 210u;
+            const uint8_t* ql = blk; const uint8_t* qh = blk + 128;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+            float d = kq_fp16_to_fp32(uint16_t(blk[208]) | (uint16_t(blk[209]) << 8));
+            float* dst = out + b * 256u;
+            for (int n = 0; n < 256; n += 128, dst += 128, ql += 64, qh += 32, sc += 8) {
+                for (int l = 0; l < 32; ++l) {
+                    int is = l / 16;
+                    dst[l +  0] = d * sc[is + 0] * (int8_t((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32);
+                    dst[l + 32] = d * sc[is + 2] * (int8_t((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32);
+                    dst[l + 64] = d * sc[is + 4] * (int8_t((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32);
+                    dst[l + 96] = d * sc[is + 6] * (int8_t((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32);
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
 inline void host_matmul_f32_omp(float* out, const float* w, const float* x, int cols, int rows) {
     #pragma omp parallel for schedule(static)
     for (int r = 0; r < rows; ++r) {

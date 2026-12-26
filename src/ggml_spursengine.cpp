@@ -1,5 +1,6 @@
 #include "../include/ggml_spursengine.h"
 #include "../include/pxvc_transport.hpp"
+#include "../include/pxvc_kquants.hpp"
 #include "../include/pxvc_telemetry.hpp"
 #include <algorithm>
 #include <cmath>
@@ -259,6 +260,35 @@ bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_
     return true;
 }
 
+bool ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, uint32_t ggml_type, const void* src_kquant, uint32_t rows, uint32_t cols) {
+    if (!ctx || !src_kquant || (cols & 255u) != 0u) return false;
+    auto it = ctx->buffers.find(buffer_id);
+    if (it == ctx->buffers.end()) return false;
+    size_t srcRowBytes = (ggml_type == 12u) ? ((size_t(cols) >> 8) * 144u) : ((ggml_type == 14u) ? ((size_t(cols) >> 8) * 210u) : 0u);
+    if (srcRowBytes == 0u) return false;
+
+    uint32_t dstStride = q4_row_stride(cols);
+    size_t   totalBytes = size_t(rows) * dstStride;
+    if (offset + totalBytes > it->second.alignedBytes) return false;
+
+    uint32_t maxRowsPerDma = std::max(1u, uint32_t(SPURS_HOST_STAGING_BYTES / dstStride));
+    uint32_t chunkCap      = std::min(rows, std::min(maxRowsPerDma, std::max(1u, 65536u / cols)));
+    std::vector<float> tmpF32(size_t(chunkCap) * cols);
+
+    const auto* srcBase = static_cast<const uint8_t*>(src_kquant);
+    uint32_t r = 0;
+    while (r < rows) {
+        uint32_t batch = std::min(rows - r, chunkCap);
+        for (uint32_t i = 0; i < batch; ++i) {
+            if (!dequant_kquant_row(ggml_type, srcBase + size_t(r + i) * srcRowBytes, tmpF32.data() + size_t(i) * cols, cols)) return false;
+            quantize_row_q4(static_cast<uint8_t*>(ctx->dmaStaging) + size_t(i) * dstStride, tmpF32.data() + size_t(i) * cols, cols);
+        }
+        uint32_t xferBytes = batch * dstStride;
+        if (ctx->dev.xfer(ctx->xdrWeights.mem, uint32_t(it->second.xdrOffset + offset + size_t(r) * dstStride), ctx->dmaStaging, xferBytes, true) != 0) return false;
+        r += batch;
+    }
+    return true;
+}
 bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                 const float* x, float* y, uint32_t cols, uint32_t rows, uint32_t n_tokens) {
     if (!ctx || !x || !y || n_tokens == 0 || n_tokens > MAX_M || cols > MAX_DIM || rows > MAX_OUT) return false;

@@ -29,6 +29,13 @@ static ggml_backend_spurs_t ensure_spurs_ctx() {
     return g_devCtx.ctx;
 }
 
+static bool spurs_is_supported_weight(ggml_type t, uint32_t cols, uint32_t rows) {
+    if (cols < 32u || cols > 2048u || (cols & 31u) != 0u) return false;
+    if (rows < 4u  || rows > 16384u || (rows & 3u) != 0u) return false;
+    if (t == GGML_TYPE_Q4_0 || t == GGML_TYPE_F32) return true;
+    if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q6_K) return (cols & 255u) == 0u;
+    return false;
+}
 static size_t spurs_q4_stride(uint32_t cols) {
     size_t sb = ((size_t(cols) >> 5) * 4u + 15u) & ~size_t(15u);
     return (sb + (size_t(cols) >> 1) + 127u) & ~size_t(127u);
@@ -55,6 +62,8 @@ static void spurs_buf_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     uint32_t cols = uint32_t(tensor->ne[0]), rows = uint32_t(ggml_nrows(tensor));
     if (tensor->type == GGML_TYPE_Q4_0) {
         ggml_backend_spurs_set_tensor_q4_blocks(bc->ctx, bc->bufferId, size_t(tensor->extra), data, rows, cols);
+    } else if (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q6_K) {
+        ggml_backend_spurs_set_tensor_kquant(bc->ctx, bc->bufferId, size_t(tensor->extra), uint32_t(tensor->type), data, rows, cols);
     } else if (tensor->type == GGML_TYPE_F32) {
         ggml_backend_spurs_set_tensor_q4(bc->ctx, bc->bufferId, size_t(tensor->extra), static_cast<const float*>(data), rows, cols);
     }
@@ -81,9 +90,9 @@ static size_t      spurs_buft_get_alignment(ggml_backend_buffer_type_t) { return
 static size_t      spurs_buft_get_max_size(ggml_backend_buffer_type_t)  { return SPURS_XDR_WEIGHT_BUDGET; }
 
 static size_t spurs_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor* tensor) {
-    if (tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_F32) {
-        uint32_t cols = uint32_t(tensor->ne[0]), rows = uint32_t(ggml_nrows(tensor));
-        if ((cols & 31u) == 0u && cols <= 2048u && rows <= 16384u) return size_t(rows) * spurs_q4_stride(cols);
+    uint32_t cols = uint32_t(tensor->ne[0]), rows = uint32_t(ggml_nrows(tensor));
+    if (spurs_is_supported_weight(tensor->type, cols, rows)) {
+        return size_t(rows) * spurs_q4_stride(cols);
     }
     return ggml_nbytes(tensor);
 }
@@ -173,10 +182,8 @@ static ggml_backend_t spurs_dev_init_backend(ggml_backend_dev_t dev, const char*
 static ggml_backend_buffer_type_t spurs_dev_get_buft(ggml_backend_dev_t) { return &g_spursBuft; }
 static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
     if (op->op == GGML_OP_NONE) {
-        if (op->type != GGML_TYPE_Q4_0 && op->type != GGML_TYPE_F32) return false;
         if (op->ne[2] != 1 || op->ne[3] != 1) return false;
-        uint32_t cols = uint32_t(op->ne[0]), rows = uint32_t(op->ne[1]);
-        return (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 16384u && (rows & 3u) == 0u);
+        return spurs_is_supported_weight(op->type, uint32_t(op->ne[0]), uint32_t(op->ne[1]));
     }
     if (op->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor* src0 = op->src[0];
