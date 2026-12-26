@@ -136,15 +136,42 @@ static void spurs_backend_free(ggml_backend_t backend) { delete backend; }
 
 static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     auto* ctx = static_cast<ggml_backend_spurs_t>(backend->context);
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
+    int i = 0;
+    while (i < cgraph->n_nodes) {
         ggml_tensor* node = cgraph->nodes[i];
-        if (node->op != GGML_OP_MUL_MAT) continue;
+        if (node->op != GGML_OP_MUL_MAT) { ++i; continue; }
+
         const ggml_tensor* src0 = node->src[0];
         const ggml_tensor* src1 = node->src[1];
         auto* bc = static_cast<SpursBufferContext*>(src0->buffer->context);
-        uint32_t cols = uint32_t(src0->ne[0]), rows = uint32_t(src0->ne[1]), n_tokens = uint32_t(src1->ne[1]);
+        uint32_t cols     = uint32_t(src0->ne[0]);
+        uint32_t n_tokens = uint32_t(src1->ne[1]);
+
+        // Coalesce up to 4 consecutive MUL_MAT nodes sharing identical src1 activations (e.g. Q/K/V or Gate/Up)
+        spurs_batch_op batch[4]{};
+        batch[0] = { bc->bufferId, size_t(src0->extra), static_cast<float*>(node->data), uint32_t(src0->ne[1]) };
+        uint32_t n_ops = 1;
+        while (n_ops < 4u && (i + int(n_ops)) < cgraph->n_nodes) {
+            ggml_tensor* nxt = cgraph->nodes[i + int(n_ops)];
+            if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1) break;
+            const ggml_tensor* ns0 = nxt->src[0];
+            if (uint32_t(ns0->ne[0]) != cols || nxt->data == src1->data) break;
+            auto* nbc = static_cast<SpursBufferContext*>(ns0->buffer->context);
+            batch[n_ops] = { nbc->bufferId, size_t(ns0->extra), static_cast<float*>(nxt->data), uint32_t(ns0->ne[1]) };
+            ++n_ops;
+        }
+
         const float* x = static_cast<const float*>(src1->data);
-        float*       y = static_cast<float*>(node->data);
+        if (n_ops >= 2u && n_tokens <= 32u) {
+            if (ggml_backend_spurs_mul_mat_batch(ctx, x, cols, n_tokens, batch, n_ops)) {
+                i += int(n_ops);
+                continue;
+            }
+        }
+
+        // Single-op path (chunked by 32 tokens for long prompts)
+        uint32_t rows = uint32_t(src0->ne[1]);
+        float*   y    = static_cast<float*>(node->data);
         for (uint32_t t0 = 0; t0 < n_tokens; t0 += 32u) {
             uint32_t chunk = (n_tokens - t0 > 32u) ? 32u : (n_tokens - t0);
             if (!ggml_backend_spurs_mul_mat(ctx, bc->bufferId, size_t(src0->extra),
@@ -152,6 +179,7 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
                 return GGML_STATUS_FAILED;
             }
         }
+        ++i;
     }
     return GGML_STATUS_SUCCESS;
 }

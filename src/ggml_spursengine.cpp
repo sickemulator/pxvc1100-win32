@@ -289,6 +289,70 @@ bool ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buf
     }
     return true;
 }
+bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src_x, uint32_t cols, uint32_t n_tokens, const spurs_batch_op* ops, uint32_t n_ops) {
+    if (!ctx || !src_x || !ops || n_ops < 2u || n_ops > 4u) return false;
+    if ((cols & 31u) != 0u || cols > 2048u || n_tokens == 0u || n_tokens > 32u) return false;
+
+    uint32_t stride = q4_row_stride(cols);
+    size_t   totalYElems = 0;
+    for (uint32_t k = 0; k < n_ops; ++k) {
+        if ((ops[k].rows & 3u) != 0u || ops[k].rows > 16384u || !ops[k].dst_y) return false;
+        totalYElems += size_t(ops[k].rows) * n_tokens;
+    }
+    if (size_t(cols) * n_tokens * sizeof(float) > SPURS_XDR_SCRATCH_BYTES) return false;
+    if (totalYElems * sizeof(float) > SPURS_XDR_SCRATCH_BYTES) return false;
+
+    uint64_t tStartUs = ctx->telem.now_us();
+
+    // 1. Single PCIe upload of shared input activations X
+    uint32_t xBytes = uint32_t(((size_t(cols) * n_tokens * sizeof(float)) + 127u) & ~size_t(127u));
+    std::memcpy(ctx->dmaX, src_x, size_t(cols) * n_tokens * sizeof(float));
+    if (ctx->dev.xfer(ctx->xdrX.mem, 0, ctx->dmaX, xBytes, true) != 0) return false;
+
+    // 2. Build cmd = 7 multi-op control block (1 doorbell across all 4 SPEs)
+    std::memset(ctx->dmaCtrl, 0, 128);
+    auto* cw = static_cast<uint32_t*>(ctx->dmaCtrl);
+    ctx->seq += 1u;
+    cw[0] = ctx->seq;
+    cw[1] = 7u; // cmd = 7: shared-activation multi-op batch
+    cw[2] = n_ops;
+    cw[3] = ctx->xdrX.ea;
+    cw[4] = cols;
+    cw[5] = n_tokens;
+
+    uint32_t yOffBytes = 0;
+    double   totalFlops = 0.0;
+    for (uint32_t k = 0; k < n_ops; ++k) {
+        auto it = ctx->buffers.find(ops[k].buffer_id);
+        if (it == ctx->buffers.end()) return false;
+        if (ops[k].offset + size_t(ops[k].rows) * stride > it->second.alignedBytes) return false;
+        uint32_t base = 8u + k * 4u;
+        cw[base + 0u] = uint32_t(ctx->xdrWeights.ea + it->second.xdrOffset + ops[k].offset);
+        cw[base + 1u] = ctx->xdrY.ea + yOffBytes;
+        cw[base + 2u] = ops[k].rows;
+        cw[base + 3u] = stride;
+        yOffBytes += ops[k].rows * n_tokens * uint32_t(sizeof(float));
+        totalFlops += 2.0 * double(cols) * double(ops[k].rows) * double(n_tokens);
+    }
+
+    if (ctx->dev.xfer(ctx->xdrCtrl.mem, 0, ctx->dmaCtrl, 128, true) != 0) return false;
+    if (!spurs_run_4spe_sync(ctx->dev, ctx->xdrCtrl.ea, ctx->seq)) return false;
+
+    // 3. Single PCIe readback of concatenated outputs Y[0..n_ops-1]
+    uint32_t yReadBytes = (yOffBytes + 127u) & ~127u;
+    if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, yReadBytes, false) != 0) return false;
+
+    const auto* yBase = static_cast<const uint8_t*>(ctx->dmaY);
+    uint32_t rOff = 0;
+    for (uint32_t k = 0; k < n_ops; ++k) {
+        size_t bytes = size_t(ops[k].rows) * n_tokens * sizeof(float);
+        std::memcpy(ops[k].dst_y, yBase + rOff, bytes);
+        rOff += uint32_t(bytes);
+    }
+
+    ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, totalFlops);
+    return true;
+}
 bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                 const float* x, float* y, uint32_t cols, uint32_t rows, uint32_t n_tokens) {
     if (!ctx || !x || !y || n_tokens == 0 || n_tokens > MAX_M || cols > MAX_DIM || rows > MAX_OUT) return false;

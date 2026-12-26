@@ -26,6 +26,13 @@ bool     ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buf
                                           const float* src_f32, uint32_t rows, uint32_t cols);
 bool     ggml_backend_spurs_set_tensor_q4_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, const void* src_q4_0, uint32_t rows, uint32_t cols);
 bool     ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, uint32_t ggml_type, const void* src_kquant, uint32_t rows, uint32_t cols);
+struct spurs_batch_op {
+    uint32_t buffer_id;
+    size_t   offset;
+    float*   dst_y;
+    uint32_t rows;
+};
+bool     ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src_x, uint32_t cols, uint32_t n_tokens, const spurs_batch_op* ops, uint32_t n_ops);
 bool     ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                     const float* x, float* y, uint32_t cols, uint32_t rows, uint32_t n_tokens);
 
