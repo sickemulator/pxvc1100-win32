@@ -1,15 +1,17 @@
-# pxvc1100-win32 � LLM Inference on the 2008 Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000)
+# pxvc1100-win32 ï¿½ LLM Inference on the 2008 Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000)
 
-> **Hardware Video Codec Documentation:** See the [SE1000 Hardware H.264 / MPEG-2 Codec Takeover Protocol](docs/codec_takeover_protocol.html) for verified MeP firmware opcodes (`0x38`–`0x4F`), XDR `I420` framebuffer layout, and 1+3 SPE streaming pipeline notes.
+> **Hardware Video Codec Documentation:** See the [SE1000 Hardware H.264 / MPEG-2 Codec Takeover Protocol](docs/codec_takeover_protocol.html) for verified MeP firmware opcodes (`0x38`â€“`0x4F`), XDR `I420` framebuffer layout, and 1+3 SPE streaming pipeline notes.
 
-Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4� Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
+Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4ï¿½ Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
 
 ---
 
-## Verified Benchmark Results (4� Cell SPEs @ 1.5 GHz)
+## Verified Benchmark Results (4ï¿½ Cell SPEs @ 1.5 GHz)
 
 | Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
+
+| **SmolLM2-360M-Instruct** (LM Studio `0.4.32` / `2.90.0`) | GGUF `Q4_K_M` (`-ngl 10`) | **~85.00 MB** | Top 10 layers on `SpursEngine0`, 22 + KV on CPU | **103.38–113.26 tok/s** (`426.87 tok/s` prefill) |
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **68.22 tok/s** (`63 tok in 923.5 ms`) |
 | **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **19.45 tok/s** (`63 tok in 3238.9 ms`) |
 | **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
@@ -25,8 +27,8 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 ## Key Hardware & Architecture Findings
 
 * **Exact Usable XDR DRAM Ceiling (`98.50 MB`):** Probed via `pxvc_xdr_probe.exe` (`dev.alloc_xdr` stepping up to failure). The Toshiba MeP SP3 runtime (`spurs_engine.img`) reserves `29.50 MB` of the 128 MB XDR pool, leaving **98.50 MB (`103,284,736` bytes)** of contiguous XDR DRAM (`ea = 0x10000000`) for weights and buffers (`96 MB` safe weight cap configured in `pxvc_gguf.cpp` and `pxvc_server.cpp`).
-* **Coalesced `[w1[r], w3[r]]` Row-Pair DMA & Fused 4-Step FFN (`cmd = 4`):** Executes `Wo` projection, residual add, `RMSNorm`, single-DMA coalesced `[w1[r], w3[r]]` `W1/W3 + SwiGLU`, and `W2` down-projection in a single 4-SPE dispatch (`1.00�1.01` status polls/call on `stories15M`).
-* **Native `Q4_K` & `Q6_K` K-Quant Unpacking + Hybrid SPE/Host Layer Splitting (`include/pxvc_kquants.hpp`):** Automatically unpacks `GGML_TYPE_Q4_K` (`144 B / 256 weights`) and `GGML_TYPE_Q6_K` (`210 B / 256 weights`) tensors on load, keeps up to `96 MB` of transformer layers resident in XDR DRAM (`spuLayers`), and offloads large vocabulary classifiers (`vocab > 16,384`) or overflow layers (`0.5B�1B` models) to host OpenMP SIMD.
+* **Coalesced `[w1[r], w3[r]]` Row-Pair DMA & Fused 4-Step FFN (`cmd = 4`):** Executes `Wo` projection, residual add, `RMSNorm`, single-DMA coalesced `[w1[r], w3[r]]` `W1/W3 + SwiGLU`, and `W2` down-projection in a single 4-SPE dispatch (`1.00ï¿½1.01` status polls/call on `stories15M`).
+* **Native `Q4_K` & `Q6_K` K-Quant Unpacking + Hybrid SPE/Host Layer Splitting (`include/pxvc_kquants.hpp`):** Automatically unpacks `GGML_TYPE_Q4_K` (`144 B / 256 weights`) and `GGML_TYPE_Q6_K` (`210 B / 256 weights`) tensors on load, keeps up to `96 MB` of transformer layers resident in XDR DRAM (`spuLayers`), and offloads large vocabulary classifiers (`vocab > 16,384`) or overflow layers (`0.5Bï¿½1B` models) to host OpenMP SIMD.
 * **PCIe Slot & Power Management Stability:**
   * Installing the PxVC1100 in a **CPU-direct PCIe x1 slot** (rather than behind a chipset PCH PCIe switch) eliminates PCIe 1.1 clock-gating dropouts.
   * Disable **ErP Ready**, **Energy Star Ready**, and **CEC Ready** in BIOS, set Windows **PCI Express -> Link State Power Management** to **Off**, and set `IdleInWorkingState = 0` (`DWORD`) under the device's `Device Parameters\WDF` registry key.
@@ -75,6 +77,20 @@ g++ -O2 -march=native -std=c++20 -Iinclude src/ggml_spursengine.cpp src/test_ggm
 # Serve over Ollama & OpenAI-compatible HTTP API on http://127.0.0.1:11434
 .\pxvc_server.exe --q4 -m .\(\models\SmolLM2-135M-\)Instruct-Q4_K_M.gguf
 ```
+
+---
+
+## LM Studio Integration (`SpursEngine llama.cpp`)
+
+The `llama.cpp-backend/ggml-spursengine/` plugin builds as a drop-in dynamic `GGML_BACKEND_API_VERSION 3` backend (`ggml-spursengine.dll` + custom `ggml_llamacpp.dll` registry bridge) for **LM Studio (`0.4.32+`)** on Windows x64:
+
+```powershell
+# Compile ggml-spursengine.dll + ggml_llamacpp.dll and register the SpursEngine runtime in LM Studio
+powershell -ExecutionPolicy Bypass -File .\llama.cpp-backend\ggml-spursengine\install_lmstudio.ps1
+```
+
+* **Recommended LM Studio Settings:** Select **SpursEngine llama.cpp (Windows)** in **Developer -> Runtimes**, load `Q4_K_M` / `Q6_K` / `Q4_0` GGUF models, keep **Offload KV Cache to GPU Memory** and **Flash Attention** **OFF**, and cap **GPU Offload** so offloaded layers fit within the **94 MB XDR DRAM** budget (e.g., `10` layers for `SmolLM2-360M-Instruct-Q4_K_M`).
+* Full architectural walkthrough: [docs/lmstudio_takeover_protocol.html](docs/lmstudio_takeover_protocol.html).
 
 ## Acknowledgments & References
 This project builds on open-source reverse engineering, compilers, and LLM runtimes across the Cell/B.E. and `ggml` ecosystems:

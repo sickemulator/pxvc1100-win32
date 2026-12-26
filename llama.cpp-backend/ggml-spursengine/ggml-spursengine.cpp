@@ -6,10 +6,33 @@
 #include <cstdlib>
 #include <cstring>
 #include <malloc.h>
+#include <string>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 
 namespace {
 
-constexpr const char* SPURS_ELF_PATH = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
+static std::string resolve_spurs_elf_path() {
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&resolve_spurs_elf_path), &hm)) {
+        char path[MAX_PATH]{};
+        DWORD len = GetModuleFileNameA(hm, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            std::string dir(path, len);
+            size_t pos = dir.find_last_of("\\/");
+            if (pos != std::string::npos) {
+                std::string localElf = dir.substr(0, pos + 1) + "llama_matmul_q4.elf";
+                if (GetFileAttributesA(localElf.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return localElf;
+                }
+            }
+        }
+    }
+    return "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
+}
 
 struct SpursDeviceContext { ggml_backend_spurs_t ctx = nullptr; };
 struct SpursBufferContext {
@@ -25,7 +48,7 @@ extern ggml_backend_device      g_spursDev;
 extern ggml_backend_buffer_type g_spursBuft;
 
 static ggml_backend_spurs_t ensure_spurs_ctx() {
-    if (!g_devCtx.ctx) g_devCtx.ctx = ggml_backend_spurs_init(SPURS_ELF_PATH);
+    if (!g_devCtx.ctx) g_devCtx.ctx = ggml_backend_spurs_init(resolve_spurs_elf_path().c_str());
     return g_devCtx.ctx;
 }
 
@@ -89,6 +112,8 @@ static const char* spurs_buft_get_name(ggml_backend_buffer_type_t) { return "Spu
 static size_t      spurs_buft_get_alignment(ggml_backend_buffer_type_t) { return 128; }
 static size_t      spurs_buft_get_max_size(ggml_backend_buffer_type_t)  { return SPURS_XDR_WEIGHT_BUDGET; }
 
+static bool spurs_buft_is_host(ggml_backend_buffer_type_t) { return true; }
+
 static size_t spurs_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor* tensor) {
     uint32_t cols = uint32_t(tensor->ne[0]), rows = uint32_t(ggml_nrows(tensor));
     if (spurs_is_supported_weight(tensor->type, cols, rows)) {
@@ -127,7 +152,7 @@ static ggml_backend_buffer_t spurs_buft_alloc_buffer_n(ggml_backend_buffer_type_
 
 ggml_backend_buffer_type g_spursBuft = {
     { spurs_buft_get_name, spurs_buft_alloc_buffer, spurs_buft_alloc_buffer_n,
-      spurs_buft_get_alignment, spurs_buft_get_max_size, spurs_buft_get_alloc_size, nullptr, nullptr },
+      spurs_buft_get_alignment, spurs_buft_get_max_size, spurs_buft_get_alloc_size, nullptr, spurs_buft_is_host },
     &g_spursDev, nullptr,
 };
 
@@ -209,10 +234,7 @@ static ggml_backend_t spurs_dev_init_backend(ggml_backend_dev_t dev, const char*
 }
 static ggml_backend_buffer_type_t spurs_dev_get_buft(ggml_backend_dev_t) { return &g_spursBuft; }
 static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
-    if (op->op == GGML_OP_NONE) {
-        if (op->ne[2] != 1 || op->ne[3] != 1) return false;
-        return spurs_is_supported_weight(op->type, uint32_t(op->ne[0]), uint32_t(op->ne[1]));
-    }
+    if (op->op == GGML_OP_NONE) { return true; }
     if (op->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor* src0 = op->src[0];
     const ggml_tensor* src1 = op->src[1];
@@ -252,4 +274,10 @@ ggml_backend_t     ggml_backend_spurs_create(void) { return spurs_dev_init_backe
 bool               ggml_backend_is_spurs(ggml_backend_t b) { return b && b->iface.get_name == spurs_backend_get_name; }
 ggml_backend_reg_t ggml_backend_spurs_reg(void) { return &g_spursReg; }
 }
+static int spurs_backend_score(void) {
+    return ensure_spurs_ctx() ? 100 : 0;
+}
 GGML_BACKEND_DL_IMPL(ggml_backend_spurs_reg)
+GGML_BACKEND_DL_SCORE_IMPL(spurs_backend_score)
+
+

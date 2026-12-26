@@ -268,91 +268,85 @@ bool ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buf
     if (srcRowBytes == 0u) return false;
 
     uint32_t dstStride = q4_row_stride(cols);
-    size_t   totalBytes = size_t(rows) * dstStride;
-    if (offset + totalBytes > it->second.alignedBytes) return false;
+    if (offset + size_t(rows) * dstStride > it->second.requestedBytes) return false;
 
-    uint32_t maxRowsPerDma = std::max(1u, uint32_t(SPURS_HOST_STAGING_BYTES / dstStride));
+    uint32_t maxRowsPerDma = std::max(1u, uint32_t(SPURS_STAGING_CHUNK_BYTES / dstStride));
     uint32_t chunkCap      = std::min(rows, std::min(maxRowsPerDma, std::max(1u, 65536u / cols)));
     std::vector<float> tmpF32(size_t(chunkCap) * cols);
 
     const auto* srcBase = static_cast<const uint8_t*>(src_kquant);
-    uint32_t r = 0;
-    while (r < rows) {
+    for (uint32_t r = 0; r < rows; r += chunkCap) {
         uint32_t batch = std::min(rows - r, chunkCap);
         for (uint32_t i = 0; i < batch; ++i) {
             if (!dequant_kquant_row(ggml_type, srcBase + size_t(r + i) * srcRowBytes, tmpF32.data() + size_t(i) * cols, cols)) return false;
-            quantize_row_q4(static_cast<uint8_t*>(ctx->dmaStaging) + size_t(i) * dstStride, tmpF32.data() + size_t(i) * cols, cols);
         }
-        uint32_t xferBytes = batch * dstStride;
-        if (ctx->dev.xfer(ctx->xdrWeights.mem, uint32_t(it->second.xdrOffset + offset + size_t(r) * dstStride), ctx->dmaStaging, xferBytes, true) != 0) return false;
-        r += batch;
+        if (!ggml_backend_spurs_set_tensor_q4(ctx, buffer_id, offset + size_t(r) * dstStride, tmpF32.data(), batch, cols)) return false;
     }
     return true;
 }
+
 bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src_x, uint32_t cols, uint32_t n_tokens, const spurs_batch_op* ops, uint32_t n_ops) {
     if (!ctx || !src_x || !ops || n_ops < 2u || n_ops > 4u) return false;
-    if ((cols & 31u) != 0u || cols > 2048u || n_tokens == 0u || n_tokens > 32u) return false;
+    if (n_tokens == 0u || n_tokens > MAX_M || cols > MAX_DIM || (cols & 31u) != 0u) return false;
 
-    uint32_t stride = q4_row_stride(cols);
-    size_t   totalYElems = 0;
-    for (uint32_t k = 0; k < n_ops; ++k) {
-        if ((ops[k].rows & 3u) != 0u || ops[k].rows > 16384u || !ops[k].dst_y) return false;
-        totalYElems += size_t(ops[k].rows) * n_tokens;
+    // Single PCIe upload of shared input activations X into xdrJob
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        auto* dst = reinterpret_cast<uint32_t*>(ctx->dmaJob + t * ctx->xStrideBytes);
+        const auto* src = reinterpret_cast<const uint32_t*>(src_x + size_t(t) * cols);
+        for (uint32_t c = 0; c < cols; ++c) dst[c] = _byteswap_ulong(src[c]);
     }
-    if (size_t(cols) * n_tokens * sizeof(float) > SPURS_XDR_SCRATCH_BYTES) return false;
-    if (totalYElems * sizeof(float) > SPURS_XDR_SCRATCH_BYTES) return false;
+    if (ctx->dev.xfer(ctx->xdrJob.mem, 0, ctx->dmaJob, n_tokens * ctx->xStrideBytes, true) != 0) return false;
 
-    uint64_t tStartUs = ctx->telem.now_us();
-
-    // 1. Single PCIe upload of shared input activations X
-    uint32_t xBytes = uint32_t(((size_t(cols) * n_tokens * sizeof(float)) + 127u) & ~size_t(127u));
-    std::memcpy(ctx->dmaX, src_x, size_t(cols) * n_tokens * sizeof(float));
-    if (ctx->dev.xfer(ctx->xdrX.mem, 0, ctx->dmaX, xBytes, true) != 0) return false;
-
-    // 2. Build cmd = 7 multi-op control block (1 doorbell across all 4 SPEs)
-    std::memset(ctx->dmaCtrl, 0, 128);
-    auto* cw = static_cast<uint32_t*>(ctx->dmaCtrl);
-    ctx->seq += 1u;
-    cw[0] = ctx->seq;
-    cw[1] = 7u; // cmd = 7: shared-activation multi-op batch
-    cw[2] = n_ops;
-    cw[3] = ctx->xdrX.ea;
-    cw[4] = cols;
-    cw[5] = n_tokens;
-
-    uint32_t yOffBytes = 0;
-    double   totalFlops = 0.0;
     for (uint32_t k = 0; k < n_ops; ++k) {
+        uint32_t rows = ops[k].rows;
+        if (!ops[k].dst_y || rows == 0u || rows > MAX_OUT || (rows & 3u) != 0u) return false;
         auto it = ctx->buffers.find(ops[k].buffer_id);
         if (it == ctx->buffers.end()) return false;
-        if (ops[k].offset + size_t(ops[k].rows) * stride > it->second.alignedBytes) return false;
-        uint32_t base = 8u + k * 4u;
-        cw[base + 0u] = uint32_t(ctx->xdrWeights.ea + it->second.xdrOffset + ops[k].offset);
-        cw[base + 1u] = ctx->xdrY.ea + yOffBytes;
-        cw[base + 2u] = ops[k].rows;
-        cw[base + 3u] = stride;
-        yOffBytes += ops[k].rows * n_tokens * uint32_t(sizeof(float));
-        totalFlops += 2.0 * double(cols) * double(ops[k].rows) * double(n_tokens);
+
+        uint64_t tStartUs   = ctx->telem.now_us();
+        uint32_t stride     = q4_row_stride(cols);
+        uint32_t rowsPerSpe = rows / NUM_SPE;
+        uint32_t wEa        = it->second.xdr.ea + uint32_t(ops[k].offset);
+
+        for (uint32_t t0 = 0; t0 < n_tokens; t0 += 4u) {
+            uint32_t curM = std::min(4u, n_tokens - t0);
+            ++ctx->seq;
+            for (int i = 0; i < NUM_SPE; ++i) {
+                uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
+                put_be32(slot + 0,  ctx->seq);
+                put_be32(slot + 4,  (curM == 1u) ? 1u : 6u);
+                put_be32(slot + 8,  wEa);
+                put_be32(slot + 12, ctx->xdrJob.ea + t0 * ctx->xStrideBytes);
+                put_be32(slot + 16, ctx->xdrY.ea   + t0 * ctx->yStrideBytes);
+                put_be32(slot + 20, cols);
+                put_be32(slot + 24, uint32_t(i) * rowsPerSpe);
+                put_be32(slot + 28, rowsPerSpe);
+                put_be32(slot + 32, stride);
+                put_be32(slot + 36, curM);
+                put_be32(slot + 40, ctx->yStrideBytes);
+            }
+            if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
+            for (int p = 0; p < 3000; ++p) _mm_pause();
+            while (true) {
+                if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
+                bool done = true;
+                for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
+                if (done) break;
+                for (int p = 0; p < 1500; ++p) _mm_pause();
+            }
+        }
+
+        if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, n_tokens * ctx->yStrideBytes, false) != 0) return false;
+        ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, 2.0 * double(cols) * double(rows) * double(n_tokens));
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            const auto* src = reinterpret_cast<const uint32_t*>(ctx->dmaY + t * ctx->yStrideBytes);
+            auto* dst = reinterpret_cast<uint32_t*>(ops[k].dst_y + size_t(t) * rows);
+            for (uint32_t r = 0; r < rows; ++r) dst[r] = _byteswap_ulong(src[r]);
+        }
     }
-
-    if (ctx->dev.xfer(ctx->xdrCtrl.mem, 0, ctx->dmaCtrl, 128, true) != 0) return false;
-    if (!spurs_run_4spe_sync(ctx->dev, ctx->xdrCtrl.ea, ctx->seq)) return false;
-
-    // 3. Single PCIe readback of concatenated outputs Y[0..n_ops-1]
-    uint32_t yReadBytes = (yOffBytes + 127u) & ~127u;
-    if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, yReadBytes, false) != 0) return false;
-
-    const auto* yBase = static_cast<const uint8_t*>(ctx->dmaY);
-    uint32_t rOff = 0;
-    for (uint32_t k = 0; k < n_ops; ++k) {
-        size_t bytes = size_t(ops[k].rows) * n_tokens * sizeof(float);
-        std::memcpy(ops[k].dst_y, yBase + rOff, bytes);
-        rOff += uint32_t(bytes);
-    }
-
-    ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, totalFlops);
     return true;
 }
+
 bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                 const float* x, float* y, uint32_t cols, uint32_t rows, uint32_t n_tokens) {
     if (!ctx || !x || !y || n_tokens == 0 || n_tokens > MAX_M || cols > MAX_DIM || rows > MAX_OUT) return false;
