@@ -13,11 +13,11 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 | **SmolLM2-135M-Instruct** (0.2.0-wip OpenMP + Fused SwiGLU) | GGUF Q4_0 (-ngl 99 -nkvo) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **348.61 tok/s** (1,469.52 tok/s prefill) |
 | **SmolLM2-135M-Instruct** (0.2.0-wip OpenMP + Fused SwiGLU) | GGUF Q4_K_M (-ngl 99 -nkvo) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **303.17 tok/s** (1,068.39 tok/s prefill) |
 
-| **SmolLM2-360M-Instruct** (LM Studio `0.4.32` / `2.90.0`) | GGUF `Q4_K_M` (`-ngl 10`) | **~85.00 MB** | Top 10 layers on `SpursEngine0`, 22 + KV on CPU | **103.38ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ113.26 tok/s** (`426.87 tok/s` prefill) |
+| **SmolLM2-360M-Instruct** (`v0.2.0-wip` OpenMP + Fused SwiGLU) | GGUF `Q4_K_M` (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 layers + SwiGLU on SPE, 22 + KV on Host | **119.48 tok/s** (`507.68 tok/s` prefill) |
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **88.83 tok/s** (`63 tok in 709.2 ms`) |
 | **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **22.88 tok/s** (`63 tok in 2753.0 ms`) |
 | **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
-| **SmolLM2-360M-Instruct** (`Q4_K_M`, `-ot "ffn_.*=CPU"`) | GGUF `Q5_0`/`Q4_K`/`Q6_K` | **50.00 MB** | 128 `attn_*` on SPE, 96 `ffn_*` + `wcls` on Host | **4.77 tok/s** (`63 tok in 13211.6 ms`) |
+| **SmolLM2-360M-Instruct** (`v0.2.0-wip` OpenMP + Fused SwiGLU) | GGUF `Q4_K_M` (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 layers + SwiGLU on SPE, 22 + KV on Host | **119.48 tok/s** (`507.68 tok/s` prefill) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot "ffn_.*=CPU"`) | GGUF `Q8_0` (`--q8`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 96MB Cap) | GGUF `Q8_0` (`--q8`) | **95.91 MB** | 22/30 layers on SPE, 8/30 + `wcls` on Host | **6.45 tok/s** (`95 tok in 14725.4 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 70MB Cap) | GGUF `Q8_0` (`--q8`) | **69.75 MB** | 16/30 layers on SPE, 14/30 + `wcls` on Host | **8.28 tok/s** (`95 tok in 11470.1 ms`) |
