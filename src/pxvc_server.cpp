@@ -771,18 +771,49 @@ UnifiedTokenizer tok;
 // ============================================================================
 // PART 4A: Server Startup & Transformer Inference Closure
 // ============================================================================
+static std::string resolve_spu_elf(const std::string& explicitElf, const char* defaultName) {
+    auto exists = [](const std::string& p) -> bool {
+        if (p.empty()) return false;
+        std::ifstream f(p, std::ios::binary);
+        return f.good();
+    };
+    if (exists(explicitElf)) return explicitElf;
+    if (const char* envElf = std::getenv("SPURS_ELF_PATH")) {
+        if (exists(envElf)) return envElf;
+    }
+    char exeBuf[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameA(nullptr, exeBuf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::string exeDir(exeBuf, len);
+        size_t slash = exeDir.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            exeDir.resize(slash);
+            std::string cand1 = exeDir + "\\spu\\" + defaultName;
+            if (exists(cand1)) return cand1;
+            std::string cand2 = exeDir + "\\" + defaultName;
+            if (exists(cand2)) return cand2;
+        }
+    }
+    std::string rel1 = std::string("spu\\") + defaultName;
+    if (exists(rel1)) return rel1;
+    if (exists(defaultName)) return defaultName;
+    return explicitElf.empty() ? rel1 : explicitElf;
+}
+
 int main(int argc, char** argv) {
-    const char* modelPath = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\SmolLM-135M-Q4_0.gguf";
-    const char* tokPath   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\tokenizer.bin";
-    const char* elfFp32   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
-    const char* elfQ8     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q8.elf";
-    const char* elfQ4     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
+    std::string modelPath;
+    std::string tokPath = "tokenizer.bin";
+    std::string customElf;
     int port = 11434; bool noFused5 = false;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::Q4;
 
     UnifiedModel mdl;
     for (int i = 1; i < argc; ++i) {
         std::string flag = argv[i];
+        if (flag == "-h" || flag == "--help") {
+            std::printf("Usage: pxvc_server.exe -m <model.gguf> [-p <port>] [--q4|--q8|--fp32] [--elf <path>] [--host-wcls] [--no-fused5]\n");
+            return 0;
+        }
         if (flag == "--fp32")     qmode = SpuMatmulPool::QuantMode::FP32;
         else if (flag == "--q8")  qmode = SpuMatmulPool::QuantMode::Q8;
         else if (flag == "--q4")  qmode = SpuMatmulPool::QuantMode::Q4;
@@ -796,16 +827,28 @@ int main(int argc, char** argv) {
             }
         }
         else if (i + 1 < argc) {
-            if      (flag == "-m") modelPath = argv[++i];
-            else if (flag == "-z") tokPath   = argv[++i];
-            else if (flag == "-p") port      = std::atoi(argv[++i]);
+            if      (flag == "-m")     modelPath = argv[++i];
+            else if (flag == "-z")     tokPath   = argv[++i];
+            else if (flag == "-p")     port      = std::atoi(argv[++i]);
+            else if (flag == "--elf")  customElf = argv[++i];
         }
     }
 
-    std::vector<uint8_t> bigWBytes;
-    if (!mdl.load(modelPath, tokPath, qmode, bigWBytes)) {
-        std::printf("Failed to load model: %s\n", modelPath); return 1;
+    if (modelPath.empty()) {
+        std::printf("ERROR: Missing required -m <model.gguf> argument (model weights are not bundled).\n");
+        std::printf("Usage: pxvc_server.exe -m <model.gguf> [-p <port>] [--q4|--q8|--fp32] [--elf <path>]\n");
+        return 1;
     }
+
+    std::vector<uint8_t> bigWBytes;
+    if (!mdl.load(modelPath.c_str(), tokPath.c_str(), qmode, bigWBytes)) {
+        std::printf("Failed to load model: %s\n", modelPath.c_str()); return 1;
+    }
+
+    const char* defaultElfName = (qmode == SpuMatmulPool::QuantMode::Q4) ? "llama_matmul_q4.elf"
+                               : (qmode == SpuMatmulPool::QuantMode::Q8) ? "llama_matmul_q8.elf" : "llama_matmul.elf";
+    std::string resolvedElf = resolve_spu_elf(customElf, defaultElfName);
+    const char* elfPath = resolvedElf.c_str();
 
     Device dev;
     if (!dev.open() || !dev.boot_if_needed()) { std::printf("PxVC1100 open/boot failed\n"); return 1; }
@@ -814,8 +857,6 @@ int main(int argc, char** argv) {
 
     SpuMatmulPool pool(dev);
     pool.qmode = qmode;
-    const char* elfPath = (qmode == SpuMatmulPool::QuantMode::Q4) ? elfQ4
-                        : (qmode == SpuMatmulPool::QuantMode::Q8) ? elfQ8 : elfFp32;
     int kv_dim = (mdl.dim * mdl.n_kv_heads) / mdl.n_heads, head_size = mdl.dim / mdl.n_heads;
     uint32_t maxDim = uint32_t(std::max({mdl.dim + 2 * kv_dim, 2 * mdl.hidden_dim, mdl.wclsOnSpu ? mdl.vocab_size : 0}));
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(mdl.dim, mdl.hidden_dim)), maxDim)) {
