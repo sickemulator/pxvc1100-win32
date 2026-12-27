@@ -244,7 +244,7 @@ static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
     if (src1->type != GGML_TYPE_F32) return false;
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
     uint32_t cols = uint32_t(src0->ne[0]), rows = uint32_t(src0->ne[1]);
-    return (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 16384u && (rows & 3u) == 0u);
+    return (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 262144u && (rows & 3u) == 0u);
 }
 static bool spurs_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
     return buft == &g_spursBuft || buft == ggml_backend_cpu_buffer_type();

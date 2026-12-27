@@ -61,6 +61,7 @@ ggml_backend_spurs_t ggml_backend_spurs_init(const char* elf_path) {
     auto* ctx = new ggml_backend_spurs_context();
     if (!ctx->dev.open() || !ctx->dev.boot_if_needed()) {
         std::printf("[ggml-spurs] ERROR: PxVC1100 open/boot failed\n");
+    std::fflush(stdout);
         delete ctx; return nullptr;
     }
     SpursCmd conn{}; conn.op = SP3_SESSION_CONNECT; conn.len = 4;
@@ -112,6 +113,7 @@ ggml_backend_spurs_t ggml_backend_spurs_init(const char* elf_path) {
     }
 
     std::printf("[ggml-spurs] Initialized 4-SPE backend (budget: %.2f MB, reserve: %.2f MB, staging: %.2f MB)\n",
+    std::fflush(stdout);
                 double(SPURS_XDR_WEIGHT_BUDGET) / (1024.0 * 1024.0),
                 double(SPURS_XDR_RUNTIME_RESERVE) / (1024.0 * 1024.0),
                 double(SPURS_STAGING_CHUNK_BYTES) / (1024.0 * 1024.0));
@@ -154,6 +156,7 @@ uint32_t ggml_backend_spurs_alloc_buffer(ggml_backend_spurs_t ctx, size_t size_b
     size_t aligned = (size_bytes + 127u) & ~size_t(127u);
     if (ctx->usedWeightBytes + aligned > SPURS_XDR_WEIGHT_BUDGET) {
         std::printf("[ggml-spurs] REJECT '%s' (%.2f MB): exceeds %.2f MB budget (used %.2f MB)\n",
+    std::fflush(stdout);
                     tag ? tag : "unnamed", double(aligned) / (1024.0 * 1024.0),
                     double(SPURS_XDR_WEIGHT_BUDGET) / (1024.0 * 1024.0),
                     double(ctx->usedWeightBytes) / (1024.0 * 1024.0));
@@ -166,6 +169,7 @@ uint32_t ggml_backend_spurs_alloc_buffer(ggml_backend_spurs_t ctx, size_t size_b
     ctx->telem.set_xdr(ctx->usedWeightBytes, SPURS_XDR_WEIGHT_BUDGET);
     ctx->buffers.emplace(mb.id, mb);
     std::printf("[ggml-spurs] alloc id=%u '%s' +%.2f MB (used %.2f / %.2f MB, free %.2f MB)\n",
+    std::fflush(stdout);
                 mb.id, mb.tag.c_str(), double(aligned) / (1024.0 * 1024.0),
                 double(ctx->usedWeightBytes) / (1024.0 * 1024.0),
                 double(SPURS_XDR_WEIGHT_BUDGET) / (1024.0 * 1024.0),
@@ -181,6 +185,7 @@ void ggml_backend_spurs_free_buffer(ggml_backend_spurs_t ctx, uint32_t buffer_id
     ctx->usedWeightBytes -= it->second.requestedBytes;
     ctx->telem.set_xdr(ctx->usedWeightBytes, SPURS_XDR_WEIGHT_BUDGET);
     std::printf("[ggml-spurs] free  id=%u '%s' -%.2f MB (used %.2f / %.2f MB)\n",
+    std::fflush(stdout);
                 it->second.id, it->second.tag.c_str(),
                 double(it->second.requestedBytes) / (1024.0 * 1024.0),
                 double(ctx->usedWeightBytes) / (1024.0 * 1024.0),
@@ -349,14 +354,14 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
 
 bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                 const float* x, float* y, uint32_t cols, uint32_t rows, uint32_t n_tokens) {
-    if (!ctx || !x || !y || n_tokens == 0 || n_tokens > MAX_M || cols > MAX_DIM || rows > MAX_OUT) return false;
+    if (!ctx || !x || !y || n_tokens == 0 || n_tokens > MAX_M || cols > MAX_DIM || rows == 0u || rows > 262144u) return false;
     if ((cols & 31u) != 0u || (rows & 3u) != 0u) return false;
     auto it = ctx->buffers.find(buffer_id);
     if (it == ctx->buffers.end()) return false;
 
     uint64_t tStartUs = ctx->telem.now_us();
-    uint32_t stride = q4_row_stride(cols), rowsPerSpe = rows / NUM_SPE;
-    uint32_t wEa    = it->second.xdr.ea + uint32_t(offset);
+    uint32_t stride = q4_row_stride(cols);
+    uint32_t baseEa = it->second.xdr.ea + uint32_t(offset);
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
         auto* dst = reinterpret_cast<uint32_t*>(ctx->dmaJob + t * ctx->xStrideBytes);
@@ -365,41 +370,48 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
     }
     if (ctx->dev.xfer(ctx->xdrJob.mem, 0, ctx->dmaJob, n_tokens * ctx->xStrideBytes, true) != 0) return false;
 
-    for (uint32_t t0 = 0; t0 < n_tokens; t0 += 4u) {
-        uint32_t curM = std::min(4u, n_tokens - t0);
-        ++ctx->seq;
-        for (int i = 0; i < NUM_SPE; ++i) {
-            uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
-            put_be32(slot + 0,  ctx->seq);
-            put_be32(slot + 4,  (curM == 1u) ? 1u : 6u);
-            put_be32(slot + 8,  wEa);
-            put_be32(slot + 12, ctx->xdrJob.ea + t0 * ctx->xStrideBytes);
-            put_be32(slot + 16, ctx->xdrY.ea   + t0 * ctx->yStrideBytes);
-            put_be32(slot + 20, cols);
-            put_be32(slot + 24, uint32_t(i) * rowsPerSpe);
-            put_be32(slot + 28, rowsPerSpe);
-            put_be32(slot + 32, stride);
-            put_be32(slot + 36, curM);
-            put_be32(slot + 40, ctx->yStrideBytes);
+    for (uint32_t r0 = 0; r0 < rows; r0 += MAX_OUT) {
+        uint32_t tileRows   = std::min(MAX_OUT, rows - r0);
+        uint32_t rowsPerSpe = tileRows / NUM_SPE;
+        uint32_t wEa        = baseEa + r0 * stride;
+
+        for (uint32_t t0 = 0; t0 < n_tokens; t0 += 4u) {
+            uint32_t curM = std::min(4u, n_tokens - t0);
+            ++ctx->seq;
+            for (int i = 0; i < NUM_SPE; ++i) {
+                uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
+                put_be32(slot + 0,  ctx->seq);
+                put_be32(slot + 4,  (curM == 1u) ? 1u : 6u);
+                put_be32(slot + 8,  wEa);
+                put_be32(slot + 12, ctx->xdrJob.ea + t0 * ctx->xStrideBytes);
+                put_be32(slot + 16, ctx->xdrY.ea   + t0 * ctx->yStrideBytes);
+                put_be32(slot + 20, cols);
+                put_be32(slot + 24, uint32_t(i) * rowsPerSpe);
+                put_be32(slot + 28, rowsPerSpe);
+                put_be32(slot + 32, stride);
+                put_be32(slot + 36, curM);
+                put_be32(slot + 40, ctx->yStrideBytes);
+            }
+            if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
+            for (int p = 0; p < 3000; ++p) _mm_pause();
+            while (true) {
+                if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
+                bool done = true;
+                for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
+                if (done) break;
+                for (int p = 0; p < 1500; ++p) _mm_pause();
+            }
         }
-        if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
-        for (int p = 0; p < 3000; ++p) _mm_pause();
-        while (true) {
-            if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
-            bool done = true;
-            for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
-            if (done) break;
-            for (int p = 0; p < 1500; ++p) _mm_pause();
+
+        if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, n_tokens * ctx->yStrideBytes, false) != 0) return false;
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            const auto* src = reinterpret_cast<const uint32_t*>(ctx->dmaY + t * ctx->yStrideBytes);
+            auto* dst = reinterpret_cast<uint32_t*>(y + size_t(t) * rows + r0);
+            for (uint32_t r = 0; r < tileRows; ++r) dst[r] = _byteswap_ulong(src[r]);
         }
     }
 
-    if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, n_tokens * ctx->yStrideBytes, false) != 0) return false;
     ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, 2.0 * double(cols) * double(rows) * double(n_tokens));
-    for (uint32_t t = 0; t < n_tokens; ++t) {
-        const auto* src = reinterpret_cast<const uint32_t*>(ctx->dmaY + t * ctx->yStrideBytes);
-        auto* dst = reinterpret_cast<uint32_t*>(y + size_t(t) * rows);
-        for (uint32_t r = 0; r < rows; ++r) dst[r] = _byteswap_ulong(src[r]);
-    }
     return true;
 }
 
