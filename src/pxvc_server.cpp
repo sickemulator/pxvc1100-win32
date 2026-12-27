@@ -1,3 +1,4 @@
+#include <chrono>
 // ============================================================================
 // PART 1: Unified GGUF + .bin Server (Ollama /api/* + OpenAI /v1/*)
 // ============================================================================
@@ -838,7 +839,7 @@ int main(int argc, char** argv) {
     auto generate_text = [&](const std::string& promptStr, int maxTokens, float temp) -> std::string {
         if (pool.wedged) return "[error: SPU wedged on earlier barrier/fault; restart pxvc_server]";
         pool.dispatches = 0;
-        ULONGLONG reqT0 = GetTickCount64();
+        auto reqT0 = std::chrono::steady_clock::now();
         std::vector<int> prompt = mdl.tok.encode(promptStr, mdl.bos_id);
 	if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id));
 	std::printf("[REQ] prompt=\"%s\" (toks=%zu)\n", promptStr.c_str(), prompt.size());
@@ -976,9 +977,9 @@ int main(int argc, char** argv) {
          }
          token = next;
         }
-        double dtMs = double(std::max<ULONGLONG>(1ULL, GetTickCount64() - reqT0));
+        double dtMs = std::max(0.001, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - reqT0).count());
         double tokS = (pos > 0) ? (double(pos) * 1000.0 / dtMs) : 0.0;
-        std::printf("[profile] mode=%s tokens=%d elapsed=%.1fms speed=%.2f tok/s dispatches=%llu (%.1f/tok)\n",
+        std::printf("[profile] mode=%s tokens=%d elapsed=%.2fms speed=%.2f tok/s dispatches=%llu (%.1f/tok)\n",
                     canFused5 ? "fused5" : "per-op", pos, dtMs, tokS,
                     static_cast<unsigned long long>(pool.dispatches),
                     (pos > 0) ? (double(pool.dispatches) / double(pos)) : 0.0);
