@@ -843,9 +843,6 @@ int main(int argc, char** argv) {
         if (pool.wedged) return "[error: SPU wedged on earlier barrier/fault; restart pxvc_server]";
         pool.dispatches = 0;
         ULONGLONG reqT0 = GetTickCount64();
-        if (pool.wedged) return "[error: SPU wedged on earlier barrier/fault; restart pxvc_server]";
-        pool.dispatches = 0;
-        ULONGLONG reqT0 = GetTickCount64();
         std::vector<int> prompt = mdl.tok.encode(promptStr, mdl.bos_id);
 	if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id));
 	std::printf("[REQ] prompt=\"%s\" (toks=%zu)\n", promptStr.c_str(), prompt.size());
@@ -1040,13 +1037,6 @@ int main(int argc, char** argv) {
         if (out.empty()) return wrap_chat(json_get_string(body, "content"));
         if (hasPhi) out += "<|assistant|>";
         else if (hasChatML) out += "<|im_start|>assistant\n";
-        double dtMs = double(std::max<ULONGLONG>(1ULL, GetTickCount64() - reqT0));
-        double tokS = (pos > 0) ? (double(pos) * 1000.0 / dtMs) : 0.0;
-        std::printf("[profile] mode=%s tokens=%d elapsed=%.1fms speed=%.2f tok/s dispatches=%llu (%.1f/tok)\n",
-                    canFused5 ? "fused5" : "per-op", pos, dtMs, tokS,
-                    static_cast<unsigned long long>(pool.dispatches),
-                    (pos > 0) ? (double(pool.dispatches) / double(pos)) : 0.0);
-        std::fflush(stdout);
         return out;
     };
 
