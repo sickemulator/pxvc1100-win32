@@ -51,11 +51,11 @@ static void softmax_vec(std::vector<float>& p, const float* logits, int n) {
 } // namespace
 int main(int argc, char** argv) {
     if (argc < 2) { std::printf("Usage: pxvc_sensitivity.exe <model.gguf> [--budget-mb 94] [--top 20] [--layer-only]\n"); return 1; }
-    const char* path = argv[1]; double budgetMb = 94.0; int topN = 20; bool layerOnly = false;
+    const char* path = argv[1]; double budgetMb = 94.0; int topN = 20; bool layerOnly = false; std::string calPrompt = "Direct memory access (DMA) allows hardware subsystems to read and write system memory independently of the central processor.";
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--budget-mb") == 0 && i + 1 < argc) budgetMb = std::atof(argv[++i]);
         else if (std::strcmp(argv[i], "--top") == 0 && i + 1 < argc) topN = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--layer-only") == 0) layerOnly = true;
+        else if (std::strcmp(argv[i], "--layer-only") == 0) layerOnly = true; else if (std::strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) calPrompt = argv[++i];
     }
     std::ifstream f(path, std::ios::binary);
     if (!f) { std::printf("Cannot open %s\n", path); return 1; }
@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
         else if (t == GGUF_STRING) { uint64_t l = r_u64(); f.seekg(std::streamoff(l), std::ios::cur); }
         else if (t == GGUF_ARRAY) { uint32_t et = r_u32(); uint64_t c = r_u64(); for (uint64_t i = 0; i < c; ++i) skip(et); }
     };
-    int dim = 0, hidden_dim = 0, n_layers = 0, n_heads = 0, n_kv_heads = 0, vocab_size = 0, bos_id = 1;
+    int dim = 0, hidden_dim = 0, n_layers = 0, n_heads = 0, n_kv_heads = 0, vocab_size = 0, bos_id = 1; std::vector<std::string> vocab;
     float rope_freq_base = 10000.0f, rms_eps = 1e-5f; uint32_t align = 32;
     for (uint64_t i = 0; i < kvCount; ++i) {
         std::string k = r_str(); uint32_t vt = r_u32();
@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
         } else if (vt == GGUF_FLOAT32) {
             float v = r_f32(); if (ew(".rope.freq_base")) rope_freq_base = v; else if (ew(".attention.layer_norm_rms_epsilon")) rms_eps = v;
         } else if (k == "tokenizer.ggml.tokens" && vt == GGUF_ARRAY) {
-            r_u32(); uint64_t c = r_u64(); vocab_size = int(c); for (uint64_t j = 0; j < c; ++j) skip(GGUF_STRING);
+            r_u32(); uint64_t c = r_u64(); vocab_size = int(c); vocab.resize(size_t(c)); for (uint64_t j = 0; j < c; ++j) vocab[j] = r_str();
         } else skip(vt);
     }
     if (n_kv_heads == 0) n_kv_heads = n_heads;
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
             if (wt.type != 2u) simulate_q4_repack(wt.orig, wt.q4, wt.cols, wt.rows);
         }
     }
-    std::vector<int> calToks = { std::max(0, bos_id), 100 % vocab_size, 512 % vocab_size, 1024 % vocab_size, 2048 % vocab_size, 4096 % vocab_size, 8192 % vocab_size, 12345 % vocab_size };
+    std::unordered_map<std::string, int> tokMap; tokMap.reserve(vocab.size()); for (int i = 0; i < vocab_size; ++i) tokMap[vocab[i]] = i; std::vector<int> calToks; if (bos_id >= 0 && bos_id < vocab_size) calToks.push_back(bos_id); std::string normP; for (size_t i = 0; i < calPrompt.size(); ++i) { if (calPrompt[i] == ' ') normP += "\xC4\xA0"; else if (calPrompt[i] == '\n') normP += "\xC4\x8A"; else normP += calPrompt[i]; } for (size_t i = 0; i < normP.size(); ) { int bestId = -1; size_t bestLen = 0; for (size_t len = std::min<size_t>(24, normP.size() - i); len >= 1; --len) { auto it = tokMap.find(normP.substr(i, len)); if (it != tokMap.end()) { bestId = it->second; bestLen = len; break; } } if (bestId != -1) { calToks.push_back(bestId); i += bestLen; } else ++i; } if (calToks.size() < 4) calToks = { std::max(0, bos_id), 100 % vocab_size, 512 % vocab_size, 1024 % vocab_size };
     const int T = int(calToks.size()), kv_dim = (dim * n_kv_heads) / n_heads, head_size = dim / n_heads, kv_mul = n_heads / n_kv_heads;
     auto run_forward = [&](int ablateLayer, int ablateIdx, std::vector<std::vector<float>>& outLogits) {
         outLogits.assign(T, std::vector<float>(vocab_size));
