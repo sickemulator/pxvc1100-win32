@@ -367,7 +367,8 @@ public:
         for (size_t i = 0; i < allNorms.size(); ++i) put_be32(static_cast<uint8_t*>(dma) + i * 4, f2be(allNorms[i]));
         int rc = dev.xfer(xdrNorm.mem, 0, dma, xdrNorm.size, true);
         _aligned_free(dma);
-        return (rc == 0) && (dev.alloc_xdr(dim * 4u, rwAttr, rwMap, xdrRes) == 0);
+        uint32_t resBytes = (dim * 4u + 127u) & ~127u;
+        return (rc == 0) && (dev.alloc_xdr(resBytes, rwAttr, rwMap, xdrRes) == 0);
     }
 
     bool fused5(uint32_t mode, const float* x_in, uint32_t woOff, uint32_t w13Off, uint32_t w2Off,
