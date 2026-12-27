@@ -112,7 +112,7 @@ static const char* spurs_buft_get_name(ggml_backend_buffer_type_t) { return "Spu
 static size_t      spurs_buft_get_alignment(ggml_backend_buffer_type_t) { return 128; }
 static size_t      spurs_buft_get_max_size(ggml_backend_buffer_type_t)  { return SPURS_XDR_WEIGHT_BUDGET; }
 
-static bool spurs_buft_is_host(ggml_backend_buffer_type_t) { return true; }
+static bool spurs_buft_is_host(ggml_backend_buffer_type_t) { return false; }
 
 static size_t spurs_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor* tensor) {
     uint32_t cols = uint32_t(tensor->ne[0]), rows = uint32_t(ggml_nrows(tensor));
@@ -186,7 +186,7 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
             ++n_ops;
         }
 
-        const float* x = static_cast<const float*>(src1->data);
+        const float* x = static_cast<const float*>(src1->data); if (!x || !node->data) return GGML_STATUS_FAILED;
         if (n_ops >= 2u && n_tokens <= 32u) {
             if (ggml_backend_spurs_mul_mat_batch(ctx, x, cols, n_tokens, batch, n_ops)) {
                 i += int(n_ops);
@@ -247,7 +247,7 @@ static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
     return (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 16384u && (rows & 3u) == 0u);
 }
 static bool spurs_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
-    return buft == &g_spursBuft || ggml_backend_buft_is_host(buft);
+    return buft == &g_spursBuft || buft == ggml_backend_cpu_buffer_type();
 }
 
 ggml_backend_device g_spursDev = {
