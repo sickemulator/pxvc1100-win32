@@ -390,12 +390,12 @@ public:
             put_be32(slot + 64, mode); put_be32(slot + 68, xdrNorm.ea + nextNormByteOff);
             put_be32(slot + 72, xdrW.ea + nextWOff); put_be32(slot + 76, nextRows); put_be32(slot + 80, xdrRes.ea);
         }
-        if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) return false;
+        if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) { wedged = true; return false; }
         for (int p = 0; p < 3000; ++p) _mm_pause();
         ULONGLONG t0 = GetTickCount64();
         while (true) {
             if (GetTickCount64() - t0 > 3000ULL) { wedged = true; return false; }
-            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) return false;
+            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) { wedged = true; return false; }
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
             if (done) break;
@@ -404,7 +404,7 @@ public:
         for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
         if (nextRows > 0) {
             uint32_t outBytes = (nextRows * 4u + 127u) & ~127u;
-            if (dev.xfer(xdrY.mem, 0, dmaY, outBytes, false) != 0) return false;
+            if (dev.xfer(xdrY.mem, 0, dmaY, outBytes, false) != 0) { wedged = true; return false; }
             const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
             auto* dst = reinterpret_cast<uint32_t*>(out);
             for (uint32_t r = 0; r < nextRows; ++r) dst[r] = _byteswap_ulong(src[r]);
@@ -429,6 +429,10 @@ public:
 
     void shutdown() {
         if (!threads[0]) return;
+        if (wedged) {
+            for (int i = 0; i < NUM_SPE; ++i) { dev.cmd_words(SP3_THREAD_DELETE, &threads[i], 1, 4); threads[i] = 0; }
+            return;
+        }
         ++seq;
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = dmaJob + maxInBytes + i * 128;
@@ -839,7 +843,7 @@ int main(int argc, char** argv) {
     auto generate_text = [&](const std::string& promptStr, int maxTokens, float temp) -> std::string {
         if (pool.wedged) return "[error: SPU wedged on earlier barrier/fault; restart pxvc_server]";
         pool.dispatches = 0;
-        auto reqT0 = std::chrono::steady_clock::now();
+        auto reqT0 = std::chrono::steady_clock::now(); auto genT0 = reqT0; bool genStarted = false; int genToks = 0;
         std::vector<int> prompt = mdl.tok.encode(promptStr, mdl.bos_id);
 	if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id));
 	std::printf("[REQ] prompt=\"%s\" (toks=%zu)\n", promptStr.c_str(), prompt.size());
@@ -970,6 +974,7 @@ int main(int argc, char** argv) {
             }
          pos++;
          if (pos >= int(prompt.size())) {
+             if (!genStarted) { genT0 = std::chrono::steady_clock::now(); genStarted = true; } ++genToks;
              int endTok = mdl.tok.find_tok("<|end|>");
              int imEnd  = mdl.tok.find_tok("<|im_end|>");
              if (next == mdl.eos_id || (endTok != -1 && next == endTok) || (imEnd != -1 && next == imEnd)) break;
