@@ -33,6 +33,7 @@ struct spurs_batch_op {
     uint32_t rows;
 };
 bool     ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src_x, uint32_t cols, uint32_t n_tokens, const spurs_batch_op* ops, uint32_t n_ops);
+bool     ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id, size_t gate_offset, uint32_t up_buf_id, size_t up_offset, const float* x, float* y, uint32_t cols, uint32_t rows);
 bool     ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                     const float* x, float* y, uint32_t cols, uint32_t rows, uint32_t n_tokens);
 

@@ -4,6 +4,7 @@
 #include "ggml_spursengine.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <malloc.h>
 #include <string>
@@ -164,6 +165,21 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
     int i = 0;
     while (i < cgraph->n_nodes) {
         ggml_tensor* node = cgraph->nodes[i];
+        if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU) {
+            const ggml_tensor* g_t = node->src[0];
+            const ggml_tensor* u_t = node->src[1];
+            const float* gp = static_cast<const float*>(g_t ? g_t->data : nullptr);
+            const float* up = static_cast<const float*>(u_t ? u_t->data : nullptr);
+            float* dp       = static_cast<float*>(node->data);
+            if (!gp || !up || !dp) return GGML_STATUS_FAILED;
+            int64_t ne = ggml_nelements(node);
+            for (int64_t k = 0; k < ne; ++k) {
+                float gv = gp[k];
+                dp[k] = (gv / (1.0f + std::exp(-gv))) * up[k];
+            }
+            ++i;
+            continue;
+        }
         if (node->op != GGML_OP_MUL_MAT) { ++i; continue; }
 
         const ggml_tensor* src0 = node->src[0];
@@ -171,6 +187,28 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
         auto* bc = static_cast<SpursBufferContext*>(src0->buffer->context);
         uint32_t cols     = uint32_t(src0->ne[0]);
         uint32_t n_tokens = uint32_t(src1->ne[1]);
+
+        if (n_tokens == 1u && (i + 2) < cgraph->n_nodes) {
+            ggml_tensor* up_node  = cgraph->nodes[i + 1];
+            ggml_tensor* glu_node = cgraph->nodes[i + 2];
+            if (up_node->op == GGML_OP_MUL_MAT && up_node->src[1] == src1 &&
+                glu_node->op == GGML_OP_GLU && ggml_get_glu_op(glu_node) == GGML_GLU_OP_SWIGLU &&
+                glu_node->src[0] == node && glu_node->src[1] == up_node) {
+                const ggml_tensor* us0 = up_node->src[0];
+                uint32_t rows = uint32_t(src0->ne[1]);
+                if (uint32_t(us0->ne[0]) == cols && uint32_t(us0->ne[1]) == rows && rows <= 16384u) {
+                    auto* ubc = static_cast<SpursBufferContext*>(us0->buffer->context);
+                    const float* x = static_cast<const float*>(src1->data);
+                    float* y       = static_cast<float*>(glu_node->data);
+                    if (!x || !y) return GGML_STATUS_FAILED;
+                    if (ggml_backend_spurs_swiglu_q4(ctx, bc->bufferId, size_t(src0->extra),
+                                                     ubc->bufferId, size_t(us0->extra), x, y, cols, rows)) {
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
 
         // Coalesce up to 4 consecutive MUL_MAT nodes sharing identical src1 activations (e.g. Q/K/V or Gate/Up)
         spurs_batch_op batch[4]{};
@@ -235,6 +273,13 @@ static ggml_backend_t spurs_dev_init_backend(ggml_backend_dev_t dev, const char*
 static ggml_backend_buffer_type_t spurs_dev_get_buft(ggml_backend_dev_t) { return &g_spursBuft; }
 static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
     if (op->op == GGML_OP_NONE) { return true; }
+    if (op->op == GGML_OP_GLU) {
+        if (ggml_get_glu_op(op) != GGML_GLU_OP_SWIGLU) return false;
+        const ggml_tensor* s0 = op->src[0];
+        const ggml_tensor* s1 = op->src[1];
+        if (!s0 || !s1 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
+        return op->ne[2] == 1 && op->ne[3] == 1 && op->ne[0] <= 16384;
+    }
     if (op->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor* src0 = op->src[0];
     const ggml_tensor* src1 = op->src[1];

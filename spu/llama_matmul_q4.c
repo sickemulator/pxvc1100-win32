@@ -460,56 +460,6 @@ int main(vector unsigned int arg)
         }
 
         if (ctrl[1] == 6u) {
-            if (cmd == 7u) {
-            unsigned int n_ops      = ctrl[2];
-            unsigned long long x_ea = ea_hi | (unsigned long long)ctrl[3];
-            unsigned int n          = ctrl[4];
-            unsigned int n_tokens   = ctrl[5];
-
-            if (n_tokens == 1u) {
-                mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0);
-                mfc_write_tag_mask(1u << 0);
-                mfc_read_tag_status_all();
-
-                for (unsigned int k = 0; k < n_ops; ++k) {
-                    unsigned int base = 8u + k * 4u;
-                    unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[base + 0u];
-                    unsigned long long y_ea = ea_hi | (unsigned long long)ctrl[base + 1u];
-                    unsigned int rows       = ctrl[base + 2u];
-                    unsigned int row_stride = ctrl[base + 3u];
-                    unsigned int row_count  = rows >> 2;
-                    unsigned int row_start  = spe_id * row_count;
-
-                    run_matmul_slice(w_ea, n, row_start, row_count, row_stride);
-                    put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
-                }
-            } else {
-                for (unsigned int t = 0; t < n_tokens; ++t) {
-                    mfc_get(x_ls, x_ea + (unsigned long long)t * n * sizeof(float), n * sizeof(float), 0, 0, 0);
-                    mfc_write_tag_mask(1u << 0);
-                    mfc_read_tag_status_all();
-
-                    for (unsigned int k = 0; k < n_ops; ++k) {
-                        unsigned int base = 8u + k * 4u;
-                        unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[base + 0u];
-                        unsigned long long y_ea = ea_hi | (unsigned long long)ctrl[base + 1u];
-                        unsigned int rows       = ctrl[base + 2u];
-                        unsigned int row_stride = ctrl[base + 3u];
-                        unsigned int row_count  = rows >> 2;
-                        unsigned int row_start  = spe_id * row_count;
-
-                        run_matmul_slice(w_ea, n, row_start, row_count, row_stride);
-                        put_y_slice(y_ea + ((unsigned long long)t * rows + row_start) * sizeof(float), row_count);
-                    }
-                }
-            }
-
-            stat[0] = last_seq;
-            mfc_put(stat, stat_ea, 128, 0, 0, 0);
-            mfc_write_tag_mask(1u << 0);
-            mfc_read_tag_status_all();
-            continue;
-        }
 
         unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[2];
             unsigned long long x_ea = ea_hi | (unsigned long long)ctrl[3];
@@ -716,57 +666,33 @@ int main(vector unsigned int arg)
             mfc_read_tag_status_all();
             continue;
         }
+        if (ctrl[1] == 8u) {
+            unsigned long long w_gate_ea = ea_hi | (unsigned long long)ctrl[2];
+            unsigned long long w_up_ea   = ea_hi | (unsigned long long)ctrl[3];
+            unsigned long long x_ea      = ea_hi | (unsigned long long)ctrl[4];
+            unsigned long long y_ea      = ea_hi | (unsigned long long)ctrl[5];
+            unsigned int n               = ctrl[6];
+            unsigned int row_start       = ctrl[7];
+            unsigned int row_count       = ctrl[8];
+            unsigned int row_stride      = ctrl[9];
 
-        if (cmd == 7u) {
-            unsigned int n_ops      = ctrl[2];
-            unsigned long long x_ea = ea_hi | (unsigned long long)ctrl[3];
-            unsigned int n          = ctrl[4];
-            unsigned int n_tokens   = ctrl[5];
+            mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
 
-            if (n_tokens == 1u) {
-                mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0);
-                mfc_write_tag_mask(1u << 0);
-                mfc_read_tag_status_all();
+            stream_rows(w_gate_ea + (unsigned long long)row_start * (unsigned long long)row_stride,
+                        w_up_ea   + (unsigned long long)row_start * (unsigned long long)row_stride,
+                        2u, n, row_count, row_stride, 1u);
+            put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
 
-                for (unsigned int k = 0; k < n_ops; ++k) {
-                    unsigned int base = 8u + k * 4u;
-                    unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[base + 0u];
-                    unsigned long long y_ea = ea_hi | (unsigned long long)ctrl[base + 1u];
-                    unsigned int rows       = ctrl[base + 2u];
-                    unsigned int row_stride = ctrl[base + 3u];
-                    unsigned int row_count  = rows >> 2;
-                    unsigned int row_start  = spe_id * row_count;
-
-                    run_matmul_slice(w_ea, n, row_start, row_count, row_stride);
-                    put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
-                }
-            } else {
-                for (unsigned int t = 0; t < n_tokens; ++t) {
-                    mfc_get(x_ls, x_ea + (unsigned long long)t * n * sizeof(float), n * sizeof(float), 0, 0, 0);
-                    mfc_write_tag_mask(1u << 0);
-                    mfc_read_tag_status_all();
-
-                    for (unsigned int k = 0; k < n_ops; ++k) {
-                        unsigned int base = 8u + k * 4u;
-                        unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[base + 0u];
-                        unsigned long long y_ea = ea_hi | (unsigned long long)ctrl[base + 1u];
-                        unsigned int rows       = ctrl[base + 2u];
-                        unsigned int row_stride = ctrl[base + 3u];
-                        unsigned int row_count  = rows >> 2;
-                        unsigned int row_start  = spe_id * row_count;
-
-                        run_matmul_slice(w_ea, n, row_start, row_count, row_stride);
-                        put_y_slice(y_ea + ((unsigned long long)t * rows + row_start) * sizeof(float), row_count);
-                    }
-                }
-            }
-
+            stat[2] = 0u;
             stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0);
             mfc_write_tag_mask(1u << 0);
             mfc_read_tag_status_all();
             continue;
         }
+
 
         unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[2];
         unsigned long long x_ea = ea_hi | (unsigned long long)ctrl[3];
