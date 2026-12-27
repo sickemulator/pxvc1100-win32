@@ -673,18 +673,20 @@ UnifiedTokenizer tok;
                     hostBuf = read_f32(tname); if (hostBuf.empty()) return false;
                     ++hostTensors;
                 }
+                return true;
             };
             for (int l = 0; l < n_layers; ++l) {
                 std::string p = "blk." + std::to_string(l) + ".";
                 rms_att[l] = read_f32(p + "attn_norm.weight");
                 rms_ffn[l] = read_f32(p + "ffn_norm.weight");
-                place_weight(p + "attn_q.weight",      loff[l].wq, hlayers[l].wq);
-                place_weight(p + "attn_k.weight",      loff[l].wk, hlayers[l].wk);
-                place_weight(p + "attn_v.weight",      loff[l].wv, hlayers[l].wv);
-                place_weight(p + "attn_output.weight", loff[l].wo, hlayers[l].wo);
-                place_weight(p + "ffn_gate.weight",    loff[l].w1, hlayers[l].w1);
-                place_weight(p + "ffn_up.weight",      loff[l].w3, hlayers[l].w3);
-                place_weight(p + "ffn_down.weight",    loff[l].w2, hlayers[l].w2);
+                if (rms_att[l].empty() || rms_ffn[l].empty()) return false;
+                if (!place_weight(p + "attn_q.weight",      loff[l].wq, hlayers[l].wq) ||
+                    !place_weight(p + "attn_k.weight",      loff[l].wk, hlayers[l].wk) ||
+                    !place_weight(p + "attn_v.weight",      loff[l].wv, hlayers[l].wv) ||
+                    !place_weight(p + "attn_output.weight", loff[l].wo, hlayers[l].wo) ||
+                    !place_weight(p + "ffn_gate.weight",    loff[l].w1, hlayers[l].w1) ||
+                    !place_weight(p + "ffn_up.weight",      loff[l].w3, hlayers[l].w3) ||
+                    !place_weight(p + "ffn_down.weight",    loff[l].w2, hlayers[l].w2)) return false;
             }            int wclsOv = match_tensor_override(tmap.count("output.weight") ? "output.weight" : "token_embd.weight", overrides);
             wclsOnSpu = ((wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (vocab_size <= 16384))) &&
                         ((bigWBytes.size() + size_t(vocab_size) * dimStride) <= (68u * 1024u * 1024u));
