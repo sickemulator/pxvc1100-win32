@@ -764,7 +764,7 @@ int main(int argc, char** argv) {
     const char* elfFp32   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
     const char* elfQ8     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q8.elf";
     const char* elfQ4     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
-    int port = 11434;
+    int port = 11434; bool noFused5 = false;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::Q4;
 
     UnifiedModel mdl;
@@ -773,7 +773,7 @@ int main(int argc, char** argv) {
         if (flag == "--fp32")     qmode = SpuMatmulPool::QuantMode::FP32;
         else if (flag == "--q8")  qmode = SpuMatmulPool::QuantMode::Q8;
         else if (flag == "--q4")  qmode = SpuMatmulPool::QuantMode::Q4;
-        else if (flag == "--host-wcls") mdl.forceHostWcls = true;
+        else if (flag == "--host-wcls") mdl.forceHostWcls = true; else if (flag == "--no-fused5") noFused5 = true;
         else if ((flag == "--override-tensor" || flag == "-ot") && i + 1 < argc) {
             std::string spec = argv[++i]; auto eq = spec.rfind('=');
             if (eq != std::string::npos) {
@@ -808,7 +808,7 @@ int main(int argc, char** argv) {
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(mdl.dim, mdl.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
-    bool canFused5 = (qmode == SpuMatmulPool::QuantMode::Q4) && (mdl.spuTensors == 7 * mdl.n_layers) &&
+    bool canFused5 = !noFused5 && (qmode == SpuMatmulPool::QuantMode::Q4) && (mdl.spuTensors == 7 * mdl.n_layers) &&
                      ((mdl.dim & 15) == 0) && ((mdl.hidden_dim & 15) == 0) && (((mdl.dim + 2 * kv_dim) & 15) == 0) &&
                      (mdl.dim <= 2048) && (mdl.hidden_dim <= 2048) && (!mdl.wclsOnSpu || ((mdl.vocab_size & 15) == 0 && mdl.vocab_size <= 65536));
     if (canFused5) {
