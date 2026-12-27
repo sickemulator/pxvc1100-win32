@@ -149,7 +149,29 @@ inline bool dequant_kquant_row(uint32_t ggmlType, const uint8_t* srcRow, float* 
         }
         return true;
     }
-    if (ggmlType == 14u) { // GGML_TYPE_Q6_K (210 B / 256 weights)
+    if (ggmlType == 13u) { // GGML_TYPE_Q5_K (176 B / 256 weights)
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = srcRow + b * 176u;
+            float d  = kq_fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+            float dm = kq_fp16_to_fp32(uint16_t(blk[2]) | (uint16_t(blk[3]) << 8));
+            const uint8_t* sc = blk + 4;
+            const uint8_t* qh = blk + 16;
+            const uint8_t* ql = blk + 48;
+            float* dst = out + b * 256u;
+            uint8_t u1 = 1, u2 = 2;
+            for (int j = 0, is = 0; j < 256; j += 64, ql += 32, is += 2) {
+                uint8_t sc1, m1, sc2, m2; get_scale_min_k4(is, sc, sc1, m1); get_scale_min_k4(is + 1, sc, sc2, m2);
+                const float d1 = d * sc1, min1 = dm * m1;
+                const float d2 = d * sc2, min2 = dm * m2;
+                for (int l = 0; l < 32; ++l) {
+                    dst[j + l]      = d1 * float((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - min1;
+                    dst[j + 32 + l] = d2 * float((ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0)) - min2;
+                }
+                u1 <<= 2; u2 <<= 2;
+            }
+        }
+        return true;
+    }    if (ggmlType == 14u) { // GGML_TYPE_Q6_K (210 B / 256 weights)
         for (size_t b = 0; b < nb; ++b) {
             const uint8_t* blk = srcRow + b * 210u;
             const uint8_t* ql = blk; const uint8_t* qh = blk + 128;
