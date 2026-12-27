@@ -625,14 +625,14 @@ UnifiedTokenizer tok;
                     if (ew(".rope.freq_base")) rope_freq_base = v;
                     else if (ew(".attention.layer_norm_rms_epsilon")) rms_eps = v;
                 } else if (k == "tokenizer.ggml.tokens" && vt == GGUF_ARRAY) {
-                    r_u32(); uint64_t c = r_u64(); vocab_size = int(c); tok.vocab.resize(size_t(c));
+                    r_u32(); uint64_t c = r_u64(); if (!f || c == 0 || c > 2000000ULL) return false; vocab_size = int(c); tok.vocab.resize(size_t(c));
                     for (uint64_t j = 0; j < c; ++j) tok.vocab[j] = r_str();
                 } else if (k == "tokenizer.ggml.scores" && vt == GGUF_ARRAY) {
-                    r_u32(); uint64_t c = r_u64(); tok.scores.resize(size_t(c));
+                    r_u32(); uint64_t c = r_u64(); if (!f || c > 2000000ULL) return false; tok.scores.resize(size_t(c));
                     for (uint64_t j = 0; j < c; ++j) tok.scores[j] = r_f32();
                 } else skip(vt);
             }
-            if (n_kv_heads == 0) n_kv_heads = n_heads; if (!f || align == 0 || (align & (align - 1u)) != 0u || align > 4096u || dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 || n_heads <= 0 || n_kv_heads <= 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 || seq_len <= 0) return false;
+            if (n_kv_heads == 0) n_kv_heads = n_heads; if (!f || align == 0 || (align & (align - 1u)) != 0u || align > 4096u || dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 || n_heads <= 0 || n_kv_heads <= 0 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 || seq_len <= 0) return false;
             tok.isGguf = true; tok.build_index();
 
             std::unordered_map<std::string, GgufTensorInfo> tmap;
@@ -646,12 +646,12 @@ UnifiedTokenizer tok;
                 if (!tmap.count(name)) return std::vector<float>{}; const auto& info = tmap.at(name); uint64_t cnt = 1; for (uint64_t d : info.dims) { if (d == 0 || cnt > (512ULL * 1024ULL * 1024ULL) / d) return std::vector<float>{}; cnt *= d; }
                 std::vector<float> out(static_cast<size_t>(cnt));
                 f.seekg(std::streamoff(dataStart + info.offset), std::ios::beg);
-                dequant_gguf_stream(info.type, f, out.data(), static_cast<size_t>(cnt), fp16_to_fp32);
+                if (!dequant_gguf_stream(info.type, f, out.data(), static_cast<size_t>(cnt), fp16_to_fp32)) return std::vector<float>{};
                 return out;
             };
-            tok_emb = read_f32("token_embd.weight");
+            tok_emb = read_f32("token_embd.weight"); if (tok_emb.empty()) return false;
 	    std::printf("token_embd type=%u size=%zu sample=%f\n", tmap.at("token_embd.weight").type, tok_emb.size(), tok_emb.empty() ? 0.0f : tok_emb[0]);
-            rms_final = read_f32("output_norm.weight");
+            rms_final = read_f32("output_norm.weight"); if (rms_final.empty()) return false;
             rms_att.resize(n_layers); rms_ffn.resize(n_layers); loff.resize(n_layers); hlayers.resize(n_layers);
             spuTensors = 0; hostTensors = 0;
             uint32_t dimStride = (qmode == SpuMatmulPool::QuantMode::Q4) ? SpuMatmulPool::q4_row_stride(dim)
@@ -670,7 +670,7 @@ UnifiedTokenizer tok;
                     ++spuTensors;
                 } else {
                     spuOff = UINT32_MAX;
-                    hostBuf = read_f32(tname);
+                    hostBuf = read_f32(tname); if (hostBuf.empty()) return false;
                     ++hostTensors;
                 }
             };
@@ -690,7 +690,7 @@ UnifiedTokenizer tok;
                         ((bigWBytes.size() + size_t(vocab_size) * dimStride) <= (68u * 1024u * 1024u));
             const auto& outInfo = tmap.count("output.weight") ? tmap.at("output.weight") : tmap.at("token_embd.weight");
             if (wclsOnSpu) wclsOff = SpuMatmulPool::repack_gguf_tensor(f, dataStart, outInfo, bigWBytes, qmode);
-            else if (tmap.count("output.weight")) wcls_host = read_f32("output.weight");
+            else if (tmap.count("output.weight")) { wcls_host = read_f32("output.weight"); if (wcls_host.empty()) return false; }
             else wcls_host = tok_emb;
             return true;
         }
@@ -700,7 +700,7 @@ UnifiedTokenizer tok;
         dim = hdr[0]; hidden_dim = hdr[1]; n_layers = hdr[2]; n_heads = hdr[3]; n_kv_heads = hdr[4];
         bool shared = hdr[5] > 0; vocab_size = std::abs(hdr[5]); seq_len = hdr[6]; bos_id = -1; eos_id = 1;
         if (dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 ||
-            n_heads <= 0 || n_kv_heads <= 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 ||
+            n_heads <= 0 || n_kv_heads <= 0 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 ||
             seq_len <= 0 || seq_len > 32768) return false;
         int kv_dim = (dim * n_kv_heads) / n_heads, head_size = dim / n_heads;
         if (kv_dim <= 0 || head_size <= 0) return false;
@@ -822,7 +822,7 @@ int main(int argc, char** argv) {
 	if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id));
 	std::printf("[REQ] prompt=\"%s\" (toks=%zu)\n", promptStr.c_str(), prompt.size());
        	int steps = std::min(mdl.seq_len, int(prompt.size()) + maxTokens);
-        int token = prompt[0], pos = 0, kv_mul = mdl.n_heads / mdl.n_kv_heads;
+        int token = prompt[0], pos = 0, kv_mul = (mdl.n_kv_heads > 0) ? (mdl.n_heads / mdl.n_kv_heads) : 0; if (kv_mul <= 0) return {};
         std::string out;
 
         while (pos < steps) {
