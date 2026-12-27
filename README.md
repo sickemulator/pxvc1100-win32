@@ -133,3 +133,11 @@ This project builds on open-source reverse engineering, compilers, and LLM runti
 * **Upstream Models:**
   * `roneneldan/TinyStories` (`TinyStories-15M` and `TinyStories-110M`)
   * `HuggingFaceTB/SmolLM-135M` and `HuggingFaceTB/SmolLM2-135M-Instruct` / `SmolLM2-360M-Instruct`
+
+## Verified Resilience & Fallback Behavior
+
+| Test Case | Trigger / Condition | Expected Behavior | Verified Result |
+| :--- | :--- | :--- | :---: |
+| **XDR Allocation Overflow (`> 94 MB`)** | `SmolLM2-360M-Instruct` (`~235 MB`) with `--device SpursEngine0 -ngl 99` | `ggml_backend_spurs_alloc_buffer` rejects overflow cleanly; remaining layers spill to CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
+| **Accelerator Unavailable** | `SPURS_ELF_PATH` set to missing firmware with `-ngl 99` | `spurs_reg_dev_count()` returns `0` with zero crash; `llama-server.exe` runs on CPU | **Pass** (`2 + 2 is 4.`) |
+| **Hybrid SPU + CPU Fallback** | `SmolLM2-360M-Instruct` with `--device SpursEngine0 -ngl 10` | Top 10 layers run on `SpursEngine0`; remaining 22 layers + KV execute on host CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
