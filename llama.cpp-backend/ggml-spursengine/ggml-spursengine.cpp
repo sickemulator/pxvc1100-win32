@@ -117,7 +117,7 @@ static bool spurs_buft_is_host(ggml_backend_buffer_type_t) { return false; }
 
 static size_t spurs_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor* tensor) {
     uint32_t cols = uint32_t(tensor->ne[0]), rows = uint32_t(ggml_nrows(tensor));
-    if (spurs_is_supported_weight(tensor->type, cols, rows)) {
+    if (tensor->op == GGML_OP_NONE && spurs_is_supported_weight(tensor->type, cols, rows)) {
         return size_t(rows) * spurs_q4_stride(cols);
     }
     return ggml_nbytes(tensor);
@@ -157,6 +157,95 @@ ggml_backend_buffer_type g_spursBuft = {
     &g_spursDev, nullptr,
 };
 
+static void spurs_exec_rms_norm_f32(const ggml_tensor* src0, const ggml_tensor* weight, ggml_tensor* dst, float eps) {
+    const int64_t ne0 = src0->ne[0];
+    const int64_t nrows = ggml_nrows(src0);
+    const float* wp = weight ? static_cast<const float*>(weight->data) : nullptr;
+    for (int64_t row = 0; row < nrows; ++row) {
+        int64_t i3 = row / (src0->ne[1] * src0->ne[2]);
+        int64_t rem = row - i3 * (src0->ne[1] * src0->ne[2]);
+        int64_t i2 = rem / src0->ne[1];
+        int64_t i1 = rem - i2 * src0->ne[1];
+        const float* sp = reinterpret_cast<const float*>(
+            static_cast<const uint8_t*>(src0->data) + i1 * src0->nb[1] + i2 * src0->nb[2] + i3 * src0->nb[3]);
+        float* dp = reinterpret_cast<float*>(
+            static_cast<uint8_t*>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
+        double ss = 0.0;
+        for (int64_t j = 0; j < ne0; ++j) ss += double(sp[j]) * double(sp[j]);
+        float scale = 1.0f / std::sqrt(float(ss / double(ne0)) + eps);
+        if (wp) {
+            for (int64_t j = 0; j < ne0; ++j) dp[j] = sp[j] * scale * wp[j];
+        } else {
+            for (int64_t j = 0; j < ne0; ++j) dp[j] = sp[j] * scale;
+        }
+    }
+}
+
+static void spurs_exec_mul_f32(const ggml_tensor* s0, const ggml_tensor* s1, ggml_tensor* dst) {
+    const int64_t ne0 = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    const bool bcast1 = (s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1);
+    for (int64_t row = 0; row < nrows; ++row) {
+        int64_t i3 = row / (dst->ne[1] * dst->ne[2]);
+        int64_t rem = row - i3 * (dst->ne[1] * dst->ne[2]);
+        int64_t i2 = rem / dst->ne[1];
+        int64_t i1 = rem - i2 * dst->ne[1];
+        const float* p0 = reinterpret_cast<const float*>(
+            static_cast<const uint8_t*>(s0->data) + i1 * s0->nb[1] + i2 * s0->nb[2] + i3 * s0->nb[3]);
+        const float* p1 = bcast1 ? static_cast<const float*>(s1->data) : reinterpret_cast<const float*>(
+            static_cast<const uint8_t*>(s1->data) + i1 * s1->nb[1] + i2 * s1->nb[2] + i3 * s1->nb[3]);
+        float* dp = reinterpret_cast<float*>(
+            static_cast<uint8_t*>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
+        for (int64_t j = 0; j < ne0; ++j) dp[j] = p0[j] * p1[j];
+    }
+}
+
+static void spurs_exec_rope_f32(ggml_tensor* dst) {
+    const ggml_tensor* src0 = dst->src[0];
+    const ggml_tensor* src1 = dst->src[1];
+    const ggml_tensor* src2 = dst->src[2];
+    const int32_t* iparams  = static_cast<const int32_t*>(dst->op_params);
+    const int n_dims        = iparams[1];
+    const int mode          = iparams[2];
+    float freq_base = 10000.0f, freq_scale = 1.0f, attn_factor = 1.0f;
+    std::memcpy(&freq_base,   iparams + 5, sizeof(float));
+    std::memcpy(&freq_scale,  iparams + 6, sizeof(float));
+    std::memcpy(&attn_factor, iparams + 8, sizeof(float));
+
+    const int64_t ne0 = src0->ne[0], ne1 = src0->ne[1], ne2 = src0->ne[2], ne3 = src0->ne[3];
+    const int32_t* pos = static_cast<const int32_t*>(src1->data);
+    const float* freq_factors = src2 ? static_cast<const float*>(src2->data) : nullptr;
+    const float theta_scale = std::pow(freq_base, -2.0f / float(n_dims));
+    const bool is_neox = (mode & GGML_ROPE_TYPE_NEOX) != 0;
+    const int64_t half = n_dims / 2;
+
+    for (int64_t i3 = 0; i3 < ne3; ++i3) {
+        for (int64_t i2 = 0; i2 < ne2; ++i2) {
+            const float p = float(pos[i2]);
+            for (int64_t i1 = 0; i1 < ne1; ++i1) {
+                const float* sp = reinterpret_cast<const float*>(
+                    static_cast<const uint8_t*>(src0->data) + i1 * src0->nb[1] + i2 * src0->nb[2] + i3 * src0->nb[3]);
+                float* dp = reinterpret_cast<float*>(
+                    static_cast<uint8_t*>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
+                float theta_base = p;
+                for (int64_t k = 0; k < half; ++k) {
+                    const float ff = freq_factors ? freq_factors[k] : 1.0f;
+                    const float angle = (theta_base / ff) * freq_scale;
+                    const float c = std::cos(angle) * attn_factor;
+                    const float s = std::sin(angle) * attn_factor;
+                    const int64_t idx0 = is_neox ? k : (2 * k);
+                    const int64_t idx1 = is_neox ? (k + half) : (2 * k + 1);
+                    const float x0 = sp[idx0];
+                    const float x1 = sp[idx1];
+                    dp[idx0] = x0 * c - x1 * s;
+                    dp[idx1] = x0 * s + x1 * c;
+                    theta_base *= theta_scale;
+                }
+                for (int64_t d = n_dims; d < ne0; ++d) dp[d] = sp[d];
+            }
+        }
+    }
+}
 static const char* spurs_backend_get_name(ggml_backend_t) { return "SpursEngine"; }
 static void spurs_backend_free(ggml_backend_t backend) { delete backend; }
 
@@ -165,6 +254,34 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
     int i = 0;
     while (i < cgraph->n_nodes) {
         ggml_tensor* node = cgraph->nodes[i];
+        if (node->op == GGML_OP_RMS_NORM) {
+            float eps = 1e-5f;
+            std::memcpy(&eps, node->op_params, sizeof(float));
+            if ((i + 1) < cgraph->n_nodes) {
+                ggml_tensor* nxt = cgraph->nodes[i + 1];
+                if (nxt->op == GGML_OP_MUL && (nxt->src[0] == node || nxt->src[1] == node)) {
+                    const ggml_tensor* w = (nxt->src[0] == node) ? nxt->src[1] : nxt->src[0];
+                    if (w && w->ne[0] == node->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1) {
+                        spurs_exec_rms_norm_f32(node->src[0], w, nxt, eps);
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            spurs_exec_rms_norm_f32(node->src[0], nullptr, node, eps);
+            ++i;
+            continue;
+        }
+        if (node->op == GGML_OP_MUL) {
+            spurs_exec_mul_f32(node->src[0], node->src[1], node);
+            ++i;
+            continue;
+        }
+        if (node->op == GGML_OP_ROPE) {
+            spurs_exec_rope_f32(node);
+            ++i;
+            continue;
+        }
         if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU) {
             const ggml_tensor* g_t = node->src[0];
             const ggml_tensor* u_t = node->src[1];
@@ -273,6 +390,31 @@ static ggml_backend_t spurs_dev_init_backend(ggml_backend_dev_t dev, const char*
 static ggml_backend_buffer_type_t spurs_dev_get_buft(ggml_backend_dev_t) { return &g_spursBuft; }
 static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
     if (op->op == GGML_OP_NONE) { return true; }
+    if (op->op == GGML_OP_RMS_NORM) {
+        const ggml_tensor* s0 = op->src[0];
+        return s0 && op->type == GGML_TYPE_F32 && s0->type == GGML_TYPE_F32 &&
+               ggml_is_contiguous(s0) && ggml_is_contiguous(op) &&
+               s0->ne[2] == 1 && s0->ne[3] == 1 && s0->ne[0] <= 2048;
+    }
+    if (false && op->op == GGML_OP_MUL) {
+        const ggml_tensor* s0 = op->src[0];
+        const ggml_tensor* s1 = op->src[1];
+        if (!s0 || !s1 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
+        if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(s1) || !ggml_is_contiguous(op)) return false;
+        if (s0->ne[2] != 1 || s0->ne[3] != 1 || s0->ne[0] > 2048) return false;
+        return ggml_are_same_shape(s0, op) && (s1->ne[0] == s0->ne[0] && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1);
+    }
+    if (false && op->op == GGML_OP_ROPE) {
+        const ggml_tensor* s0 = op->src[0];
+        const ggml_tensor* s1 = op->src[1];
+        if (!s0 || !s1 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_I32) return false;
+        if (s0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
+        const int32_t* ip = static_cast<const int32_t*>(op->op_params);
+        const int mode = ip[2];
+        float ext_factor = 0.0f;
+        std::memcpy(&ext_factor, ip + 7, sizeof(float));
+        return ext_factor == 0.0f && (mode == 0 || mode == GGML_ROPE_TYPE_NEOX);
+    }
     if (op->op == GGML_OP_GLU) {
         if (ggml_get_glu_op(op) != GGML_GLU_OP_SWIGLU) return false;
         const ggml_tensor* s0 = op->src[0];
