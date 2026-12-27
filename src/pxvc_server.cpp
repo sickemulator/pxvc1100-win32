@@ -591,7 +591,7 @@ UnifiedTokenizer tok;
             auto r_u64 = [&]() { uint64_t v = 0; f.read(reinterpret_cast<char*>(&v), 8); return v; };
             auto r_f32 = [&]() { float v = 0; f.read(reinterpret_cast<char*>(&v), 4); return v; };
             auto r_str = [&]() {
-                uint64_t l = r_u64(); std::string s(size_t(l), '\0');
+                uint64_t l = r_u64(); if (!f || l > (16ULL * 1024ULL * 1024ULL)) return std::string{}; std::string s(size_t(l), '\0');
                 if (l > 0) f.read(&s[0], std::streamsize(l)); return s;
             };
             std::function<void(uint32_t)> skip = [&](uint32_t t) {
@@ -604,7 +604,7 @@ UnifiedTokenizer tok;
             };
 
             r_u32(); r_u32();
-            uint64_t tensorCount = r_u64(), kvCount = r_u64();
+            uint64_t tensorCount = r_u64(), kvCount = r_u64(); if (!f || tensorCount == 0 || tensorCount > 100000ULL || kvCount > 100000ULL) return false;
             uint32_t align = 32;
             for (uint64_t i = 0; i < kvCount; ++i) {
                 std::string k = r_str(); uint32_t vt = r_u32();
@@ -632,18 +632,18 @@ UnifiedTokenizer tok;
                     for (uint64_t j = 0; j < c; ++j) tok.scores[j] = r_f32();
                 } else skip(vt);
             }
-            if (n_kv_heads == 0) n_kv_heads = n_heads;
+            if (n_kv_heads == 0) n_kv_heads = n_heads; if (!f || align == 0 || (align & (align - 1u)) != 0u || align > 4096u || dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 || n_heads <= 0 || n_kv_heads <= 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 || seq_len <= 0) return false;
             tok.isGguf = true; tok.build_index();
 
             std::unordered_map<std::string, GgufTensorInfo> tmap;
             for (uint64_t i = 0; i < tensorCount; ++i) {
-                GgufTensorInfo info{}; info.name = r_str(); uint32_t nd = r_u32(); info.dims.resize(nd);
+                GgufTensorInfo info{}; info.name = r_str(); uint32_t nd = r_u32(); if (!f || nd == 0 || nd > 8u) return false; info.dims.resize(nd);
                 for (uint32_t d = 0; d < nd; ++d) info.dims[d] = r_u64();
                 info.type = r_u32(); info.offset = r_u64(); tmap[info.name] = info;
             }
             uint64_t dataStart = (uint64_t(f.tellg()) + align - 1) & ~uint64_t(align - 1);
             auto read_f32 = [&](const std::string& name) {
-                const auto& info = tmap.at(name); uint64_t cnt = 1; for (uint64_t d : info.dims) cnt *= d;
+                if (!tmap.count(name)) return std::vector<float>{}; const auto& info = tmap.at(name); uint64_t cnt = 1; for (uint64_t d : info.dims) { if (d == 0 || cnt > (512ULL * 1024ULL * 1024ULL) / d) return std::vector<float>{}; cnt *= d; }
                 std::vector<float> out(static_cast<size_t>(cnt));
                 f.seekg(std::streamoff(dataStart + info.offset), std::ios::beg);
                 dequant_gguf_stream(info.type, f, out.data(), static_cast<size_t>(cnt), fp16_to_fp32);
@@ -695,23 +695,41 @@ UnifiedTokenizer tok;
             return true;
         }
 
-        int hdr[7]{}; f.read(reinterpret_cast<char*>(hdr), 28);
+        int hdr[7]{};
+        if (!f.read(reinterpret_cast<char*>(hdr), 28)) return false;
         dim = hdr[0]; hidden_dim = hdr[1]; n_layers = hdr[2]; n_heads = hdr[3]; n_kv_heads = hdr[4];
         bool shared = hdr[5] > 0; vocab_size = std::abs(hdr[5]); seq_len = hdr[6]; bos_id = -1; eos_id = 1;
+        if (dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 ||
+            n_heads <= 0 || n_kv_heads <= 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 ||
+            seq_len <= 0 || seq_len > 32768) return false;
         int kv_dim = (dim * n_kv_heads) / n_heads, head_size = dim / n_heads;
-        tok_emb.resize(size_t(vocab_size) * dim); f.read(reinterpret_cast<char*>(tok_emb.data()), tok_emb.size() * 4);
-        rms_att.resize(n_layers); rms_ffn.resize(n_layers); loff.resize(n_layers);
-        for (int l = 0; l < n_layers; ++l) { rms_att[l].resize(dim); f.read(reinterpret_cast<char*>(rms_att[l].data()), dim * 4); }
-        std::vector<float> tWq(n_layers * dim * dim), tWk(n_layers * dim * kv_dim), tWv(n_layers * dim * kv_dim), tWo(n_layers * dim * dim);
-        f.read(reinterpret_cast<char*>(tWq.data()), tWq.size() * 4); f.read(reinterpret_cast<char*>(tWk.data()), tWk.size() * 4);
-        f.read(reinterpret_cast<char*>(tWv.data()), tWv.size() * 4); f.read(reinterpret_cast<char*>(tWo.data()), tWo.size() * 4);
-        for (int l = 0; l < n_layers; ++l) { rms_ffn[l].resize(dim); f.read(reinterpret_cast<char*>(rms_ffn[l].data()), dim * 4); }
-        std::vector<float> tW1(n_layers * hidden_dim * dim), tW2(n_layers * dim * hidden_dim), tW3(n_layers * hidden_dim * dim);
-        f.read(reinterpret_cast<char*>(tW1.data()), tW1.size() * 4); f.read(reinterpret_cast<char*>(tW2.data()), tW2.size() * 4);
-        f.read(reinterpret_cast<char*>(tW3.data()), tW3.size() * 4);
-        rms_final.resize(dim); f.read(reinterpret_cast<char*>(rms_final.data()), dim * 4);
-        f.seekg(size_t(seq_len) * head_size * 4, std::ios::cur);
-        std::vector<float> tWcls; if (!shared) { tWcls.resize(size_t(vocab_size) * dim); f.read(reinterpret_cast<char*>(tWcls.data()), tWcls.size() * 4); }
+        if (kv_dim <= 0 || head_size <= 0) return false;
+        tok_emb.resize(size_t(vocab_size) * size_t(dim));
+        if (!f.read(reinterpret_cast<char*>(tok_emb.data()), std::streamsize(tok_emb.size() * 4))) return false;
+        rms_att.resize(n_layers); rms_ffn.resize(n_layers); loff.resize(n_layers); hlayers.resize(n_layers);
+        for (int l = 0; l < n_layers; ++l) {
+            rms_att[l].resize(size_t(dim));
+            if (!f.read(reinterpret_cast<char*>(rms_att[l].data()), std::streamsize(size_t(dim) * 4))) return false;
+        }
+        std::vector<float> tWq(size_t(n_layers) * size_t(dim) * size_t(dim)), tWk(size_t(n_layers) * size_t(dim) * size_t(kv_dim));
+        std::vector<float> tWv(size_t(n_layers) * size_t(dim) * size_t(kv_dim)), tWo(size_t(n_layers) * size_t(dim) * size_t(dim));
+        if (!f.read(reinterpret_cast<char*>(tWq.data()), std::streamsize(tWq.size() * 4)) ||
+            !f.read(reinterpret_cast<char*>(tWk.data()), std::streamsize(tWk.size() * 4)) ||
+            !f.read(reinterpret_cast<char*>(tWv.data()), std::streamsize(tWv.size() * 4)) ||
+            !f.read(reinterpret_cast<char*>(tWo.data()), std::streamsize(tWo.size() * 4))) return false;
+        for (int l = 0; l < n_layers; ++l) {
+            rms_ffn[l].resize(size_t(dim));
+            if (!f.read(reinterpret_cast<char*>(rms_ffn[l].data()), std::streamsize(size_t(dim) * 4))) return false;
+        }
+        std::vector<float> tW1(size_t(n_layers) * size_t(hidden_dim) * size_t(dim)), tW2(size_t(n_layers) * size_t(dim) * size_t(hidden_dim)), tW3(size_t(n_layers) * size_t(hidden_dim) * size_t(dim));
+        if (!f.read(reinterpret_cast<char*>(tW1.data()), std::streamsize(tW1.size() * 4)) ||
+            !f.read(reinterpret_cast<char*>(tW2.data()), std::streamsize(tW2.size() * 4)) ||
+            !f.read(reinterpret_cast<char*>(tW3.data()), std::streamsize(tW3.size() * 4))) return false;
+        rms_final.resize(size_t(dim));
+        if (!f.read(reinterpret_cast<char*>(rms_final.data()), std::streamsize(size_t(dim) * 4))) return false;
+        f.seekg(std::streamoff(size_t(seq_len) * size_t(head_size) * 4), std::ios::cur);
+        std::vector<float> tWcls;
+        if (!shared) { tWcls.resize(size_t(vocab_size) * size_t(dim)); if (!f.read(reinterpret_cast<char*>(tWcls.data()), std::streamsize(tWcls.size() * 4))) return false; }
 
         for (int l = 0; l < n_layers; ++l) {
             loff[l].wq = SpuMatmulPool::pack_f32_matrix(bigWBytes, tWq.data() + size_t(l) * dim * dim, dim, dim, qmode);
@@ -811,8 +829,8 @@ int main(int argc, char** argv) {
             std::memcpy(x.data(), mdl.tok_emb.data() + size_t(token) * mdl.dim, mdl.dim * 4);
             for (int l = 0; l < mdl.n_layers; ++l) {
                 rmsnorm(xb.data(), x.data(), mdl.rms_att[l].data(), mdl.dim, mdl.rms_eps);
-                if (mdl.loff[l].wq != UINT32_MAX && mdl.loff[l].wk != UINT32_MAX && mdl.loff[l].wv != UINT32_MAX) { pool.matmul_qkv(q.data(), mdl.loff[l].wq, k_vec.data(), mdl.loff[l].wk, v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, mdl.dim, kv_dim); } else if (mdl.loff[l].wq != UINT32_MAX) { pool.matmul(q.data(), mdl.loff[l].wq, xb.data(), mdl.dim, mdl.dim); pool.matmul(k_vec.data(), mdl.loff[l].wk, xb.data(), mdl.dim, kv_dim); pool.matmul(v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, kv_dim); }
-                else { host_matmul_f32_omp(q.data(), mdl.hlayers[l].wq.data(), xb.data(), mdl.dim, mdl.dim); host_matmul_f32_omp(k_vec.data(), mdl.hlayers[l].wk.data(), xb.data(), mdl.dim, kv_dim); host_matmul_f32_omp(v_vec.data(), mdl.hlayers[l].wv.data(), xb.data(), mdl.dim, kv_dim); }
+                if (mdl.loff[l].wq != UINT32_MAX && mdl.loff[l].wk != UINT32_MAX && mdl.loff[l].wv != UINT32_MAX) { pool.matmul_qkv(q.data(), mdl.loff[l].wq, k_vec.data(), mdl.loff[l].wk, v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, mdl.dim, kv_dim); } else { if (mdl.loff[l].wq != UINT32_MAX) pool.matmul(q.data(), mdl.loff[l].wq, xb.data(), mdl.dim, mdl.dim); else if (!mdl.hlayers[l].wq.empty()) host_matmul_f32_omp(q.data(), mdl.hlayers[l].wq.data(), xb.data(), mdl.dim, mdl.dim); if (mdl.loff[l].wk != UINT32_MAX) pool.matmul(k_vec.data(), mdl.loff[l].wk, xb.data(), mdl.dim, kv_dim); else if (!mdl.hlayers[l].wk.empty()) host_matmul_f32_omp(k_vec.data(), mdl.hlayers[l].wk.data(), xb.data(), mdl.dim, kv_dim); if (mdl.loff[l].wv != UINT32_MAX) pool.matmul(v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, kv_dim); else if (!mdl.hlayers[l].wv.empty()) host_matmul_f32_omp(v_vec.data(), mdl.hlayers[l].wv.data(), xb.data(), mdl.dim, kv_dim); }
+                if (false) {}
                 for (int i = 0; i < mdl.dim; i += 2) {
                     int hd = i % head_size;
                     float val = float(pos) / std::pow(mdl.rope_freq_base, float(hd) / float(head_size));
@@ -840,8 +858,8 @@ int main(int argc, char** argv) {
                 if (mdl.loff[l].wo != UINT32_MAX) pool.matmul(xb2.data(), mdl.loff[l].wo, xb.data(), mdl.dim, mdl.dim); else host_matmul_f32_omp(xb2.data(), mdl.hlayers[l].wo.data(), xb.data(), mdl.dim, mdl.dim);
                 for (int i = 0; i < mdl.dim; ++i) x[i] += xb2[i];
                 rmsnorm(xb.data(), x.data(), mdl.rms_ffn[l].data(), mdl.dim, mdl.rms_eps);
-                if (mdl.loff[l].w1 != UINT32_MAX && mdl.loff[l].w3 != UINT32_MAX) { pool.matmul_pair(hb.data(), mdl.loff[l].w1, hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; pool.matmul(xb.data(), mdl.loff[l].w2, hb.data(), mdl.hidden_dim, mdl.dim); } else if (mdl.loff[l].w1 != UINT32_MAX) { pool.matmul(hb.data(), mdl.loff[l].w1, xb.data(), mdl.dim, mdl.hidden_dim); pool.matmul(hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; pool.matmul(xb.data(), mdl.loff[l].w2, hb.data(), mdl.hidden_dim, mdl.dim); }
-                else { host_matmul_f32_omp(hb.data(), mdl.hlayers[l].w1.data(), xb.data(), mdl.dim, mdl.hidden_dim); host_matmul_f32_omp(hb2.data(), mdl.hlayers[l].w3.data(), xb.data(), mdl.dim, mdl.hidden_dim); for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; host_matmul_f32_omp(xb.data(), mdl.hlayers[l].w2.data(), hb.data(), mdl.hidden_dim, mdl.dim); }
+                if (mdl.loff[l].w1 != UINT32_MAX && mdl.loff[l].w3 != UINT32_MAX) { pool.matmul_pair(hb.data(), mdl.loff[l].w1, hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); } else { if (mdl.loff[l].w1 != UINT32_MAX) pool.matmul(hb.data(), mdl.loff[l].w1, xb.data(), mdl.dim, mdl.hidden_dim); else if (!mdl.hlayers[l].w1.empty()) host_matmul_f32_omp(hb.data(), mdl.hlayers[l].w1.data(), xb.data(), mdl.dim, mdl.hidden_dim); if (mdl.loff[l].w3 != UINT32_MAX) pool.matmul(hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); else if (!mdl.hlayers[l].w3.empty()) host_matmul_f32_omp(hb2.data(), mdl.hlayers[l].w3.data(), xb.data(), mdl.dim, mdl.hidden_dim); } for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; if (mdl.loff[l].w2 != UINT32_MAX) pool.matmul(xb.data(), mdl.loff[l].w2, hb.data(), mdl.hidden_dim, mdl.dim); else if (!mdl.hlayers[l].w2.empty()) host_matmul_f32_omp(xb.data(), mdl.hlayers[l].w2.data(), hb.data(), mdl.hidden_dim, mdl.dim);
+                if (false) {}
                 for (int i = 0; i < mdl.dim; ++i) x[i] += xb[i];
             }
             rmsnorm(x.data(), x.data(), mdl.rms_final.data(), mdl.dim, mdl.rms_eps);
