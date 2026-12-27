@@ -388,8 +388,8 @@ int main(vector unsigned int arg)
 #endif
             if (spe_id >= 4u || dim == 0u || dim > 2048u || (dim & 31u) != 0u ||
                 hidden_dim == 0u || hidden_dim > 2048u || (hidden_dim & 31u) != 0u ||
-                dim_stride == 0u || dim_stride > max_s4 || dim_stride < ((dim >> 5) * 16u) || (dim_stride & 15u) != 0u ||
-                hid_stride == 0u || hid_stride > max_s4 || hid_stride < ((hidden_dim >> 5) * 16u) || (hid_stride & 15u) != 0u) {
+                dim_stride == 0u || dim_stride > max_s4 || dim_stride < ((((dim >> 5) * 4u + 15u) & ~15u) + ((dim >> 5) * 16u)) || (dim_stride & 15u) != 0u ||
+                hid_stride == 0u || hid_stride > max_s4 || hid_stride < ((((hidden_dim >> 5) * 4u + 15u) & ~15u) + ((hidden_dim >> 5) * 16u)) || (hid_stride & 15u) != 0u) {
                 stat[2] = 0xBAD00001u;
                 stat[0] = last_seq;
                 mfc_put(stat, stat_ea, 128, 0, 0, 0);
@@ -480,7 +480,7 @@ int main(vector unsigned int arg)
 
                         if (M == 0u || M > 8u || n == 0u || n > 2048u || (n & 31u) != 0u ||
                 row_count > 2048u || (M * row_count) > 16384u ||
-                (row_count > 0u && (row_stride == 0u || row_stride > CHUNK_BYTES || row_stride < ((n >> 5) * 16u) || (row_stride & 15u) != 0u))) {
+                (row_count > 0u && (row_stride == 0u || row_stride > CHUNK_BYTES || row_stride < ((((n >> 5) * 4u + 15u) & ~15u) + ((n >> 5) * 16u)) || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xBAD00006u;
                 stat[0] = last_seq;
                 mfc_put(stat, stat_ea, 128, 0, 0, 0);
@@ -550,8 +550,8 @@ int main(vector unsigned int arg)
             if (spe_id > 3u || dim == 0u || dim > 2048u || (dim & 31u) != 0u ||
                 hidden_dim == 0u || hidden_dim > 2048u || (hidden_dim & 31u) != 0u ||
                 (next_rows & 3u) != 0u || (next_rows >> 2) > 16384u ||
-                dim_stride == 0u || dim_stride > max_s5 || dim_stride < ((dim >> 5) * 16u) || (dim_stride & 15u) != 0u ||
-                ((mode & 1u) != 0u && (hid_stride == 0u || hid_stride > max_s5 || hid_stride < ((hidden_dim >> 5) * 16u) || (hid_stride & 15u) != 0u))) {
+                dim_stride == 0u || dim_stride > max_s5 || dim_stride < ((((dim >> 5) * 4u + 15u) & ~15u) + ((dim >> 5) * 16u)) || (dim_stride & 15u) != 0u ||
+                ((mode & 1u) != 0u && (hid_stride == 0u || hid_stride > max_s5 || hid_stride < ((((hidden_dim >> 5) * 4u + 15u) & ~15u) + ((hidden_dim >> 5) * 16u)) || (hid_stride & 15u) != 0u))) {
                 stat[2] = 0xBAD00005u;
                 stat[0] = last_seq;
                 mfc_put(stat, stat_ea, 128, 0, 0, 0);
@@ -654,8 +654,8 @@ int main(vector unsigned int arg)
             if (spe_id >= 4u || dim == 0u || dim > max_x || (dim & 31u) != 0u ||
                 hidden_dim == 0u || hidden_dim > max_x || (hidden_dim & 31u) != 0u ||
                 h_per_spe > max_y || (dim >> 2) > max_y ||
-                w13_stride == 0u || w13_stride > max_stride || w13_stride < ((dim >> 5) * 16u) || (w13_stride & 15u) != 0u ||
-                w2_stride == 0u  || w2_stride > max_stride  || w2_stride < ((hidden_dim >> 5) * 16u) || (w2_stride & 15u) != 0u) {
+                w13_stride == 0u || w13_stride > max_stride || w13_stride < ((((dim >> 5) * 4u + 15u) & ~15u) + ((dim >> 5) * 16u)) || (w13_stride & 15u) != 0u ||
+                w2_stride == 0u  || w2_stride > max_stride  || w2_stride < ((((hidden_dim >> 5) * 4u + 15u) & ~15u) + ((hidden_dim >> 5) * 16u)) || (w2_stride & 15u) != 0u) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq;
                 mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
                 continue;
@@ -711,7 +711,7 @@ int main(vector unsigned int arg)
             unsigned int row_stride      = ctrl[9];
 
             if (n == 0u || n > max_x || (n & 31u) != 0u || row_count > max_y ||
-                (row_count > 0u && (row_stride == 0u || row_stride > max_stride || row_stride < ((n >> 5) * 16u) || (row_stride & 15u) != 0u))) {
+                (row_count > 0u && (row_stride == 0u || row_stride > max_stride || row_stride < ((((n >> 5) * 4u + 15u) & ~15u) + ((n >> 5) * 16u)) || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq;
                 mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
                 continue;
@@ -743,7 +743,7 @@ int main(vector unsigned int arg)
         unsigned int row_stride = ctrl[8];
 
         if (n == 0u || n > max_x || (n & 31u) != 0u || row_count > max_y ||
-            (row_count > 0u && (row_stride == 0u || row_stride > max_stride || row_stride < ((n >> 5) * 16u) || (row_stride & 15u) != 0u))) {
+            (row_count > 0u && (row_stride == 0u || row_stride > max_stride || row_stride < ((((n >> 5) * 4u + 15u) & ~15u) + ((n >> 5) * 16u)) || (row_stride & 15u) != 0u))) {
             stat[2] = 0xDEAD0002u; stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
             continue;
