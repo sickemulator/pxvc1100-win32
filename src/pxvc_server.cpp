@@ -830,8 +830,64 @@ int main(int argc, char** argv) {
         int token = prompt[0], pos = 0, kv_mul = (mdl.n_kv_heads > 0) ? (mdl.n_heads / mdl.n_kv_heads) : 0; if (kv_mul <= 0) return {};
         std::string out;
 
+        std::vector<float> qkv_f5(mdl.dim + 2 * kv_dim);
         while (pos < steps) {
             std::memcpy(x.data(), mdl.tok_emb.data() + size_t(token) * mdl.dim, mdl.dim * 4);
+            if (canFused5) {
+                const uint32_t qkvRows = uint32_t(mdl.dim + 2 * kv_dim);
+                const uint32_t L = uint32_t(mdl.n_layers), D4 = uint32_t(mdl.dim) * 4u;
+                pool.fused5(SpuMatmulPool::F5_NEXT | SpuMatmulPool::F5_COPYRES, x.data(), 0, 0, 0, 0,
+                            L * D4, mdl.loff[0].wq, qkvRows, uint32_t(mdl.dim), uint32_t(mdl.hidden_dim), qkv_f5.data());
+                for (int l = 0; l < mdl.n_layers; ++l) {
+                    float* q_p = qkv_f5.data(), *k_p = qkv_f5.data() + mdl.dim, *v_p = qkv_f5.data() + mdl.dim + kv_dim;
+                    for (int i = 0; i < mdl.dim; i += 2) {
+                        int hd = i % head_size;
+                        float freq = 1.0f / std::pow(mdl.rope_freq_base, float(hd) / float(head_size));
+                        float fcr = std::cos(float(pos) * freq), fci = std::sin(float(pos) * freq);
+                        float q0 = q_p[i], q1 = q_p[i + 1];
+                        q_p[i] = q0 * fcr - q1 * fci; q_p[i + 1] = q0 * fci + q1 * fcr;
+                        if (i < kv_dim) { float k0 = k_p[i], k1 = k_p[i + 1]; k_p[i] = k0 * fcr - k1 * fci; k_p[i + 1] = k0 * fci + k1 * fcr; }
+                    }
+                    size_t cOff = (size_t(l) * mdl.seq_len + pos) * kv_dim;
+                    std::memcpy(key_cache.data() + cOff, k_p, kv_dim * 4);
+                    std::memcpy(value_cache.data() + cOff, v_p, kv_dim * 4);
+                    for (int h = 0; h < mdl.n_heads; ++h) {
+                        float* qh = q_p + h * head_size, *atth = att.data() + h * mdl.seq_len;
+                        for (int t = 0; t <= pos; ++t) {
+                            const float* kh = key_cache.data() + (size_t(l) * mdl.seq_len + t) * kv_dim + (h / kv_mul) * head_size;
+                            float sc = 0.0f; for (int i = 0; i < head_size; ++i) sc += qh[i] * kh[i];
+                            atth[t] = sc / std::sqrt(float(head_size));
+                        }
+                        softmax(atth, pos + 1);
+                        float* xbh = xb.data() + h * head_size; std::memset(xbh, 0, head_size * 4);
+                        for (int t = 0; t <= pos; ++t) {
+                            const float* vh = value_cache.data() + (size_t(l) * mdl.seq_len + t) * kv_dim + (h / kv_mul) * head_size;
+                            for (int i = 0; i < head_size; ++i) xbh[i] += atth[t] * vh[i];
+                        }
+                    }
+                    const bool last = (l + 1 == mdl.n_layers);
+                    if (last && !mdl.wclsOnSpu) {
+                        pool.fused5(SpuMatmulPool::F5_LAYER, xb.data(), mdl.loff[l].wo, mdl.loff[l].w1, mdl.loff[l].w2,
+                                    uint32_t(l) * D4, 0u, 0u, 0u, uint32_t(mdl.dim), uint32_t(mdl.hidden_dim), nullptr);
+                        uint32_t resBytes = (uint32_t(mdl.dim) * sizeof(float) + 127u) & ~127u;
+                        pool.dev.xfer(pool.xdrRes.mem, 0, pool.dmaY, resBytes, false);
+                        const auto* rsrc = reinterpret_cast<const uint32_t*>(pool.dmaY);
+                        auto* rdst = reinterpret_cast<uint32_t*>(x.data());
+                        for (int i = 0; i < mdl.dim; ++i) rdst[i] = _byteswap_ulong(rsrc[i]);
+                        rmsnorm(x.data(), x.data(), mdl.rms_final.data(), mdl.dim, mdl.rms_eps);
+                        const float* wptr = mdl.wcls_host.empty() ? mdl.tok_emb.data() : mdl.wcls_host.data();
+                        host_matmul_f32_omp(logits.data(), wptr, x.data(), mdl.dim, mdl.vocab_size);
+                    } else {
+                        pool.fused5(SpuMatmulPool::F5_LAYER | SpuMatmulPool::F5_NEXT, xb.data(),
+                                    mdl.loff[l].wo, mdl.loff[l].w1, mdl.loff[l].w2, uint32_t(l) * D4,
+                                    last ? 2u * L * D4 : (L + uint32_t(l) + 1u) * D4,
+                                    last ? mdl.wclsOff : mdl.loff[l + 1].wq,
+                                    last ? uint32_t(mdl.vocab_size) : qkvRows,
+                                    uint32_t(mdl.dim), uint32_t(mdl.hidden_dim),
+                                    last ? logits.data() : qkv_f5.data());
+                    }
+                }
+            } else
             for (int l = 0; l < mdl.n_layers; ++l) {
                 rmsnorm(xb.data(), x.data(), mdl.rms_att[l].data(), mdl.dim, mdl.rms_eps);
                 if (mdl.loff[l].wq != UINT32_MAX && mdl.loff[l].wk != UINT32_MAX && mdl.loff[l].wv != UINT32_MAX) { pool.matmul_qkv(q.data(), mdl.loff[l].wq, k_vec.data(), mdl.loff[l].wk, v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, mdl.dim, kv_dim); } else { if (mdl.loff[l].wq != UINT32_MAX) pool.matmul(q.data(), mdl.loff[l].wq, xb.data(), mdl.dim, mdl.dim); else if (!mdl.hlayers[l].wq.empty()) host_matmul_f32_omp(q.data(), mdl.hlayers[l].wq.data(), xb.data(), mdl.dim, mdl.dim); if (mdl.loff[l].wk != UINT32_MAX) pool.matmul(k_vec.data(), mdl.loff[l].wk, xb.data(), mdl.dim, kv_dim); else if (!mdl.hlayers[l].wk.empty()) host_matmul_f32_omp(k_vec.data(), mdl.hlayers[l].wk.data(), xb.data(), mdl.dim, kv_dim); if (mdl.loff[l].wv != UINT32_MAX) pool.matmul(v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, kv_dim); else if (!mdl.hlayers[l].wv.empty()) host_matmul_f32_omp(v_vec.data(), mdl.hlayers[l].wv.data(), xb.data(), mdl.dim, kv_dim); }
