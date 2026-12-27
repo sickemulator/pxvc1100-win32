@@ -17,6 +17,7 @@ struct TensorMeta { std::string name; std::vector<uint64_t> dims; uint32_t type 
 struct WeightTensor { std::string name; uint32_t type = 0, cols = 0, rows = 0; size_t xdrBytes = 0; std::vector<float> orig, q4; };
 struct SensitivityResult { std::string name; uint32_t type = 0, cols = 0, rows = 0; size_t xdrBytes = 0; double klDiv = 0, logitRmse = 0, klPerMb = 0; int top1Flips = 0; };
 
+static const char* ggml_type_name(uint32_t t) { switch (t) { case 0: return "F32"; case 1: return "F16"; case 2: return "Q4_0"; case 3: return "Q4_1"; case 6: return "Q5_0"; case 7: return "Q5_1"; case 8: return "Q8_0"; case 12: return "Q4_K"; case 13: return "Q5_K"; case 14: return "Q6_K"; default: return "UNK"; } }
 static inline uint32_t q4_row_stride(uint32_t cols) { return (((((cols >> 5) * 4u + 15u) & ~15u) + (cols >> 1) + 127u) & ~127u); }
 static bool dequant_q5k_stream(std::ifstream& f, float* out, size_t count) {
     if ((count & 255u) != 0u) return false;
@@ -34,7 +35,7 @@ static void simulate_q4_repack(const std::vector<float>& src, std::vector<float>
             uint32_t blk = std::min(32u, cols - c0); float amax = 0.0f;
             for (uint32_t k = 0; k < blk; ++k) amax = std::max(amax, std::fabs(srow[c0 + k]));
             float d = amax / 8.0f, invD = (d > 0.0f) ? (1.0f / d) : 0.0f;
-            for (uint32_t k = 0; k < blk; ++k) drow[c0 + k] = float((d > 0.0f) ? std::max(-8, std::min(7, int(std::lround(srow[c0 + k] * invD)))) : 0) * d;
+            for (uint32_t k = 0; k < blk; ++k) drow[c0 + k] = float((d > 0.0f) ? std::max(-8, std::min(7, int(std::lrintf(srow[c0 + k] * invD)))) : 0) * d;
         }
     }
 }
@@ -191,9 +192,9 @@ int main(int argc, char** argv) {
     }
     std::sort(results.begin(), results.end(), [](const SensitivityResult& a, const SensitivityResult& b) { return a.klPerMb > b.klPerMb; });
     std::printf("GGUF Forward-Pass Logit-KL Sensitivity Analysis: %s\nMode: %s | Calibration tokens: %d | Total Q4_0 XDR Footprint: %.2f MB (Budget: %.2f MB)\n\n", path, layerOnly ? "Layer-level" : "Per-tensor", T, double(totalXdrBytes) / (1024.0 * 1024.0), budgetMb);
-    std::printf("%-4s %-34s %6s %11s %11s %11s %6s %9s\n", "Rank", "Target", "Type", "MeanKL", "KL/MB", "LogitRMSE", "Flips", "XDR(MB)");
+    size_t wclsBytes = size_t(vocab_size) * q4_row_stride(uint32_t(dim)); bool wclsOnSpu = (vocab_size <= 16384) && ((totalXdrBytes + wclsBytes) <= (68u * 1024u * 1024u)); if (wclsOnSpu) totalXdrBytes += wclsBytes; std::printf("Effective XDR w/ wcls (%s): %.2f MB\n\n", wclsOnSpu ? "SPE" : "Host", double(totalXdrBytes) / (1024.0 * 1024.0)); std::printf("%-4s %-34s %6s %11s %11s %11s %6s %9s\n", "Rank", "Target", "Type", "MeanKL", "KL/MB", "LogitRMSE", "Flips", "XDR(MB)");
     std::printf("---------------------------------------------------------------------------------------------------------\n");
-    for (int i = 0; i < std::min(topN, int(results.size())); ++i) { const auto& r = results[i]; std::printf("%-4d %-34s %6u %11.6f %11.6f %11.6f %4d/%d %9.2f\n", i + 1, r.name.c_str(), r.type, r.klDiv, r.klPerMb, r.logitRmse, r.top1Flips, T, double(r.xdrBytes) / (1024.0 * 1024.0)); }
+    for (int i = 0; i < std::min(topN, int(results.size())); ++i) { const auto& r = results[i]; std::printf("%-4d %-34s %6s %11.6f %11.6f %11.6f %4d/%d %9.2f\n", i + 1, r.name.c_str(), ggml_type_name(r.type), r.klDiv, r.klPerMb, r.logitRmse, r.top1Flips, T, double(r.xdrBytes) / (1024.0 * 1024.0)); }
     size_t budgetBytes = size_t(budgetMb * 1024.0 * 1024.0);
     if (totalXdrBytes <= budgetBytes) {
         std::printf("\nFITS IN XDR BUDGET: All %d layer tensors (%.2f MB <= %.2f MB) fit on SPEs -> fused5 (cmd 5) eligible!\n",
