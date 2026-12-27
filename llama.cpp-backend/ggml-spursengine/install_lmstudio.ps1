@@ -29,10 +29,10 @@ Start-Sleep -Milliseconds 800
 Write-Host "[2/5] Cloning GPU-enabled LM Studio runtime template ($BaseVersion)..."
 if (Test-Path $targetDir) { Remove-Item $targetDir -Recurse -Force }
 Copy-Item $vkTemplate $targetDir -Recurse
-Remove-Item (Join-Path $targetDir "ggml-vulkan.dll") -Force -ErrorAction SilentlyContinue
+# Keep ggml-vulkan.dll so Vulkan0 + SpursEngine0 coexist for dual-GPU speculative decoding
 
 Write-Host "[3/5] Compiling ggml-spursengine.dll and ggml_llamacpp.dll..."
-& g++ -O2 -march=native -shared -std=c++20 `
+& g++ -O2 -march=native -fopenmp -shared -std=c++20 `
     -static-libgcc -static-libstdc++ "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic" `
     -DGGML_BACKEND_DL -DGGML_BACKEND_BUILD -DGGML_BACKEND_SHARED -DGGML_USE_SPURSENGINE `
     -I"$plugDir" -I"$projInc" -I"$ggmlInc" -I"$ggmlSrc" `
@@ -45,12 +45,13 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to build ggml-spursengine.dll" }
 
 & g++ -O2 -march=native -shared -std=c++20 -Wno-deprecated-declarations `
     -static-libgcc -static-libstdc++ "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic" `
-    -DGGML_BACKEND_SHARED -DGGML_BACKEND_BUILD -DGGML_USE_CPU -DGGML_USE_SPURSENGINE `
+    -DGGML_BACKEND_SHARED -DGGML_BACKEND_BUILD -DGGML_USE_CPU -DGGML_USE_VULKAN -DGGML_USE_SPURSENGINE `
     -I"$plugDir" -I"$ggmlInc" -I"$ggmlSrc" -I"$ggmlSrc\ggml-cpu" `
     "$ggmlSrc\ggml-backend-reg.cpp" `
     "$ggmlSrc\ggml-backend-dl.cpp" `
     "$targetDir\ggml-base.dll" `
     "$targetDir\ggml-cpu.dll" `
+    "$targetDir\ggml-vulkan.dll" `
     "$targetDir\ggml-spursengine.dll" `
     -o "$targetDir\ggml_llamacpp.dll"
 if ($LASTEXITCODE -ne 0) { throw "Failed to build ggml_llamacpp.dll" }
@@ -73,6 +74,7 @@ $artifacts = @{
     files = @(
         @{ relative_path = "ggml-base.dll"; executable = $false },
         @{ relative_path = "ggml-cpu.dll"; executable = $false },
+        @{ relative_path = "ggml-vulkan.dll"; executable = $false },
         @{ relative_path = "ggml-spursengine.dll"; executable = $false },
         @{ relative_path = "ggml_llamacpp.dll"; executable = $false },
         @{ relative_path = "libwinpthread-1.dll"; executable = $false },
