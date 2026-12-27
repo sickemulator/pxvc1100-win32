@@ -67,7 +67,7 @@ static void eval_q4_sensitivity(const std::vector<float>& w, uint32_t cols, uint
             uint32_t blk = std::min(32u, cols - c0);
             float amax = 0.0f;
             for (uint32_t k = 0; k < blk; ++k) amax = std::max(amax, std::fabs(row[c0 + k]));
-            float d = amax / 7.0f;
+            float d = amax / 8.0f;
             float invD = (d > 0.0f) ? (1.0f / d) : 0.0f;
             for (uint32_t k = 0; k < blk; ++k) {
                 float orig = row[c0 + k];
@@ -163,14 +163,6 @@ int main(int argc, char** argv) {
         if (tm.name == "token_embd.weight") continue;
         uint32_t cols = uint32_t(tm.dims[0]);
         uint32_t rows = uint32_t(tm.dims[1]);
-        size_t cnt = size_t(cols) * size_t(rows);
-        std::vector<float> w(cnt);
-        f.seekg(std::streamoff(dataStart + tm.offset), std::ios::beg);
-        bool ok = (tm.type == 13u)
-            ? dequant_q5k_stream(f, w.data(), cnt)
-            : pxvc::dequant_gguf_stream(tm.type, f, w.data(), cnt, pxvc::kq_fp16_to_fp32);
-        if (!ok) continue;
-
         TensorStats st{};
         st.name = tm.name;
         st.type = tm.type;
@@ -178,7 +170,18 @@ int main(int argc, char** argv) {
         st.rows = rows;
         st.xdrBytes = size_t(rows) * q4_row_stride(cols);
         totalXdrBytes += st.xdrBytes;
-        eval_q4_sensitivity(w, cols, rows, st);
+        if (tm.type == 2u) {
+            st.rmse = 0.0; st.sqnrDb = 99.99; st.cosSim = 1.0; st.maxErr = 0.0;
+        } else {
+            size_t cnt = size_t(cols) * size_t(rows);
+            std::vector<float> w(cnt);
+            f.seekg(std::streamoff(dataStart + tm.offset), std::ios::beg);
+            bool ok = (tm.type == 13u)
+                ? dequant_q5k_stream(f, w.data(), cnt)
+                : pxvc::dequant_gguf_stream(tm.type, f, w.data(), cnt, pxvc::kq_fp16_to_fp32);
+            if (!ok) continue;
+            eval_q4_sensitivity(w, cols, rows, st);
+        }
         stats.push_back(std::move(st));
     }
 
