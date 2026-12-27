@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 7; ++k) { const auto& wt = layers[l].w[k]; SensitivityResult sr{}; sr.name = wt.name; sr.type = wt.type; sr.cols = wt.cols; sr.rows = wt.rows; sr.xdrBytes = wt.xdrBytes; if (wt.type != 2u) { run_forward(l, k, candLogits); score_cand(sr); } results.push_back(std::move(sr)); }
         }
     }
-    std::sort(results.begin(), results.end(), [](const SensitivityResult& a, const SensitivityResult& b) { return a.klDiv > b.klDiv; });
+    std::sort(results.begin(), results.end(), [](const SensitivityResult& a, const SensitivityResult& b) { return a.klPerMb > b.klPerMb; });
     std::printf("GGUF Forward-Pass Logit-KL Sensitivity Analysis: %s\nMode: %s | Calibration tokens: %d | Total Q4_0 XDR Footprint: %.2f MB (Budget: %.2f MB)\n\n", path, layerOnly ? "Layer-level" : "Per-tensor", T, double(totalXdrBytes) / (1024.0 * 1024.0), budgetMb);
     std::printf("%-4s %-34s %6s %11s %11s %11s %6s %9s\n", "Rank", "Target", "Type", "MeanKL", "KL/MB", "LogitRMSE", "Flips", "XDR(MB)");
     std::printf("---------------------------------------------------------------------------------------------------------\n");
