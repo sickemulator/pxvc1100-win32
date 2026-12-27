@@ -2,7 +2,7 @@
 
 > **Hardware Video Codec Documentation:** See the [SE1000 Hardware H.264 / MPEG-2 Codec Takeover Protocol](docs/codec_takeover_protocol.html) for verified MeP firmware opcodes (`0x38``0x4F`), XDR `I420` framebuffer layout, and 1+3 SPE streaming pipeline notes.
 
-Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4Ã¯Â¿Â½ Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
+Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4ÃƒÂ¯Ã‚Â¿Ã‚Â½ Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
 
 ---
 
@@ -11,7 +11,7 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 | Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
 
-| **SmolLM2-360M-Instruct** (LM Studio `0.4.32` / `2.90.0`) | GGUF `Q4_K_M` (`-ngl 10`) | **~85.00 MB** | Top 10 layers on `SpursEngine0`, 22 + KV on CPU | **103.38â€“113.26 tok/s** (`426.87 tok/s` prefill) |
+| **SmolLM2-360M-Instruct** (LM Studio `0.4.32` / `2.90.0`) | GGUF `Q4_K_M` (`-ngl 10`) | **~85.00 MB** | Top 10 layers on `SpursEngine0`, 22 + KV on CPU | **103.38Ã¢â‚¬â€œ113.26 tok/s** (`426.87 tok/s` prefill) |
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **68.22 tok/s** (`63 tok in 923.5 ms`) |
 | **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **19.45 tok/s** (`63 tok in 3238.9 ms`) |
 | **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
@@ -27,8 +27,8 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 ## Key Hardware & Architecture Findings
 
 * **Exact Usable XDR DRAM Ceiling (`98.50 MB`):** Probed via `pxvc_xdr_probe.exe` (`dev.alloc_xdr` stepping up to failure). The Toshiba MeP SP3 runtime (`spurs_engine.img`) reserves `29.50 MB` of the 128 MB XDR pool, leaving **98.50 MB (`103,284,736` bytes)** of contiguous XDR DRAM (`ea = 0x10000000`) for weights and buffers (`96 MB` safe weight cap configured in `pxvc_gguf.cpp` and `pxvc_server.cpp`).
-* **Coalesced `[w1[r], w3[r]]` Row-Pair DMA & Fused 4-Step FFN (`cmd = 4`):** Executes `Wo` projection, residual add, `RMSNorm`, single-DMA coalesced `[w1[r], w3[r]]` `W1/W3 + SwiGLU`, and `W2` down-projection in a single 4-SPE dispatch (`1.00Ã¯Â¿Â½1.01` status polls/call on `stories15M`).
-* **Native `Q4_K` & `Q6_K` K-Quant Unpacking + Hybrid SPE/Host Layer Splitting (`include/pxvc_kquants.hpp`):** Automatically unpacks `GGML_TYPE_Q4_K` (`144 B / 256 weights`) and `GGML_TYPE_Q6_K` (`210 B / 256 weights`) tensors on load, keeps up to `96 MB` of transformer layers resident in XDR DRAM (`spuLayers`), and offloads large vocabulary classifiers (`vocab > 16,384`) or overflow layers (`0.5BÃ¯Â¿Â½1B` models) to host OpenMP SIMD.
+* **Coalesced `[w1[r], w3[r]]` Row-Pair DMA & Fused 4-Step FFN (`cmd = 4`):** Executes `Wo` projection, residual add, `RMSNorm`, single-DMA coalesced `[w1[r], w3[r]]` `W1/W3 + SwiGLU`, and `W2` down-projection in a single 4-SPE dispatch (`1.00ÃƒÂ¯Ã‚Â¿Ã‚Â½1.01` status polls/call on `stories15M`).
+* **Native `Q4_K` & `Q6_K` K-Quant Unpacking + Hybrid SPE/Host Layer Splitting (`include/pxvc_kquants.hpp`):** Automatically unpacks `GGML_TYPE_Q4_K` (`144 B / 256 weights`) and `GGML_TYPE_Q6_K` (`210 B / 256 weights`) tensors on load, keeps up to `96 MB` of transformer layers resident in XDR DRAM (`spuLayers`), and offloads large vocabulary classifiers (`vocab > 16,384`) or overflow layers (`0.5BÃƒÂ¯Ã‚Â¿Ã‚Â½1B` models) to host OpenMP SIMD.
 * **PCIe Slot & Power Management Stability:**
   * Installing the PxVC1100 in a **CPU-direct PCIe x1 slot** (rather than behind a chipset PCH PCIe switch) eliminates PCIe 1.1 clock-gating dropouts.
   * Disable **ErP Ready**, **Energy Star Ready**, and **CEC Ready** in BIOS, set Windows **PCI Express -> Link State Power Management** to **Off**, and set `IdleInWorkingState = 0` (`DWORD`) under the device's `Device Parameters\WDF` registry key.
@@ -110,8 +110,8 @@ When `ggml-vulkan.dll` and `ggml-spursengine.dll` are linked together in `ggml_l
 
 | Configuration | Target Device | Draft Device | Generation Speed | Latency / Token | Draft Acceptance | Speedup |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **19.45 tok/s** | 51.41 ms | — | 1.00× |
-| **RX 480 + PxVC1100 (Dual-GPU)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4× Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 31.56 ms | **48.96%** (mean len 3.94) | **1.63× (+62.9%)** |
+| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **19.45 tok/s** | 51.41 ms | â€” | 1.00Ã— |
+| **RX 480 + PxVC1100 (Dual-GPU)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ã— Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 31.56 ms | **48.96%** (mean len 3.94) | **1.63Ã— (+62.9%)** |
 
 ### CLI / Server Invocation
 
@@ -120,3 +120,9 @@ llama-server.exe -m SmolLM2-1.7B-Instruct-Q4_K_M.gguf -md smollm2-135m-instruct-
   --spec-type draft-simple --device Vulkan0 --device-draft SpursEngine0 `
   -ngl 99 -ngld 99 -nkvo --spec-draft-n-max 6 --no-spec-draft-backend-sampling
 ```
+
+## Roadmap (To Be Done)
+
+### 0.5.0 — Universal GGUF Quantization Compatibility
+- [ ] **Add Q2_K & Q3_K_M host-side transcode support** in ggml_backend_spurs_set_tensor_kquant so smaller draft quantizations fit 100% inside the PxVC1100's 94 MB XDR DRAM.
+- [ ] **Universal GGUF Quant Compatibility** via ggml_get_type_traits(type)->to_float row-dequantization fallback at model load time, automatically repacking any GGUF quantization (Q2_K, Q3_K_*, Q5_*, Q8_0, IQ2_*, IQ3_*, IQ4_*) into the Cell SPE's native 4-bit block layout (llama_matmul_q4.elf) with zero SPU firmware changes.
