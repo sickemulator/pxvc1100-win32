@@ -743,7 +743,7 @@ int main(int argc, char** argv) {
         place_weight(p + "ffn_up.weight",      loff[l].w3, hlayers[l].w3);
         place_weight(p + "ffn_down.weight",    loff[l].w2, hlayers[l].w2);
     }    int wclsOv = match_tensor_override(tensors.count("output.weight") ? "output.weight" : "token_embd.weight", overrides);
-    bool wclsOnSpu = (wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (cfg.vocab_size <= 16384)) &&
+    bool wclsOnSpu = ((wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (cfg.vocab_size <= 16384))) &&
                      ((bigWBytes.size() + size_t(cfg.vocab_size) * dimStride) <= (68u * 1024u * 1024u));
     const auto& outInfo = tensors.count("output.weight") ? tensors.at("output.weight") : tensors.at("token_embd.weight");
     uint32_t wclsOff = wclsOnSpu ? SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, outInfo, bigWBytes, qmode) : 0u;
