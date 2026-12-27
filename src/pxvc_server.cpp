@@ -928,6 +928,7 @@ int main(int argc, char** argv) {
                 if (false) {}
                 for (int i = 0; i < mdl.dim; ++i) x[i] += xb[i];
             }
+            if (!canFused5) {
             rmsnorm(x.data(), x.data(), mdl.rms_final.data(), mdl.dim, mdl.rms_eps);
             if (mdl.wclsOnSpu) pool.matmul(logits.data(), mdl.wclsOff, x.data(), mdl.dim, mdl.vocab_size);
             else {
@@ -942,6 +943,7 @@ int main(int argc, char** argv) {
                     for (int c = 0; c < dim; ++c) s += row[c] * xptr[c];
                     logits[v] = s;
                 }
+            }
             }
             int next = (pos + 1 < int(prompt.size())) ? prompt[pos + 1] : 0;
             if (pos + 1 >= int(prompt.size())) {
