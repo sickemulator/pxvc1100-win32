@@ -10,6 +10,8 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 
 | Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
+| **SmolLM2-135M-Instruct** (0.2.0-wip OpenMP + Fused SwiGLU) | GGUF Q4_0 (-ngl 99 -nkvo) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **348.61 tok/s** (1,469.52 tok/s prefill) |
+| **SmolLM2-135M-Instruct** (0.2.0-wip OpenMP + Fused SwiGLU) | GGUF Q4_K_M (-ngl 99 -nkvo) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **303.17 tok/s** (1,068.39 tok/s prefill) |
 
 | **SmolLM2-360M-Instruct** (LM Studio `0.4.32` / `2.90.0`) | GGUF `Q4_K_M` (`-ngl 10`) | **~85.00 MB** | Top 10 layers on `SpursEngine0`, 22 + KV on CPU | **103.38ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ113.26 tok/s** (`426.87 tok/s` prefill) |
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **68.22 tok/s** (`63 tok in 923.5 ms`) |
