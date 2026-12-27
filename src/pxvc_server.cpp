@@ -307,7 +307,7 @@ public:
         for (int p = 0; p < 4000; ++p) _mm_pause();
         ULONGLONG t0 = GetTickCount64();
         while (true) {
-            if (GetTickCount64() - t0 > 3000ULL) return false;
+            if (GetTickCount64() - t0 > 3000ULL) return;
             dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
