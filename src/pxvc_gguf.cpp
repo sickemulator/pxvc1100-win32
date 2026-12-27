@@ -529,6 +529,8 @@ struct GgufTokenizer {
         return tokens;
     }
 
+    int find_tok(const std::string& s) const { auto it = lookup.find(s); return (it != lookup.end()) ? it->second : -1; }
+
     std::string decode(int id) const {
         if (id < 0 || id >= int(vocab.size())) return "";
         std::string s = vocab[id];
@@ -574,7 +576,7 @@ struct LayerOffsets {
 };
 
 int main(int argc, char** argv) {
-    bool forceHostWcls = false, noFused5 = false;
+    bool forceHostWcls = false, noFused5 = false; float temp = 0.0f;
     std::vector<TensorOverride> overrides;
     const char* ggufPath  = nullptr;
     const char* elfFp32   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
@@ -602,7 +604,7 @@ int main(int argc, char** argv) {
             if      (flag == "-m") ggufPath  = argv[++i];
             else if (flag == "-i") promptStr = argv[++i];
             else if (flag == "-n") steps     = std::atoi(argv[++i]);
-            else if (flag == "-t") (void)std::atof(argv[++i]);
+            else if (flag == "-t") temp      = float(std::atof(argv[++i]));
         }
     }
     if (!ggufPath) {
@@ -708,7 +710,7 @@ int main(int argc, char** argv) {
         }
         std::vector<float> out(static_cast<size_t>(count));
         gr.f.seekg(std::streamoff(dataStart + info.offset), std::ios::beg);
-        dequant_gguf_stream(info.type, gr.f, out.data(), static_cast<size_t>(count), fp16_to_fp32);
+        if (!dequant_gguf_stream(info.type, gr.f, out.data(), static_cast<size_t>(count), fp16_to_fp32)) { std::printf("ERROR: Unsupported/corrupt tensor '%s' (type=%u)\n", name.c_str(), info.type); std::exit(1); }
         return out;
     };
 
@@ -726,6 +728,7 @@ int main(int argc, char** argv) {
                                                                  : uint32_t(cfg.dim) * 4u;
 
     auto place_weight = [&](const std::string& tname, uint32_t& spuOff, std::vector<float>& hostBuf) {
+        if (!tensors.count(tname)) { std::printf("ERROR: Missing layer tensor '%s'\n", tname.c_str()); std::exit(1); }
         const auto& info = tensors.at(tname);
         uint32_t cols = uint32_t(info.dims[0]);
         uint32_t rows = (info.dims.size() > 1) ? uint32_t(info.dims[1]) : 1u;
@@ -944,24 +947,41 @@ int main(int argc, char** argv) {
     };
 
     std::vector<int> prompt = tok.encode(promptStr, cfg.bos_id);
+    if (prompt.empty()) prompt.push_back(std::max(0, cfg.bos_id));
+    int endTok = tok.find_tok("<|end|>"), imEndTok = tok.find_tok("<|im_end|>");
+    uint64_t rngState = 42ULL;
     std::printf("%s", promptStr.c_str());
-    int token = prompt[0], pos = 0;
-    double tStart = now_ms();
+    int token = prompt[0], pos = 0, genToks = 0;
+    double tStart = now_ms(), tGenStart = 0.0;
     while (pos < steps && pos < cfg.seq_len) {
         float* l = forward(token, pos); if (!l) { std::fprintf(stderr, "\n[error] SPU fault or barrier timeout at pos=%d\n", pos); return 1; }
-        int next = (pos + 1 < int(prompt.size())) ? prompt[pos + 1]
-                 : int(std::max_element(l, l + cfg.vocab_size) - l);
+        int next = 0;
+        if (pos + 1 < int(prompt.size())) {
+            next = prompt[pos + 1];
+        } else if (temp <= 0.0f) {
+            next = int(std::max_element(l, l + cfg.vocab_size) - l);
+        } else {
+            float mx = *std::max_element(l, l + cfg.vocab_size), sum = 0.0f;
+            for (int v = 0; v < cfg.vocab_size; ++v) { l[v] = std::exp((l[v] - mx) / temp); sum += l[v]; }
+            rngState ^= rngState >> 12; rngState ^= rngState << 25; rngState ^= rngState >> 27;
+            float coin = float((rngState * 0x2545F4914F6CDD1DULL) >> 40) / 16777216.0f, cdf = 0.0f;
+            for (int v = 0; v < cfg.vocab_size; ++v) { cdf += l[v] / sum; if (coin <= cdf) { next = v; break; } }
+        }
         pos++;
         if (pos >= int(prompt.size())) {
-            if (next == cfg.eos_id) break;
+            if (genToks == 0) tGenStart = now_ms();
+            ++genToks;
+            if (next == cfg.eos_id || (endTok != -1 && next == endTok) || (imEndTok != -1 && next == imEndTok)) break;
             std::printf("%s", tok.decode(next).c_str());
             std::fflush(stdout);
         }
         token = next;
     }
-    double elapsed = now_ms() - tStart;
-    std::printf("\n\n4-SPE SpursEngine (GGUF) achieved tok/s: %.2f (%d tokens in %.1f ms)\n",
-                double(pos - 1) / (elapsed / 1000.0), pos - 1, elapsed);
+    double nowT = now_ms(), elapsed = std::max(0.001, nowT - tStart);
+    double genElapsed = (genToks > 1) ? std::max(0.001, nowT - tGenStart) : elapsed;
+    int genNet = (genToks > 1) ? (genToks - 1) : genToks;
+    std::printf("\n\n4-SPE SpursEngine (GGUF) gen tok/s: %.2f (%d gen tokens in %.1f ms | total=%d tokens in %.1f ms)\n",
+                double(genNet) / (genElapsed / 1000.0), genNet, genElapsed, pos, elapsed);
     return 0;
 }
 
