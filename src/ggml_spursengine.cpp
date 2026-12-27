@@ -58,10 +58,10 @@ struct ggml_backend_spurs_context {
 extern "C" {
 
 ggml_backend_spurs_t ggml_backend_spurs_init(const char* elf_path) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     auto* ctx = new ggml_backend_spurs_context();
     if (!ctx->dev.open() || !ctx->dev.boot_if_needed()) {
         std::printf("[ggml-spurs] ERROR: PxVC1100 open/boot failed\n");
-    std::fflush(stdout);
         delete ctx; return nullptr;
     }
     SpursCmd conn{}; conn.op = SP3_SESSION_CONNECT; conn.len = 4;
@@ -113,7 +113,6 @@ ggml_backend_spurs_t ggml_backend_spurs_init(const char* elf_path) {
     }
 
     std::printf("[ggml-spurs] Initialized 4-SPE backend (budget: %.2f MB, reserve: %.2f MB, staging: %.2f MB)\n",
-    std::fflush(stdout);
                 double(SPURS_XDR_WEIGHT_BUDGET) / (1024.0 * 1024.0),
                 double(SPURS_XDR_RUNTIME_RESERVE) / (1024.0 * 1024.0),
                 double(SPURS_STAGING_CHUNK_BYTES) / (1024.0 * 1024.0));
@@ -156,7 +155,6 @@ uint32_t ggml_backend_spurs_alloc_buffer(ggml_backend_spurs_t ctx, size_t size_b
     size_t aligned = (size_bytes + 127u) & ~size_t(127u);
     if (ctx->usedWeightBytes + aligned > SPURS_XDR_WEIGHT_BUDGET) {
         std::printf("[ggml-spurs] REJECT '%s' (%.2f MB): exceeds %.2f MB budget (used %.2f MB)\n",
-    std::fflush(stdout);
                     tag ? tag : "unnamed", double(aligned) / (1024.0 * 1024.0),
                     double(SPURS_XDR_WEIGHT_BUDGET) / (1024.0 * 1024.0),
                     double(ctx->usedWeightBytes) / (1024.0 * 1024.0));
@@ -169,7 +167,6 @@ uint32_t ggml_backend_spurs_alloc_buffer(ggml_backend_spurs_t ctx, size_t size_b
     ctx->telem.set_xdr(ctx->usedWeightBytes, SPURS_XDR_WEIGHT_BUDGET);
     ctx->buffers.emplace(mb.id, mb);
     std::printf("[ggml-spurs] alloc id=%u '%s' +%.2f MB (used %.2f / %.2f MB, free %.2f MB)\n",
-    std::fflush(stdout);
                 mb.id, mb.tag.c_str(), double(aligned) / (1024.0 * 1024.0),
                 double(ctx->usedWeightBytes) / (1024.0 * 1024.0),
                 double(SPURS_XDR_WEIGHT_BUDGET) / (1024.0 * 1024.0),
@@ -185,7 +182,6 @@ void ggml_backend_spurs_free_buffer(ggml_backend_spurs_t ctx, uint32_t buffer_id
     ctx->usedWeightBytes -= it->second.requestedBytes;
     ctx->telem.set_xdr(ctx->usedWeightBytes, SPURS_XDR_WEIGHT_BUDGET);
     std::printf("[ggml-spurs] free  id=%u '%s' -%.2f MB (used %.2f / %.2f MB)\n",
-    std::fflush(stdout);
                 it->second.id, it->second.tag.c_str(),
                 double(it->second.requestedBytes) / (1024.0 * 1024.0),
                 double(ctx->usedWeightBytes) / (1024.0 * 1024.0),
