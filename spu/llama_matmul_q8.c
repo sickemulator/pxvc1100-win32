@@ -86,6 +86,22 @@ int main(vector unsigned int arg)
         unsigned int row_count  = ctrl[7];
         unsigned int row_stride = ctrl[8];
 
+        unsigned int num_blocks   = n >> 5;
+        unsigned int scales_bytes = (num_blocks * 4u + 15u) & ~15u;
+        unsigned int min_stride   = scales_bytes + num_blocks * 32u;
+
+        if (n == 0u || n > 2048u || (n & 31u) != 0u ||
+            row_count > 8192u || (row_count & 3u) != 0u ||
+            row_stride > 4096u || row_stride < min_stride || (row_stride & 15u) != 0u) {
+            stat[0] = last_seq;
+            stat[1] = 0xDEAD0001u;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            continue;
+        }
+        stat[1] = 0u;
+
         mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0);
         mfc_write_tag_mask(1u << 0);
         mfc_read_tag_status_all();
