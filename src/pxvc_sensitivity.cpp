@@ -195,10 +195,29 @@ int main(int argc, char** argv) {
     std::printf("---------------------------------------------------------------------------------------------------------\n");
     for (int i = 0; i < std::min(topN, int(results.size())); ++i) { const auto& r = results[i]; std::printf("%-4d %-34s %6u %11.6f %11.6f %11.6f %4d/%d %9.2f\n", i + 1, r.name.c_str(), r.type, r.klDiv, r.klPerMb, r.logitRmse, r.top1Flips, T, double(r.xdrBytes) / (1024.0 * 1024.0)); }
     size_t budgetBytes = size_t(budgetMb * 1024.0 * 1024.0);
-    if (totalXdrBytes > budgetBytes) {
+    if (totalXdrBytes <= budgetBytes) {
+        std::printf("\nFITS IN XDR BUDGET: All %d layer tensors (%.2f MB <= %.2f MB) fit on SPEs -> fused5 (cmd 5) eligible!\n",
+                    7 * n_layers, double(totalXdrBytes) / (1024.0 * 1024.0), budgetMb);
+    } else {
         size_t needSpill = totalXdrBytes - budgetBytes, spilled = 0;
-        std::printf("\nModel exceeds %.2f MB XDR budget by %.2f MB.\nRecommended highest-KL-damage targets to keep on Host CPU (-ot \"<pattern>=CPU\"):\n", budgetMb, double(needSpill) / (1024.0 * 1024.0));
-        for (const auto& r : results) { if (spilled >= needSpill) break; std::printf("  -ot \"%s=CPU\"  (MeanKL=%.6f, KL/MB=%.6f, saves %.2f MB XDR)\n", r.name.c_str(), r.klDiv, r.klPerMb, double(r.xdrBytes) / (1024.0 * 1024.0)); spilled += r.xdrBytes; }
+        double klSaved = 0.0;
+        std::vector<SensitivityResult> byEfficiency = results;
+        std::sort(byEfficiency.begin(), byEfficiency.end(), [](const SensitivityResult& a, const SensitivityResult& b) { return a.klPerMb > b.klPerMb; });
+        std::printf("\nWARNING: Model exceeds %.2f MB XDR budget by %.2f MB (all %d layer tensors = %.2f MB).\n",
+                    budgetMb, double(needSpill) / (1024.0 * 1024.0), 7 * n_layers, double(totalXdrBytes) / (1024.0 * 1024.0));
+        std::printf("  * Performance note: pxvc_server enables fused5 (cmd 5, ~14 tok/s) ONLY when all %d layer tensors\n", 7 * n_layers);
+        std::printf("    reside on SPEs. Spilling even 1 tensor to CPU falls back to per-op (~5.4 tok/s, ~2.6x slower).\n");
+        std::printf("  * Best option: Use a model whose 7*L tensors fit within %.2f MB XDR (with --host-wcls) to keep fused5.\n", budgetMb);
+        std::printf("  * If partial CPU spill is required, spill highest KL/MB targets first (-ot \"<pattern>=CPU\"):\n");
+        for (const auto& r : byEfficiency) {
+            if (spilled >= needSpill) break;
+            std::printf("    -ot \"%s=CPU\"  (KL/MB=%.6f, MeanKL=%.6f, saves %.2f MB XDR)\n",
+                        r.name.c_str(), r.klPerMb, r.klDiv, double(r.xdrBytes) / (1024.0 * 1024.0));
+            spilled += r.xdrBytes;
+            klSaved += r.klDiv;
+        }
+        std::printf("  -> Partial spill frees %.2f MB XDR and avoids %.6f cumulative MeanKL (per-op fallback active).\n",
+                    double(spilled) / (1024.0 * 1024.0), klSaved);
     }
     return 0;
 }
