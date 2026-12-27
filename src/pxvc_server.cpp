@@ -130,7 +130,7 @@ public:
         if (dmaJob)  _aligned_free(dmaJob);
         if (dmaY)    _aligned_free(dmaY);
         if (dmaStat) _aligned_free(dmaStat);
-        dev.free_xdr(xdrStat); dev.free_xdr(xdrY);
+        dev.free_xdr(xdrRes); dev.free_xdr(xdrNorm); dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat); dev.free_xdr(xdrY);
         dev.free_xdr(xdrJob);  dev.free_xdr(xdrW); dev.free_xdr(prog);
     }
 
@@ -291,7 +291,7 @@ public:
         for (uint32_t i = 0; i < n; ++i) dst[i] = _byteswap_ulong(src[i]);
     }
 
-    void dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
+    bool dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
         ++seq;
         uint32_t rowsPerSpe = d / NUM_SPE;
         uint32_t rStride = row_stride(n);
@@ -307,34 +307,35 @@ public:
         for (int p = 0; p < 4000; ++p) _mm_pause();
         ULONGLONG t0 = GetTickCount64();
         while (true) {
-            if (GetTickCount64() - t0 > 3000ULL) return;
+            if (GetTickCount64() - t0 > 3000ULL) return false;
             dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
             if (done) break;
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
+        for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) return false;
+        return true;
     }
 
-    void matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
+    bool matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x, n, xOff, xBytesAligned);
-        dispatch_only(wByteOffset, xOff, 0, n, d, true, xBytesAligned);
+        if (!dispatch_only(wByteOffset, xOff, 0, n, d, true, xBytesAligned)) return false;
         uint32_t yBytesAligned = (d * sizeof(float) + 127u) & ~127u;
         dev.xfer(xdrY.mem, 0, dmaY, yBytesAligned, false);
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
         auto* dst = reinterpret_cast<uint32_t*>(y);
         for (uint32_t r = 0; r < d; ++r) dst[r] = _byteswap_ulong(src[r]);
+        return true;
     }
 
-    void matmul_qkv(float* q, uint32_t wqOff, float* k, uint32_t wkOff, float* v, uint32_t wvOff,
+    bool matmul_qkv(float* q, uint32_t wqOff, float* k, uint32_t wkOff, float* v, uint32_t wvOff,
                     const float* x, uint32_t n, uint32_t d, uint32_t kv_d) {
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x, n, xOff, xBytesAligned);
         uint32_t offK = d * sizeof(float), offV = (d + kv_d) * sizeof(float);
-        dispatch_only(wqOff, xOff, 0,    n, d,    true,  xBytesAligned);
-        dispatch_only(wkOff, xOff, offK, n, kv_d, false, 0);
-        dispatch_only(wvOff, xOff, offV, n, kv_d, false, 0);
+        if (!dispatch_only(wqOff, xOff, 0, n, d, true, xBytesAligned) || !dispatch_only(wkOff, xOff, offK, n, kv_d, false, 0) || !dispatch_only(wvOff, xOff, offV, n, kv_d, false, 0)) return false;
         uint32_t totAligned = ((d + 2 * kv_d) * sizeof(float) + 127u) & ~127u;
         dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
@@ -344,6 +345,7 @@ public:
         for (uint32_t r = 0; r < d; ++r)    dq[r] = _byteswap_ulong(src[r]);
         for (uint32_t r = 0; r < kv_d; ++r) dk[r] = _byteswap_ulong(src[d + r]);
         for (uint32_t r = 0; r < kv_d; ++r) dv[r] = _byteswap_ulong(src[d + kv_d + r]);
+        return true;
     }
 
     static constexpr uint32_t F5_LAYER = 1u, F5_NEXT = 2u, F5_COPYRES = 4u;
@@ -403,12 +405,11 @@ public:
         return true;
     }
 
-    void matmul_pair(float* y1, uint32_t w1Off, float* y2, uint32_t w2Off, const float* x, uint32_t n, uint32_t d) {
+    bool matmul_pair(float* y1, uint32_t w1Off, float* y2, uint32_t w2Off, const float* x, uint32_t n, uint32_t d) {
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x, n, xOff, xBytesAligned);
         uint32_t off2 = d * sizeof(float);
-        dispatch_only(w1Off, xOff, 0,    n, d, true,  xBytesAligned);
-        dispatch_only(w2Off, xOff, off2, n, d, false, 0);
+        if (!dispatch_only(w1Off, xOff, 0, n, d, true, xBytesAligned) || !dispatch_only(w2Off, xOff, off2, n, d, false, 0)) return false;
         uint32_t totAligned = (2 * d * sizeof(float) + 127u) & ~127u;
         dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
@@ -416,6 +417,7 @@ public:
         auto* d2 = reinterpret_cast<uint32_t*>(y2);
         for (uint32_t r = 0; r < d; ++r) d1[r] = _byteswap_ulong(src[r]);
         for (uint32_t r = 0; r < d; ++r) d2[r] = _byteswap_ulong(src[d + r]);
+        return true;
     }
 
     void shutdown() {
@@ -895,7 +897,7 @@ int main(int argc, char** argv) {
             } else
             for (int l = 0; l < mdl.n_layers; ++l) {
                 rmsnorm(xb.data(), x.data(), mdl.rms_att[l].data(), mdl.dim, mdl.rms_eps);
-                if (mdl.loff[l].wq != UINT32_MAX && mdl.loff[l].wk != UINT32_MAX && mdl.loff[l].wv != UINT32_MAX) { pool.matmul_qkv(q.data(), mdl.loff[l].wq, k_vec.data(), mdl.loff[l].wk, v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, mdl.dim, kv_dim); } else { if (mdl.loff[l].wq != UINT32_MAX) pool.matmul(q.data(), mdl.loff[l].wq, xb.data(), mdl.dim, mdl.dim); else if (!mdl.hlayers[l].wq.empty()) host_matmul_f32_omp(q.data(), mdl.hlayers[l].wq.data(), xb.data(), mdl.dim, mdl.dim); if (mdl.loff[l].wk != UINT32_MAX) pool.matmul(k_vec.data(), mdl.loff[l].wk, xb.data(), mdl.dim, kv_dim); else if (!mdl.hlayers[l].wk.empty()) host_matmul_f32_omp(k_vec.data(), mdl.hlayers[l].wk.data(), xb.data(), mdl.dim, kv_dim); if (mdl.loff[l].wv != UINT32_MAX) pool.matmul(v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, kv_dim); else if (!mdl.hlayers[l].wv.empty()) host_matmul_f32_omp(v_vec.data(), mdl.hlayers[l].wv.data(), xb.data(), mdl.dim, kv_dim); }
+                if (mdl.loff[l].wq != UINT32_MAX && mdl.loff[l].wk != UINT32_MAX && mdl.loff[l].wv != UINT32_MAX) { if (!pool.matmul_qkv(q.data(), mdl.loff[l].wq, k_vec.data(), mdl.loff[l].wk, v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, mdl.dim, kv_dim)) return "[error: SPU matmul_qkv fault or timeout]"; } else { if (mdl.loff[l].wq != UINT32_MAX) if (!pool.matmul(q.data(), mdl.loff[l].wq, xb.data(), mdl.dim, mdl.dim)) return "[error: SPU matmul fault or timeout]"; else if (!mdl.hlayers[l].wq.empty()) host_matmul_f32_omp(q.data(), mdl.hlayers[l].wq.data(), xb.data(), mdl.dim, mdl.dim); if (mdl.loff[l].wk != UINT32_MAX) if (!pool.matmul(k_vec.data(), mdl.loff[l].wk, xb.data(), mdl.dim, kv_dim)) return "[error: SPU matmul fault or timeout]"; else if (!mdl.hlayers[l].wk.empty()) host_matmul_f32_omp(k_vec.data(), mdl.hlayers[l].wk.data(), xb.data(), mdl.dim, kv_dim); if (mdl.loff[l].wv != UINT32_MAX) if (!pool.matmul(v_vec.data(), mdl.loff[l].wv, xb.data(), mdl.dim, kv_dim)) return "[error: SPU matmul fault or timeout]"; else if (!mdl.hlayers[l].wv.empty()) host_matmul_f32_omp(v_vec.data(), mdl.hlayers[l].wv.data(), xb.data(), mdl.dim, kv_dim); }
                 if (false) {}
                 for (int i = 0; i < mdl.dim; i += 2) {
                     int hd = i % head_size;
@@ -921,16 +923,16 @@ int main(int argc, char** argv) {
                         for (int i = 0; i < head_size; ++i) xbh[i] += atth[t] * vh[i];
                     }
                 }
-                if (mdl.loff[l].wo != UINT32_MAX) pool.matmul(xb2.data(), mdl.loff[l].wo, xb.data(), mdl.dim, mdl.dim); else host_matmul_f32_omp(xb2.data(), mdl.hlayers[l].wo.data(), xb.data(), mdl.dim, mdl.dim);
+                if (mdl.loff[l].wo != UINT32_MAX) if (!pool.matmul(xb2.data(), mdl.loff[l].wo, xb.data(), mdl.dim, mdl.dim)) return "[error: SPU matmul fault or timeout]"; else host_matmul_f32_omp(xb2.data(), mdl.hlayers[l].wo.data(), xb.data(), mdl.dim, mdl.dim);
                 for (int i = 0; i < mdl.dim; ++i) x[i] += xb2[i];
                 rmsnorm(xb.data(), x.data(), mdl.rms_ffn[l].data(), mdl.dim, mdl.rms_eps);
-                if (mdl.loff[l].w1 != UINT32_MAX && mdl.loff[l].w3 != UINT32_MAX) { pool.matmul_pair(hb.data(), mdl.loff[l].w1, hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); } else { if (mdl.loff[l].w1 != UINT32_MAX) pool.matmul(hb.data(), mdl.loff[l].w1, xb.data(), mdl.dim, mdl.hidden_dim); else if (!mdl.hlayers[l].w1.empty()) host_matmul_f32_omp(hb.data(), mdl.hlayers[l].w1.data(), xb.data(), mdl.dim, mdl.hidden_dim); if (mdl.loff[l].w3 != UINT32_MAX) pool.matmul(hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim); else if (!mdl.hlayers[l].w3.empty()) host_matmul_f32_omp(hb2.data(), mdl.hlayers[l].w3.data(), xb.data(), mdl.dim, mdl.hidden_dim); } for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; if (mdl.loff[l].w2 != UINT32_MAX) pool.matmul(xb.data(), mdl.loff[l].w2, hb.data(), mdl.hidden_dim, mdl.dim); else if (!mdl.hlayers[l].w2.empty()) host_matmul_f32_omp(xb.data(), mdl.hlayers[l].w2.data(), hb.data(), mdl.hidden_dim, mdl.dim);
+                if (mdl.loff[l].w1 != UINT32_MAX && mdl.loff[l].w3 != UINT32_MAX) { if (!pool.matmul_pair(hb.data(), mdl.loff[l].w1, hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim)) return "[error: SPU matmul_pair fault or timeout]"; } else { if (mdl.loff[l].w1 != UINT32_MAX) if (!pool.matmul(hb.data(), mdl.loff[l].w1, xb.data(), mdl.dim, mdl.hidden_dim)) return "[error: SPU matmul fault or timeout]"; else if (!mdl.hlayers[l].w1.empty()) host_matmul_f32_omp(hb.data(), mdl.hlayers[l].w1.data(), xb.data(), mdl.dim, mdl.hidden_dim); if (mdl.loff[l].w3 != UINT32_MAX) if (!pool.matmul(hb2.data(), mdl.loff[l].w3, xb.data(), mdl.dim, mdl.hidden_dim)) return "[error: SPU matmul fault or timeout]"; else if (!mdl.hlayers[l].w3.empty()) host_matmul_f32_omp(hb2.data(), mdl.hlayers[l].w3.data(), xb.data(), mdl.dim, mdl.hidden_dim); } for (int i = 0; i < mdl.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i]; if (mdl.loff[l].w2 != UINT32_MAX) if (!pool.matmul(xb.data(), mdl.loff[l].w2, hb.data(), mdl.hidden_dim, mdl.dim)) return "[error: SPU matmul fault or timeout]"; else if (!mdl.hlayers[l].w2.empty()) host_matmul_f32_omp(xb.data(), mdl.hlayers[l].w2.data(), hb.data(), mdl.hidden_dim, mdl.dim);
                 if (false) {}
                 for (int i = 0; i < mdl.dim; ++i) x[i] += xb[i];
             }
             if (!canFused5) {
             rmsnorm(x.data(), x.data(), mdl.rms_final.data(), mdl.dim, mdl.rms_eps);
-            if (mdl.wclsOnSpu) pool.matmul(logits.data(), mdl.wclsOff, x.data(), mdl.dim, mdl.vocab_size);
+            if (mdl.wclsOnSpu) if (!pool.matmul(logits.data(), mdl.wclsOff, x.data(), mdl.dim, mdl.vocab_size)) return "[error: SPU matmul fault or timeout]";
             else {
                 const float* wptr = mdl.wcls_host.empty() ? mdl.tok_emb.data() : mdl.wcls_host.data();
                 const float* xptr = x.data();
