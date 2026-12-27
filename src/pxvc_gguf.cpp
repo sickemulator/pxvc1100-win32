@@ -529,7 +529,6 @@ struct GgufTokenizer {
         return tokens;
     }
 
-    int find_tok(const std::string& s) const { auto it = lookup.find(s); return (it != lookup.end()) ? it->second : -1; }
 
     std::string decode(int id) const {
         if (id < 0 || id >= int(vocab.size())) return "";
