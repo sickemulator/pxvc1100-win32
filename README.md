@@ -43,7 +43,7 @@ When `ggml-vulkan.dll` and `ggml-spursengine.dll` are linked together in `ggml_l
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-135M-Instruct (`Q4_0`)** | **100%** (30/30 layers, 67.50 MB) | **50.80%** (mean len 4.00) | 19.45 tok/s | **34.29 tok/s** | **1.76× (+76.3%)** |
 | **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-360M-Instruct (`Q4_K_M`, `-ngld 10`)** | **Partial** (10/32 layers, ~85.00 MB) | **65.00%** | 19.45 tok/s | **26.50 tok/s** | **1.36× (+36.2%)** |
-| **Qwen2.5-Coder-7B-Instruct (`Q4_K_M`)** | **Qwen2.5-Coder-0.5B-Instruct (`Q4_K_M`)** | **Partial** (~16/24 layers, 142 MB > 94 MB) | **66.67%** (mean len 5.00) | 21.16 tok/s | 13.40 tok/s | Spills > 94 MB XDR cap |
+| **Qwen2.5-Coder-7B-Instruct (`Q4_K_M`)** | **Qwen2.5-Coder-0.5B-Instruct (`Q4_K_M`)** | **Partial** (~16/24 layers, 142 MB > 94 MB) | **66.67%** (mean len 5.00) | 21.16 tok/s | 13.40 tok/s | 🔴 **DO NOT USE** Spills > 94 MB XDR cap |
 
 ### `Q4_0` vs. `Q4_K_M` & Speculation-Length Sweep (`SmolLM2-1.7B` Target + `SmolLM2-135M` Draft)
 
