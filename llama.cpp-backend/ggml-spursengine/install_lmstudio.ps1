@@ -2,7 +2,8 @@ param(
     [string]$LmStudioBackends = "$env:USERPROFILE\.lmstudio\extensions\backends",
     [string]$LmStudioInternal = "$env:USERPROFILE\.lmstudio\.internal",
     [string]$BaseVersion      = "2.90.0",
-    [string]$LlamaCppRoot     = "C:\SpursEngine\Projects\llama.cpp"
+    [string]$LlamaCppRoot     = "C:\SpursEngine\Projects\llama.cpp",
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,19 +16,49 @@ $spuElf    = Join-Path $repoRoot "spu\llama_matmul_q4.elf"
 $ggmlInc   = Join-Path $LlamaCppRoot "ggml\include"
 $ggmlSrc   = Join-Path $LlamaCppRoot "ggml\src"
 
-$vkTemplate = Join-Path $LmStudioBackends "llama.cpp-win-x86_64-vulkan-avx2-$BaseVersion"
-$targetDir  = Join-Path $LmStudioBackends "llama.cpp-win-x86_64-spursengine-gpu-avx2-$BaseVersion"
-
-if (-not (Test-Path $vkTemplate)) {
-    throw "LM Studio base runtime not found at: $vkTemplate"
+if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
+    throw "MSYS2 UCRT64 g++ not found in PATH. Add C:\msys64\ucrt64\bin to PATH first."
+}
+if (-not (Test-Path $ggmlInc) -or -not (Test-Path $ggmlSrc)) {
+    throw "Matching llama.cpp source tree not found at '$LlamaCppRoot'. Pass -LlamaCppRoot <path>."
+}
+if (-not (Test-Path $spuElf)) {
+    throw "Compiled SPU firmware not found at '$spuElf'. Build llama_matmul_q4.elf via spu-gcc first."
 }
 
-Write-Host "[1/5] Stopping any running LM Studio / llama-server processes..."
-Stop-Process -Name "LM Studio", "llmster", "llama-server" -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 800
+$backendsFull = [System.IO.Path]::GetFullPath($LmStudioBackends)
+if (-not $backendsFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+    $backendsFull += [System.IO.Path]::DirectorySeparatorChar
+}
+$vkTemplate = [System.IO.Path]::GetFullPath((Join-Path $backendsFull "llama.cpp-win-x86_64-vulkan-avx2-$BaseVersion"))
+$targetDir  = [System.IO.Path]::GetFullPath((Join-Path $backendsFull "llama.cpp-win-x86_64-spursengine-gpu-avx2-$BaseVersion"))
 
-Write-Host "[2/5] Cloning GPU-enabled LM Studio runtime template ($BaseVersion)..."
-if (Test-Path $targetDir) { Remove-Item $targetDir -Recurse -Force }
+if (-not $vkTemplate.StartsWith($backendsFull, [System.StringComparison]::OrdinalIgnoreCase) -or
+    -not $targetDir.StartsWith($backendsFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Resolved runtime path escapes '$backendsFull'. Check -BaseVersion '$BaseVersion'."
+}
+if (-not (Test-Path $vkTemplate)) {
+    throw "Prerequisite Vulkan base runtime not found at '$vkTemplate'. Install 'Vulkan llama.cpp (Windows) v$BaseVersion' in LM Studio first."
+}
+
+Write-Host "[1/5] Checking for running LM Studio / llama-server processes..."
+$running = Get-Process -Name "LM Studio", "llmster", "llama-server" -ErrorAction SilentlyContinue
+if ($running) {
+    if (-not $Force) {
+        $ans = Read-Host "Active processes detected ($($running.ProcessName -join ', ')). Stop them before updating? [y/N]"
+        if ($ans -notin @("y", "Y")) { throw "Aborted by user. Close LM Studio or re-run with -Force." }
+    }
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 800
+}
+
+Write-Host "[2/5] Preparing LM Studio runtime directory ($BaseVersion)..."
+if (Test-Path $targetDir) {
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $backupDir = "$targetDir.bak-$stamp"
+    Write-Host "Backing up existing runtime to: $backupDir" -ForegroundColor Yellow
+    Move-Item -Path $targetDir -Destination $backupDir -Force
+}
 Copy-Item $vkTemplate $targetDir -Recurse
 # Keep ggml-vulkan.dll so Vulkan0 + SpursEngine0 coexist for dual-GPU speculative decoding
 
