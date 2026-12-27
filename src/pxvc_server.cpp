@@ -592,7 +592,8 @@ UnifiedTokenizer tok;
             auto r_f32 = [&]() { float v = 0; f.read(reinterpret_cast<char*>(&v), 4); return v; };
             auto r_str = [&]() {
                 uint64_t l = r_u64(); if (!f || l > (16ULL * 1024ULL * 1024ULL)) return std::string{}; std::string s(size_t(l), '\0');
-                if (l > 0) f.read(&s[0], std::streamsize(l)); return s;
+                if (l > 0) f.read(&s[0], std::streamsize(l));
+                return s;
             };
             std::function<void(uint32_t)> skip = [&](uint32_t t) {
                 if (t == GGUF_UINT8 || t == GGUF_INT8 || t == GGUF_BOOL) f.seekg(1, std::ios::cur);
@@ -632,7 +633,8 @@ UnifiedTokenizer tok;
                     for (uint64_t j = 0; j < c; ++j) tok.scores[j] = r_f32();
                 } else skip(vt);
             }
-            if (n_kv_heads == 0) n_kv_heads = n_heads; if (!f || align == 0 || (align & (align - 1u)) != 0u || align > 4096u || dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 || n_heads <= 0 || n_kv_heads <= 0 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 || seq_len <= 0) return false;
+            if (n_kv_heads == 0) n_kv_heads = n_heads;
+            if (!f || align == 0 || (align & (align - 1u)) != 0u || align > 4096u || dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 || n_heads <= 0 || n_kv_heads <= 0 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 || seq_len <= 0) return false;
             tok.isGguf = true; tok.build_index();
 
             std::unordered_map<std::string, GgufTensorInfo> tmap;
@@ -643,7 +645,8 @@ UnifiedTokenizer tok;
             }
             uint64_t dataStart = (uint64_t(f.tellg()) + align - 1) & ~uint64_t(align - 1);
             auto read_f32 = [&](const std::string& name) {
-                if (!tmap.count(name)) return std::vector<float>{}; const auto& info = tmap.at(name); uint64_t cnt = 1; for (uint64_t d : info.dims) { if (d == 0 || cnt > (512ULL * 1024ULL * 1024ULL) / d) return std::vector<float>{}; cnt *= d; }
+                if (!tmap.count(name)) return std::vector<float>{};
+                const auto& info = tmap.at(name); uint64_t cnt = 1; for (uint64_t d : info.dims) { if (d == 0 || cnt > (512ULL * 1024ULL * 1024ULL) / d) return std::vector<float>{}; cnt *= d; }
                 std::vector<float> out(static_cast<size_t>(cnt));
                 f.seekg(std::streamoff(dataStart + info.offset), std::ios::beg);
                 if (!dequant_gguf_stream(info.type, f, out.data(), static_cast<size_t>(cnt), fp16_to_fp32)) return std::vector<float>{};
