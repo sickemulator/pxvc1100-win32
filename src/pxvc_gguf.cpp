@@ -315,16 +315,21 @@ public:
             put_be32(slot + 24, uint32_t(i) * rowsPerSpe); put_be32(slot + 28, rowsPerSpe);
             put_be32(slot + 32, rStride);
         }
-        if (sendX) dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
-        else       dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
-        for (int p = 0; p < 4000; ++p) _mm_pause(); // avoid PCIe bus contention during initial SPE DMA fetch
+        int xrc = sendX ? dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true)
+                        : dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
+        if (xrc != 0) { wedged = true; return false; }
+        for (int p = 0; p < 4000; ++p) _mm_pause();
+        ULONGLONG t0 = GetTickCount64();
         while (true) {
-            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            if (GetTickCount64() - t0 > 3000ULL) { wedged = true; return false; }
+            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) { wedged = true; return false; }
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
             if (done) break;
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
+        for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
+        return true;
     }
 
     bool matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
@@ -577,7 +582,6 @@ int main(int argc, char** argv) {
     const char* elfQ4     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
     std::string promptStr = "Once upon a time";
     int steps = 64;
-    float temp = 0.0f;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::Q4;
 
     for (int i = 1; i < argc; ++i) {
