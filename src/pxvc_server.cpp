@@ -305,7 +305,9 @@ public:
         if (sendX) dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
         else       dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
         for (int p = 0; p < 4000; ++p) _mm_pause();
+        ULONGLONG t0 = GetTickCount64();
         while (true) {
+            if (GetTickCount64() - t0 > 3000ULL) return false;
             dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
@@ -380,7 +382,9 @@ public:
         }
         if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) return false;
         for (int p = 0; p < 3000; ++p) _mm_pause();
+        ULONGLONG t0 = GetTickCount64();
         while (true) {
+            if (GetTickCount64() - t0 > 3000ULL) return false;
             if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) return false;
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
@@ -804,8 +808,8 @@ int main(int argc, char** argv) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
     bool canFused5 = (qmode == SpuMatmulPool::QuantMode::Q4) && (mdl.spuTensors == 7 * mdl.n_layers) &&
-                     ((mdl.dim & 3) == 0) && ((mdl.hidden_dim & 3) == 0) && (((mdl.dim + 2 * kv_dim) & 3) == 0) &&
-                     (mdl.dim <= 2048) && (mdl.hidden_dim <= 2048) && (!mdl.wclsOnSpu || ((mdl.vocab_size & 3) == 0 && mdl.vocab_size <= 65536));
+                     ((mdl.dim & 15) == 0) && ((mdl.hidden_dim & 15) == 0) && (((mdl.dim + 2 * kv_dim) & 15) == 0) &&
+                     (mdl.dim <= 2048) && (mdl.hidden_dim <= 2048) && (!mdl.wclsOnSpu || ((mdl.vocab_size & 15) == 0 && mdl.vocab_size <= 65536));
     if (canFused5) {
         std::vector<float> allNorms;
         allNorms.reserve(size_t(2 * mdl.n_layers + 1) * mdl.dim);
@@ -836,8 +840,8 @@ int main(int argc, char** argv) {
             if (canFused5) {
                 const uint32_t qkvRows = uint32_t(mdl.dim + 2 * kv_dim);
                 const uint32_t L = uint32_t(mdl.n_layers), D4 = uint32_t(mdl.dim) * 4u;
-                pool.fused5(SpuMatmulPool::F5_NEXT | SpuMatmulPool::F5_COPYRES, x.data(), 0, 0, 0, 0,
-                            L * D4, mdl.loff[0].wq, qkvRows, uint32_t(mdl.dim), uint32_t(mdl.hidden_dim), qkv_f5.data());
+                if (!pool.fused5(SpuMatmulPool::F5_NEXT | SpuMatmulPool::F5_COPYRES, x.data(), 0, 0, 0, 0,
+                                 L * D4, mdl.loff[0].wq, qkvRows, uint32_t(mdl.dim), uint32_t(mdl.hidden_dim), qkv_f5.data())) return "[error: SPU fused5 fault or timeout]";
                 for (int l = 0; l < mdl.n_layers; ++l) {
                     float* q_p = qkv_f5.data(), *k_p = qkv_f5.data() + mdl.dim, *v_p = qkv_f5.data() + mdl.dim + kv_dim;
                     for (int i = 0; i < mdl.dim; i += 2) {
@@ -867,10 +871,10 @@ int main(int argc, char** argv) {
                     }
                     const bool last = (l + 1 == mdl.n_layers);
                     if (last && !mdl.wclsOnSpu) {
-                        pool.fused5(SpuMatmulPool::F5_LAYER, xb.data(), mdl.loff[l].wo, mdl.loff[l].w1, mdl.loff[l].w2,
-                                    uint32_t(l) * D4, 0u, 0u, 0u, uint32_t(mdl.dim), uint32_t(mdl.hidden_dim), nullptr);
+                        if (!pool.fused5(SpuMatmulPool::F5_LAYER, xb.data(), mdl.loff[l].wo, mdl.loff[l].w1, mdl.loff[l].w2,
+                                         uint32_t(l) * D4, 0u, 0u, 0u, uint32_t(mdl.dim), uint32_t(mdl.hidden_dim), nullptr)) return "[error: SPU fused5 fault or timeout]";
                         uint32_t resBytes = (uint32_t(mdl.dim) * sizeof(float) + 127u) & ~127u;
-                        pool.dev.xfer(pool.xdrRes.mem, 0, pool.dmaY, resBytes, false);
+                        if (pool.dev.xfer(pool.xdrRes.mem, 0, pool.dmaY, resBytes, false) != 0) return "[error: SPU DMA read failed]";
                         const auto* rsrc = reinterpret_cast<const uint32_t*>(pool.dmaY);
                         auto* rdst = reinterpret_cast<uint32_t*>(x.data());
                         for (int i = 0; i < mdl.dim; ++i) rdst[i] = _byteswap_ulong(rsrc[i]);
@@ -878,13 +882,13 @@ int main(int argc, char** argv) {
                         const float* wptr = mdl.wcls_host.empty() ? mdl.tok_emb.data() : mdl.wcls_host.data();
                         host_matmul_f32_omp(logits.data(), wptr, x.data(), mdl.dim, mdl.vocab_size);
                     } else {
-                        pool.fused5(SpuMatmulPool::F5_LAYER | SpuMatmulPool::F5_NEXT, xb.data(),
-                                    mdl.loff[l].wo, mdl.loff[l].w1, mdl.loff[l].w2, uint32_t(l) * D4,
-                                    last ? 2u * L * D4 : (L + uint32_t(l) + 1u) * D4,
-                                    last ? mdl.wclsOff : mdl.loff[l + 1].wq,
-                                    last ? uint32_t(mdl.vocab_size) : qkvRows,
-                                    uint32_t(mdl.dim), uint32_t(mdl.hidden_dim),
-                                    last ? logits.data() : qkv_f5.data());
+                        if (!pool.fused5(SpuMatmulPool::F5_LAYER | SpuMatmulPool::F5_NEXT, xb.data(),
+                                         mdl.loff[l].wo, mdl.loff[l].w1, mdl.loff[l].w2, uint32_t(l) * D4,
+                                         last ? 2u * L * D4 : (L + uint32_t(l) + 1u) * D4,
+                                         last ? mdl.wclsOff : mdl.loff[l + 1].wq,
+                                         last ? uint32_t(mdl.vocab_size) : qkvRows,
+                                         uint32_t(mdl.dim), uint32_t(mdl.hidden_dim),
+                                         last ? logits.data() : qkv_f5.data())) return "[error: SPU fused5 fault or timeout]";
                     }
                 }
             } else
