@@ -296,8 +296,6 @@ public:
     bool dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
         if (wedged) return false;
         ++dispatches;
-        if (wedged) return false;
-        ++dispatches;
         ++seq;
         uint32_t rowsPerSpe = d / NUM_SPE;
         uint32_t rStride = row_stride(n);
@@ -373,8 +371,6 @@ public:
     bool fused5(uint32_t mode, const float* x_in, uint32_t woOff, uint32_t w13Off, uint32_t w2Off,
                 uint32_t ffnNormByteOff, uint32_t nextNormByteOff, uint32_t nextWOff, uint32_t nextRows,
                 uint32_t dim, uint32_t hiddenDim, float* out) {
-        if (wedged) return false;
-        ++dispatches;
         if (wedged) return false;
         ++dispatches;
         uint32_t xOff = 0, xBytesAligned = 0;
