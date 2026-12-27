@@ -602,7 +602,7 @@ int main(int argc, char** argv) {
             if      (flag == "-m") ggufPath  = argv[++i];
             else if (flag == "-i") promptStr = argv[++i];
             else if (flag == "-n") steps     = std::atoi(argv[++i]);
-            else if (flag == "-t") temp      = float(std::atof(argv[++i]));
+            else if (flag == "-t") (void)std::atof(argv[++i]);
         }
     }
     if (!ggufPath) {
