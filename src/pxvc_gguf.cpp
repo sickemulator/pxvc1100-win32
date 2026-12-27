@@ -121,7 +121,7 @@ public:
         if (dmaJob)  _aligned_free(dmaJob);
         if (dmaY)    _aligned_free(dmaY);
         if (dmaStat) _aligned_free(dmaStat);
-        dev.free_xdr(xdrStat); dev.free_xdr(xdrY);
+        dev.free_xdr(xdrRes); dev.free_xdr(xdrNorm); dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat); dev.free_xdr(xdrY);
         dev.free_xdr(xdrJob);  dev.free_xdr(xdrW); dev.free_xdr(prog);
     }
 
@@ -302,7 +302,9 @@ public:
         for (uint32_t i = 0; i < n; ++i) dst[i] = _byteswap_ulong(src[i]);
     }
 
-    void dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
+    bool wedged = false;
+    bool dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
+        if (wedged) return false;
         ++seq;
         uint32_t rowsPerSpe = d / NUM_SPE;
         uint32_t rStride = row_stride(n);
@@ -325,27 +327,26 @@ public:
         }
     }
 
-    void matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
+    bool matmul(float* y, uint32_t wByteOffset, const float* x, uint32_t n, uint32_t d) {
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x, n, xOff, xBytesAligned);
-        dispatch_only(wByteOffset, xOff, 0, n, d, true, xBytesAligned);
+        if (!dispatch_only(wByteOffset, xOff, 0, n, d, true, xBytesAligned)) return false;
         uint32_t yBytesAligned = (d * sizeof(float) + 127u) & ~127u;
-        dev.xfer(xdrY.mem, 0, dmaY, yBytesAligned, false);
+        if (dev.xfer(xdrY.mem, 0, dmaY, yBytesAligned, false) != 0) { wedged = true; return false; }
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
         auto* dst = reinterpret_cast<uint32_t*>(y);
         for (uint32_t r = 0; r < d; ++r) dst[r] = _byteswap_ulong(src[r]);
+        return true;
     }
 
-    void matmul_qkv(float* q, uint32_t wqOff, float* k, uint32_t wkOff, float* v, uint32_t wvOff,
+    bool matmul_qkv(float* q, uint32_t wqOff, float* k, uint32_t wkOff, float* v, uint32_t wvOff,
                     const float* x, uint32_t n, uint32_t d, uint32_t kv_d) {
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x, n, xOff, xBytesAligned);
         uint32_t offK = d * sizeof(float), offV = (d + kv_d) * sizeof(float);
-        dispatch_only(wqOff, xOff, 0,    n, d,    true,  xBytesAligned);
-        dispatch_only(wkOff, xOff, offK, n, kv_d, false, 0);
-        dispatch_only(wvOff, xOff, offV, n, kv_d, false, 0);
+        if (!dispatch_only(wqOff, xOff, 0, n, d, true, xBytesAligned) || !dispatch_only(wkOff, xOff, offK, n, kv_d, false, 0) || !dispatch_only(wvOff, xOff, offV, n, kv_d, false, 0)) return false;
         uint32_t totAligned = ((d + 2 * kv_d) * sizeof(float) + 127u) & ~127u;
-        dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
+        if (dev.xfer(xdrY.mem, 0, dmaY, totAligned, false) != 0) { wedged = true; return false; }
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
         auto* dq = reinterpret_cast<uint32_t*>(q);
         auto* dk = reinterpret_cast<uint32_t*>(k);
@@ -353,6 +354,7 @@ public:
         for (uint32_t r = 0; r < d; ++r)    dq[r] = _byteswap_ulong(src[r]);
         for (uint32_t r = 0; r < kv_d; ++r) dk[r] = _byteswap_ulong(src[d + r]);
         for (uint32_t r = 0; r < kv_d; ++r) dv[r] = _byteswap_ulong(src[d + kv_d + r]);
+        return true;
     }
 
     static constexpr uint32_t F5_LAYER = 1u, F5_NEXT = 2u, F5_COPYRES = 4u;
@@ -374,6 +376,7 @@ public:
     bool fused5(uint32_t mode, const float* x_in, uint32_t woOff, uint32_t w13Off, uint32_t w2Off,
                 uint32_t ffnNormByteOff, uint32_t nextNormByteOff, uint32_t nextWOff, uint32_t nextRows,
                 uint32_t dim, uint32_t hiddenDim, float* out) {
+        if (wedged) return false;
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x_in, dim, xOff, xBytesAligned);
         ++seq;
@@ -390,19 +393,21 @@ public:
             put_be32(slot + 64, mode); put_be32(slot + 68, xdrNorm.ea + nextNormByteOff);
             put_be32(slot + 72, xdrW.ea + nextWOff); put_be32(slot + 76, nextRows); put_be32(slot + 80, xdrRes.ea);
         }
-        if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) return false;
+        if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) { wedged = true; return false; }
         for (int p = 0; p < 3000; ++p) _mm_pause();
+        ULONGLONG t0 = GetTickCount64();
         while (true) {
-            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) return false;
+            if (GetTickCount64() - t0 > 3000ULL) { wedged = true; return false; }
+            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) { wedged = true; return false; }
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
             if (done) break;
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
-        for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) return false;
+        for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
         if (nextRows > 0) {
             uint32_t outBytes = (nextRows * 4u + 127u) & ~127u;
-            if (dev.xfer(xdrY.mem, 0, dmaY, outBytes, false) != 0) return false;
+            if (dev.xfer(xdrY.mem, 0, dmaY, outBytes, false) != 0) { wedged = true; return false; }
             const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
             auto* dst = reinterpret_cast<uint32_t*>(out);
             for (uint32_t r = 0; r < nextRows; ++r) dst[r] = _byteswap_ulong(src[r]);
@@ -410,23 +415,27 @@ public:
         return true;
     }
 
-    void matmul_pair(float* y1, uint32_t w1Off, float* y2, uint32_t w2Off, const float* x, uint32_t n, uint32_t d) {
+    bool matmul_pair(float* y1, uint32_t w1Off, float* y2, uint32_t w2Off, const float* x, uint32_t n, uint32_t d) {
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x, n, xOff, xBytesAligned);
         uint32_t off2 = d * sizeof(float);
-        dispatch_only(w1Off, xOff, 0,    n, d, true,  xBytesAligned);
-        dispatch_only(w2Off, xOff, off2, n, d, false, 0);
+        if (!dispatch_only(w1Off, xOff, 0, n, d, true, xBytesAligned) || !dispatch_only(w2Off, xOff, off2, n, d, false, 0)) return false;
         uint32_t totAligned = (2 * d * sizeof(float) + 127u) & ~127u;
-        dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
+        if (dev.xfer(xdrY.mem, 0, dmaY, totAligned, false) != 0) { wedged = true; return false; }
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
         auto* d1 = reinterpret_cast<uint32_t*>(y1);
         auto* d2 = reinterpret_cast<uint32_t*>(y2);
         for (uint32_t r = 0; r < d; ++r) d1[r] = _byteswap_ulong(src[r]);
         for (uint32_t r = 0; r < d; ++r) d2[r] = _byteswap_ulong(src[d + r]);
+        return true;
     }
 
     void shutdown() {
         if (!threads[0]) return;
+        if (wedged) {
+            for (int i = 0; i < NUM_SPE; ++i) { dev.cmd_words(SP3_THREAD_DELETE, &threads[i], 1, 4); threads[i] = 0; }
+            return;
+        }
         ++seq;
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = dmaJob + maxInBytes + i * 128;
@@ -560,7 +569,7 @@ struct LayerOffsets {
 };
 
 int main(int argc, char** argv) {
-    bool forceHostWcls = false;
+    bool forceHostWcls = false, noFused5 = false;
     std::vector<TensorOverride> overrides;
     const char* ggufPath  = nullptr;
     const char* elfFp32   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
@@ -576,7 +585,7 @@ int main(int argc, char** argv) {
         if (flag == "--fp32")     qmode = SpuMatmulPool::QuantMode::FP32;
         else if (flag == "--q8")  qmode = SpuMatmulPool::QuantMode::Q8;
         else if (flag == "--q4")  qmode = SpuMatmulPool::QuantMode::Q4;
-        else if (flag == "--host-wcls") forceHostWcls = true;
+        else if (flag == "--host-wcls") forceHostWcls = true; else if (flag == "--no-fused5") noFused5 = true;
         else if ((flag == "--override-tensor" || flag == "-ot") && i + 1 < argc) {
             std::string spec = argv[++i]; auto eq = spec.rfind('=');
             if (eq != std::string::npos) {
@@ -768,9 +777,9 @@ int main(int argc, char** argv) {
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
-    bool canFused5 = (qmode == SpuMatmulPool::QuantMode::Q4) && (spuTensors == 7 * cfg.n_layers) &&
-                     ((cfg.dim & 3) == 0) && ((cfg.hidden_dim & 3) == 0) && (((cfg.dim + 2 * kv_dim) & 3) == 0) &&
-                     (cfg.dim <= 2048) && (cfg.hidden_dim <= 2048) && (!wclsOnSpu || ((cfg.vocab_size & 3) == 0 && cfg.vocab_size <= 65536));
+    bool canFused5 = !noFused5 && (qmode == SpuMatmulPool::QuantMode::Q4) && (spuTensors == 7 * cfg.n_layers) &&
+                     ((cfg.dim & 15) == 0) && ((cfg.hidden_dim & 15) == 0) && (((cfg.dim + 2 * kv_dim) & 15) == 0) &&
+                     (cfg.dim <= 2048) && (cfg.hidden_dim <= 2048) && (!wclsOnSpu || ((cfg.vocab_size & 15) == 0 && cfg.vocab_size <= 65536));
     if (canFused5) {
         std::vector<float> allNorms;
         allNorms.reserve(size_t(2 * cfg.n_layers + 1) * cfg.dim);
@@ -795,8 +804,8 @@ int main(int argc, char** argv) {
         if (canFused5) {
             const uint32_t qkvRows = uint32_t(cfg.dim + 2 * kv_dim);
             const uint32_t L = uint32_t(cfg.n_layers), D4 = uint32_t(cfg.dim) * 4u;
-            pool.fused5(SpuMatmulPool::F5_NEXT | SpuMatmulPool::F5_COPYRES, x.data(), 0, 0, 0, 0,
-                        L * D4, loff[0].wq, qkvRows, uint32_t(cfg.dim), uint32_t(cfg.hidden_dim), qkv_f5.data());
+            if (!pool.fused5(SpuMatmulPool::F5_NEXT | SpuMatmulPool::F5_COPYRES, x.data(), 0, 0, 0, 0,
+                             L * D4, loff[0].wq, qkvRows, uint32_t(cfg.dim), uint32_t(cfg.hidden_dim), qkv_f5.data())) return nullptr;
             for (int l = 0; l < cfg.n_layers; ++l) {
                 float* q_p = qkv_f5.data(), *k_p = qkv_f5.data() + cfg.dim, *v_p = qkv_f5.data() + cfg.dim + kv_dim;
                 for (int i = 0; i < cfg.dim; i += 2) {
@@ -830,39 +839,39 @@ int main(int argc, char** argv) {
                 }
                 const bool last = (l + 1 == cfg.n_layers);
                 if (last && !wclsOnSpu) {
-                    pool.fused5(SpuMatmulPool::F5_LAYER, xb.data(), loff[l].wo, loff[l].w1, loff[l].w2,
-                                uint32_t(l) * D4, 0u, 0u, 0u, uint32_t(cfg.dim), uint32_t(cfg.hidden_dim), nullptr);
+                    if (!pool.fused5(SpuMatmulPool::F5_LAYER, xb.data(), loff[l].wo, loff[l].w1, loff[l].w2,
+                                     uint32_t(l) * D4, 0u, 0u, 0u, uint32_t(cfg.dim), uint32_t(cfg.hidden_dim), nullptr)) return nullptr;
                     uint32_t resBytes = (uint32_t(cfg.dim) * sizeof(float) + 127u) & ~127u;
-                    pool.dev.xfer(pool.xdrRes.mem, 0, pool.dmaY, resBytes, false);
+                    if (pool.dev.xfer(pool.xdrRes.mem, 0, pool.dmaY, resBytes, false) != 0) { pool.wedged = true; return nullptr; }
                     const auto* rsrc = reinterpret_cast<const uint32_t*>(pool.dmaY);
                     auto* rdst = reinterpret_cast<uint32_t*>(x.data());
                     for (int i = 0; i < cfg.dim; ++i) rdst[i] = _byteswap_ulong(rsrc[i]);
                     rmsnorm(x.data(), x.data(), rms_final.data(), cfg.dim, cfg.rms_eps);
                     host_matmul_f32_omp(logits.data(), wcls_host.data(), x.data(), cfg.dim, cfg.vocab_size);
                 } else {
-                    pool.fused5(SpuMatmulPool::F5_LAYER | SpuMatmulPool::F5_NEXT, xb.data(),
-                                loff[l].wo, loff[l].w1, loff[l].w2, uint32_t(l) * D4,
-                                last ? 2u * L * D4 : (L + uint32_t(l) + 1u) * D4,
-                                last ? wclsOff : loff[l + 1].wq,
-                                last ? uint32_t(cfg.vocab_size) : qkvRows,
-                                uint32_t(cfg.dim), uint32_t(cfg.hidden_dim),
-                                last ? logits.data() : qkv_f5.data());
+                    if (!pool.fused5(SpuMatmulPool::F5_LAYER | SpuMatmulPool::F5_NEXT, xb.data(),
+                                     loff[l].wo, loff[l].w1, loff[l].w2, uint32_t(l) * D4,
+                                     last ? 2u * L * D4 : (L + uint32_t(l) + 1u) * D4,
+                                     last ? wclsOff : loff[l + 1].wq,
+                                     last ? uint32_t(cfg.vocab_size) : qkvRows,
+                                     uint32_t(cfg.dim), uint32_t(cfg.hidden_dim),
+                                     last ? logits.data() : qkv_f5.data())) return nullptr;
                 }
             }
             return logits.data();
         }
         for (int l = 0; l < cfg.n_layers; ++l) {
             rmsnorm(xb.data(), x.data(), rms_att[l].data(), cfg.dim, cfg.rms_eps);
-            auto run_mm = [&](float* dst, uint32_t off, const std::vector<float>& hw, const float* in, int cols, int rows) {
-                if (off != UINT32_MAX) pool.matmul(dst, off, in, cols, rows);
-                else host_matmul_f32_omp(dst, hw.data(), in, cols, rows);
+            auto run_mm = [&](float* dst, uint32_t off, const std::vector<float>& hw, const float* in, int cols, int rows) -> bool {
+                if (off != UINT32_MAX) return pool.matmul(dst, off, in, cols, rows);
+                host_matmul_f32_omp(dst, hw.data(), in, cols, rows); return true;
             };
             if (loff[l].wq != UINT32_MAX && loff[l].wk != UINT32_MAX && loff[l].wv != UINT32_MAX) {
-                pool.matmul_qkv(q.data(), loff[l].wq, k_vec.data(), loff[l].wk, v_vec.data(), loff[l].wv, xb.data(), cfg.dim, cfg.dim, kv_dim);
+                if (!pool.matmul_qkv(q.data(), loff[l].wq, k_vec.data(), loff[l].wk, v_vec.data(), loff[l].wv, xb.data(), cfg.dim, cfg.dim, kv_dim)) return nullptr;
             } else {
-                run_mm(q.data(), loff[l].wq, hlayers[l].wq, xb.data(), cfg.dim, cfg.dim);
-                run_mm(k_vec.data(), loff[l].wk, hlayers[l].wk, xb.data(), cfg.dim, kv_dim);
-                run_mm(v_vec.data(), loff[l].wv, hlayers[l].wv, xb.data(), cfg.dim, kv_dim);
+                if (!run_mm(q.data(), loff[l].wq, hlayers[l].wq, xb.data(), cfg.dim, cfg.dim) ||
+                    !run_mm(k_vec.data(), loff[l].wk, hlayers[l].wk, xb.data(), cfg.dim, kv_dim) ||
+                    !run_mm(v_vec.data(), loff[l].wv, hlayers[l].wv, xb.data(), cfg.dim, kv_dim)) return nullptr;
             }
             for (int i = 0; i < cfg.dim; i += 2) {
                 int hd = i % head_size;
@@ -897,23 +906,23 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < head_size; ++i) xbh[i] += a * vh[i];
                 }
             }
-            run_mm(xb2.data(), loff[l].wo, hlayers[l].wo, xb.data(), cfg.dim, cfg.dim);
+            if (!run_mm(xb2.data(), loff[l].wo, hlayers[l].wo, xb.data(), cfg.dim, cfg.dim)) return nullptr;
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb2[i];
             rmsnorm(xb.data(), x.data(), rms_ffn[l].data(), cfg.dim, cfg.rms_eps);
             if (loff[l].w1 != UINT32_MAX && loff[l].w3 != UINT32_MAX) {
-                pool.matmul_pair(hb.data(), loff[l].w1, hb2.data(), loff[l].w3, xb.data(), cfg.dim, cfg.hidden_dim);
+                if (!pool.matmul_pair(hb.data(), loff[l].w1, hb2.data(), loff[l].w3, xb.data(), cfg.dim, cfg.hidden_dim)) return nullptr;
             } else {
-                run_mm(hb.data(), loff[l].w1, hlayers[l].w1, xb.data(), cfg.dim, cfg.hidden_dim);
-                run_mm(hb2.data(), loff[l].w3, hlayers[l].w3, xb.data(), cfg.dim, cfg.hidden_dim);
+                if (!run_mm(hb.data(), loff[l].w1, hlayers[l].w1, xb.data(), cfg.dim, cfg.hidden_dim) ||
+                    !run_mm(hb2.data(), loff[l].w3, hlayers[l].w3, xb.data(), cfg.dim, cfg.hidden_dim)) return nullptr;
             }
             for (int i = 0; i < cfg.hidden_dim; ++i) hb[i] = (hb[i] / (1.0f + std::exp(-hb[i]))) * hb2[i];
-            run_mm(xb.data(), loff[l].w2, hlayers[l].w2, hb.data(), cfg.hidden_dim, cfg.dim);
+            if (!run_mm(xb.data(), loff[l].w2, hlayers[l].w2, hb.data(), cfg.hidden_dim, cfg.dim)) return nullptr;
             for (int i = 0; i < cfg.dim; ++i) x[i] += xb[i];
         }
 
         rmsnorm(x.data(), x.data(), rms_final.data(), cfg.dim, cfg.rms_eps);
         if (wclsOnSpu) {
-            pool.matmul(logits.data(), wclsOff, x.data(), cfg.dim, cfg.vocab_size);
+            if (!pool.matmul(logits.data(), wclsOff, x.data(), cfg.dim, cfg.vocab_size)) return nullptr;
         } else {
             const float* wptr = wcls_host.data();
             const float* xptr = x.data();
@@ -935,7 +944,7 @@ int main(int argc, char** argv) {
     int token = prompt[0], pos = 0;
     double tStart = now_ms();
     while (pos < steps && pos < cfg.seq_len) {
-        float* l = forward(token, pos);
+        float* l = forward(token, pos); if (!l) { std::fprintf(stderr, "\n[error] SPU fault or barrier timeout at pos=%d\n", pos); return 1; }
         int next = (pos + 1 < int(prompt.size())) ? prompt[pos + 1]
                  : int(std::max_element(l, l + cfg.vocab_size) - l);
         pos++;
