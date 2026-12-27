@@ -2,7 +2,7 @@
 
 > **Hardware Video Codec Documentation:** See the [SE1000 Hardware H.264 / MPEG-2 Codec Takeover Protocol](docs/codec_takeover_protocol.html) for verified MeP firmware opcodes (`0x38``0x4F`), XDR `I420` framebuffer layout, and 1+3 SPE streaming pipeline notes.
 
-Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4ÃƒÂ¯Ã‚Â¿Ã‚Â½ Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
+Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¿Ãƒâ€šÃ‚Â½ Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
 
 ---
 
@@ -11,7 +11,7 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 | Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
 
-| **SmolLM2-360M-Instruct** (LM Studio `0.4.32` / `2.90.0`) | GGUF `Q4_K_M` (`-ngl 10`) | **~85.00 MB** | Top 10 layers on `SpursEngine0`, 22 + KV on CPU | **103.38Ã¢â‚¬â€œ113.26 tok/s** (`426.87 tok/s` prefill) |
+| **SmolLM2-360M-Instruct** (LM Studio `0.4.32` / `2.90.0`) | GGUF `Q4_K_M` (`-ngl 10`) | **~85.00 MB** | Top 10 layers on `SpursEngine0`, 22 + KV on CPU | **103.38ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“113.26 tok/s** (`426.87 tok/s` prefill) |
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **68.22 tok/s** (`63 tok in 923.5 ms`) |
 | **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **19.45 tok/s** (`63 tok in 3238.9 ms`) |
 | **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
@@ -27,8 +27,8 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 ## Key Hardware & Architecture Findings
 
 * **Exact Usable XDR DRAM Ceiling (`98.50 MB`):** Probed via `pxvc_xdr_probe.exe` (`dev.alloc_xdr` stepping up to failure). The Toshiba MeP SP3 runtime (`spurs_engine.img`) reserves `29.50 MB` of the 128 MB XDR pool, leaving **98.50 MB (`103,284,736` bytes)** of contiguous XDR DRAM (`ea = 0x10000000`) for weights and buffers (`96 MB` safe weight cap configured in `pxvc_gguf.cpp` and `pxvc_server.cpp`).
-* **Coalesced `[w1[r], w3[r]]` Row-Pair DMA & Fused 4-Step FFN (`cmd = 4`):** Executes `Wo` projection, residual add, `RMSNorm`, single-DMA coalesced `[w1[r], w3[r]]` `W1/W3 + SwiGLU`, and `W2` down-projection in a single 4-SPE dispatch (`1.00ÃƒÂ¯Ã‚Â¿Ã‚Â½1.01` status polls/call on `stories15M`).
-* **Native `Q4_K` & `Q6_K` K-Quant Unpacking + Hybrid SPE/Host Layer Splitting (`include/pxvc_kquants.hpp`):** Automatically unpacks `GGML_TYPE_Q4_K` (`144 B / 256 weights`) and `GGML_TYPE_Q6_K` (`210 B / 256 weights`) tensors on load, keeps up to `96 MB` of transformer layers resident in XDR DRAM (`spuLayers`), and offloads large vocabulary classifiers (`vocab > 16,384`) or overflow layers (`0.5BÃƒÂ¯Ã‚Â¿Ã‚Â½1B` models) to host OpenMP SIMD.
+* **Coalesced `[w1[r], w3[r]]` Row-Pair DMA & Fused 4-Step FFN (`cmd = 4`):** Executes `Wo` projection, residual add, `RMSNorm`, single-DMA coalesced `[w1[r], w3[r]]` `W1/W3 + SwiGLU`, and `W2` down-projection in a single 4-SPE dispatch (`1.00ÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¿Ãƒâ€šÃ‚Â½1.01` status polls/call on `stories15M`).
+* **Native `Q4_K` & `Q6_K` K-Quant Unpacking + Hybrid SPE/Host Layer Splitting (`include/pxvc_kquants.hpp`):** Automatically unpacks `GGML_TYPE_Q4_K` (`144 B / 256 weights`) and `GGML_TYPE_Q6_K` (`210 B / 256 weights`) tensors on load, keeps up to `96 MB` of transformer layers resident in XDR DRAM (`spuLayers`), and offloads large vocabulary classifiers (`vocab > 16,384`) or overflow layers (`0.5BÃƒÆ’Ã‚Â¯Ãƒâ€šÃ‚Â¿Ãƒâ€šÃ‚Â½1B` models) to host OpenMP SIMD.
 * **PCIe Slot & Power Management Stability:**
   * Installing the PxVC1100 in a **CPU-direct PCIe x1 slot** (rather than behind a chipset PCH PCIe switch) eliminates PCIe 1.1 clock-gating dropouts.
   * Disable **ErP Ready**, **Energy Star Ready**, and **CEC Ready** in BIOS, set Windows **PCI Express -> Link State Power Management** to **Off**, and set `IdleInWorkingState = 0` (`DWORD`) under the device's `Device Parameters\WDF` registry key.
@@ -110,8 +110,8 @@ When `ggml-vulkan.dll` and `ggml-spursengine.dll` are linked together in `ggml_l
 
 | Configuration | Target Device | Draft Device | Generation Speed | Latency / Token | Draft Acceptance | Speedup |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **19.45 tok/s** | 51.41 ms | â€” | 1.00Ã— |
-| **RX 480 + PxVC1100 (Dual-GPU)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ã— Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 31.56 ms | **48.96%** (mean len 3.94) | **1.63Ã— (+62.9%)** |
+| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **19.45 tok/s** | 51.41 ms | Ã¢â‚¬â€ | 1.00Ãƒâ€” |
+| **RX 480 + PxVC1100 (Dual-GPU)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ãƒâ€” Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 31.56 ms | **48.96%** (mean len 3.94) | **1.63Ãƒâ€” (+62.9%)** |
 
 ### CLI / Server Invocation
 
@@ -123,6 +123,20 @@ llama-server.exe -m SmolLM2-1.7B-Instruct-Q4_K_M.gguf -md smollm2-135m-instruct-
 
 ## Roadmap (To Be Done)
 
-### 0.5.0 — Universal GGUF Quantization Compatibility
+### 0.5.0 â€” Universal GGUF Quantization Compatibility
 - [ ] **Add Q2_K & Q3_K_M host-side transcode support** in ggml_backend_spurs_set_tensor_kquant so smaller draft quantizations fit 100% inside the PxVC1100's 94 MB XDR DRAM.
 - [ ] **Universal GGUF Quant Compatibility** via ggml_get_type_traits(type)->to_float row-dequantization fallback at model load time, automatically repacking any GGUF quantization (Q2_K, Q3_K_*, Q5_*, Q8_0, IQ2_*, IQ3_*, IQ4_*) into the Cell SPE's native 4-bit block layout (llama_matmul_q4.elf) with zero SPU firmware changes.
+
+### Draft Model Selection & 94 MB XDR DRAM Budget Rule
+
+Speculative decoding yields a net speedup only when the draft coprocessor generates $ candidate tokens faster than the primary GPU verifies them ({\text{draft}} \ll T_{\text{target}}$). Testing two draft architectures on SpursEngine0 alongside the Radeon RX 480 (Vulkan0) illustrates how XDR DRAM residency and vocabulary size govern net throughput:
+
+| Target Model (Vulkan0) | Draft Model (SpursEngine0) | Draft XDR Residency | Draft Acceptance | Baseline (Vulkan0 Only) | Dual-GPU (Vulkan0 + SpursEngine0) | Net Result |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **SmolLM2-1.7B-Instruct (Q4_K_M)** | **SmolLM2-135M-Instruct (Q4_K_M)** | **100%** (30/30 layers, 67.5 MB) | **48.96%** (mean len 3.94) | 19.45 tok/s | **31.69 tok/s** | **1.63× (+62.9%)** |
+| **Qwen2.5-Coder-7B-Instruct (Q4_K_M)** | **Qwen2.5-Coder-0.5B-Instruct (Q4_K_M)** | **Partial** (~16/24 layers, 142 MB > 94 MB) | **66.67%** (mean len 5.00) | 21.16 tok/s | 13.40 tok/s | CPU-bound (output.weight) |
+
+**Why SmolLM2-135M accelerates the RX 480 by +62.9% while Qwen2.5-Coder-0.5B slows it down:**
+1. **100% XDR DRAM Residency (≤ 94 MB Weight Budget):** SmolLM2-135M-Q4_K_M fits all 30 transformer layers (67.50 MB) inside the PxVC1100's 94 MB XDR DRAM, drafting at ~249 tok/s (~4 ms/token). Qwen2.5-Coder-0.5B-Q4_K_M requires ~142 MB for its 24 transformer layers, spilling the remaining layers back to the host CPU over PCIe.
+2. **151,936-Token Vocabulary (output.weight LM Head):** Qwen2.5 uses a 151,936-token vocabulary (3× larger than SmolLM2's 49,152 tokens). Because spurs_dev_supports_op currently caps matrix row counts at ows <= 16,384, the 151,936 × 896 LM head projection runs on the host CPU for every single draft token (~48 ms/token total draft cost), outweighing the 66.67% acceptance savings on the RX 480.
+3. **Rule of Thumb:** Pair SpursEngine0 with **100M–250M parameter draft models (≤ 94 MB Q4 footprint and ≤ 65k vocabulary)** for maximum dual-GPU speedup, while lifting the ows <= 16,384 SPU DMA tiling limit is targeted for 0.2.0.
