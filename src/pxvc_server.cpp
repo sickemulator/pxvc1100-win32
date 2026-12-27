@@ -983,10 +983,6 @@ int main(int argc, char** argv) {
          token = next;
         }
         auto nowT = std::chrono::steady_clock::now(); double totMs = std::max(0.001, std::chrono::duration<double, std::milli>(nowT - reqT0).count()); double genMs = genStarted ? std::max(0.001, std::chrono::duration<double, std::milli>(nowT - genT0).count()) : totMs; std::printf("[profile] mode=%s prompt=%zu gen=%d elapsed=%.2fms gen_speed=%.2f tok/s (total=%.2f tok/s) dispatches=%llu (%.1f/tok)\n", canFused5 ? "fused5" : "per-op", prompt.size(), genToks, totMs, (genToks > 0) ? (double(genToks) * 1000.0 / genMs) : 0.0, (pos > 0) ? (double(pos) * 1000.0 / totMs) : 0.0, static_cast<unsigned long long>(pool.dispatches), (pos > 0) ? (double(pool.dispatches) / double(pos)) : 0.0);
-        std::printf("[profile] mode=%s tokens=%d elapsed=%.2fms speed=%.2f tok/s dispatches=%llu (%.1f/tok)\n",
-                    canFused5 ? "fused5" : "per-op", pos, dtMs, tokS,
-                    static_cast<unsigned long long>(pool.dispatches),
-                    (pos > 0) ? (double(pool.dispatches) / double(pos)) : 0.0);
         std::fflush(stdout);
         return out;
     };
