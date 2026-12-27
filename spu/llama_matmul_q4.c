@@ -85,7 +85,7 @@ static void run_matmul_slice_rowwise(unsigned long long w_ea, unsigned int n,
                                      unsigned int row_start, unsigned int row_count, unsigned int row_stride)
 {
     const vec_float4 *vx = (const vec_float4 *)x_ls;
-    if (row_count == 0) return;
+    if (row_count == 0u || row_stride == 0u || (row_stride & 15u) != 0u || row_stride > sizeof(w_row[0][0]) || n > 2048u || row_count > 16384u) return;
     unsigned long long base_row_ea = w_ea + (unsigned long long)row_start * (unsigned long long)row_stride;
     mfc_get(w_row[0][0], base_row_ea, row_stride, 0, 0, 0);
 
@@ -122,7 +122,7 @@ static inline void issue_chunk(unsigned int c, unsigned int b, unsigned long lon
 static void stream_rows(unsigned long long ea0, unsigned long long ea1, unsigned int nstreams,
                         unsigned int n, unsigned int row_count, unsigned int stride, unsigned int swiglu)
 {
-    if (row_count == 0u) return;
+    if (row_count == 0u || stride == 0u || (stride & 15u) != 0u || stride > CHUNK_BYTES || n > 2048u || row_count > 16384u) return;
     const vec_float4 *vx = (const vec_float4 *)x_ls;
     unsigned int rpc     = CHUNK_BYTES / stride;                    /* rows per chunk, >= 1 */
     unsigned int nchunks = (row_count + rpc - 1u) / rpc;
@@ -204,7 +204,7 @@ static inline void dot_q4_row_m(const unsigned char *row_bytes, unsigned int M, 
 static void run_matmul_slice_m(unsigned long long w_ea, unsigned int M, unsigned int n,
                                unsigned int row_start, unsigned int row_count, unsigned int stride)
 {
-    if (row_count == 0u || M == 0u) return;
+    if (row_count == 0u || M == 0u || M > 8u || stride == 0u || (stride & 15u) != 0u || stride > CHUNK_BYTES || n > 2048u || (M * row_count) > 16384u) return;
     unsigned long long ea0 = w_ea + (unsigned long long)row_start * (unsigned long long)stride;
     unsigned int rpc       = CHUNK_BYTES / stride;
     if (rpc == 0u) rpc = 1u;
@@ -252,7 +252,7 @@ static void run_w13_slice_rowwise(unsigned long long w13_ea, unsigned int h_star
                                   unsigned int hidden_dim, unsigned int n, unsigned int stride)
 {
     const vec_float4 *vx = (const vec_float4 *)x_ls;
-    if (h_per_spe == 0u) return;
+    if (h_per_spe == 0u || stride == 0u || (stride & 15u) != 0u || stride > sizeof(w_row[0][0]) || n > 2048u || h_per_spe > 16384u) return;
     mfc_get(w_row[0][0], w13_ea + (unsigned long long)h_start * stride, stride, 0, 0, 0);
     mfc_get(w_row[0][1], w13_ea + (unsigned long long)(hidden_dim + h_start) * stride, stride, 0, 0, 0);
     for (unsigned int r = 0; r < h_per_spe; ++r) {
@@ -381,7 +381,15 @@ int main(vector unsigned int arg)
             unsigned long long sbase_ea   = ea_hi | (unsigned long long)ctrl[14];
             unsigned int spe_id           = ctrl[15];
 
-            if (dim > 2048u || hidden_dim > 2048u || (dim & 3u) != 0u || (hidden_dim & 3u) != 0u) {
+            #if USE_CHUNKED_DMA
+            const unsigned int max_s4 = CHUNK_BYTES;
+#else
+            const unsigned int max_s4 = (unsigned int)sizeof(w_row[0][0]);
+#endif
+            if (spe_id >= 4u || dim == 0u || dim > 2048u || (dim & 31u) != 0u ||
+                hidden_dim == 0u || hidden_dim > 2048u || (hidden_dim & 31u) != 0u ||
+                dim_stride == 0u || dim_stride > max_s4 || dim_stride < ((dim >> 5) * 16u) || (dim_stride & 15u) != 0u ||
+                hid_stride == 0u || hid_stride > max_s4 || hid_stride < ((hidden_dim >> 5) * 16u) || (hid_stride & 15u) != 0u) {
                 stat[2] = 0xBAD00001u;
                 stat[0] = last_seq;
                 mfc_put(stat, stat_ea, 128, 0, 0, 0);
@@ -470,7 +478,9 @@ int main(vector unsigned int arg)
             unsigned int row_stride = ctrl[8];
             unsigned int M          = ctrl[9];
 
-            if (M == 0u || M > 8u || n > 2048u || row_count > 2048u) {
+                        if (M == 0u || M > 8u || n == 0u || n > 2048u || (n & 31u) != 0u ||
+                row_count > 2048u || (M * row_count) > 16384u ||
+                (row_count > 0u && (row_stride == 0u || row_stride > CHUNK_BYTES || row_stride < ((n >> 5) * 16u) || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xBAD00006u;
                 stat[0] = last_seq;
                 mfc_put(stat, stat_ea, 128, 0, 0, 0);
@@ -532,8 +542,16 @@ int main(vector unsigned int arg)
             unsigned int next_rows        = ctrl[19];
             unsigned long long persist_ea = ea_hi | (unsigned long long)ctrl[20];
 
-            if (dim > 2048u || hidden_dim > 2048u || (dim & 3u) != 0u || (hidden_dim & 3u) != 0u ||
-                (next_rows & 3u) != 0u || (next_rows >> 2) > 16384u || spe_id > 3u) {
+#if USE_CHUNKED_DMA
+            const unsigned int max_s5 = CHUNK_BYTES;
+#else
+            const unsigned int max_s5 = (unsigned int)sizeof(w_row[0][0]);
+#endif
+            if (spe_id > 3u || dim == 0u || dim > 2048u || (dim & 31u) != 0u ||
+                hidden_dim == 0u || hidden_dim > 2048u || (hidden_dim & 31u) != 0u ||
+                (next_rows & 3u) != 0u || (next_rows >> 2) > 16384u ||
+                dim_stride == 0u || dim_stride > max_s5 || dim_stride < ((dim >> 5) * 16u) || (dim_stride & 15u) != 0u ||
+                ((mode & 1u) != 0u && (hid_stride == 0u || hid_stride > max_s5 || hid_stride < ((hidden_dim >> 5) * 16u) || (hid_stride & 15u) != 0u))) {
                 stat[2] = 0xBAD00005u;
                 stat[0] = last_seq;
                 mfc_put(stat, stat_ea, 128, 0, 0, 0);
