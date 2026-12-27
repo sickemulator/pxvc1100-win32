@@ -7,12 +7,10 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 ---
 
 ## Verified Benchmark Results (4 Cell SPEs @ 1.5 GHz)
-
 | Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
 | **SmolLM2-135M-Instruct** (0.2.0-wip OpenMP + Fused SwiGLU) | GGUF Q4_0 (-ngl 99 -nkvo) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **348.61 tok/s** (1,469.52 tok/s prefill) |
 | **SmolLM2-135M-Instruct** (0.2.0-wip OpenMP + Fused SwiGLU) | GGUF Q4_K_M (-ngl 99 -nkvo) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **303.17 tok/s** (1,068.39 tok/s prefill) |
-
 | **SmolLM2-360M-Instruct** (`v0.2.0` OpenMP + Fused SwiGLU) | GGUF `Q4_K_M` (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 layers + SwiGLU on SPE, 22 + KV on Host | **119.48 tok/s** (`507.68 tok/s` prefill) |
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **88.83 tok/s** (`63 tok in 709.2 ms`) |
 | **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **22.88 tok/s** (`63 tok in 2753.0 ms`) |
