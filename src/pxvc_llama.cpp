@@ -803,9 +803,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (useFused5) {
-        if (((cfg.dim + 2 * kv_dim) & 3) != 0 || (cfg.vocab_size & 3) != 0 || (cfg.dim & 3) != 0 ||
-            (cfg.hidden_dim & 3) != 0 || cfg.dim > 2048 || cfg.hidden_dim > 2048 || cfg.vocab_size > 65536) {
-            std::printf("--fused5 needs dim, hidden, dim+2*kv_dim and vocab divisible by 4, dim/hidden <= 2048, vocab <= 65536\n");
+        if (((cfg.dim + 2 * kv_dim) & 15) != 0 || (!useHostWcls && (cfg.vocab_size & 15) != 0) || (cfg.dim & 15) != 0 ||
+            (cfg.hidden_dim & 15) != 0 || cfg.dim > 2048 || cfg.hidden_dim > 2048 || (!useHostWcls && cfg.vocab_size > 65536)) {
+            std::printf("--fused5 needs dim, hidden, dim+2*kv_dim and vocab divisible by 16, dim/hidden <= 2048, vocab <= 65536\n");
             return 1;
         }
         // XDR norm layout (floats): [ffn norms: L*dim | attention norms: L*dim | final norm: dim]
