@@ -259,12 +259,40 @@ static inline float dot_iq4xs_row(const unsigned char *row_bytes, const vec_floa
     return spu_extract(total, 0) + spu_extract(total, 1) + spu_extract(total, 2) + spu_extract(total, 3);
 }
 
+static inline void get_scale_min_k4(unsigned int j, const unsigned char *q, unsigned char *d, unsigned char *m)
+{
+    if (j < 4u) { *d = q[j] & 63u; *m = q[j + 4u] & 63u; }
+    else { *d = (q[j + 4u] & 0x0Fu) | ((q[j - 4u] >> 6) << 4); *m = (q[j + 4u] >> 4) | ((q[j] >> 6) << 4); }
+}
+static inline float dot_q5k_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n)
+{
+    unsigned int nb = n >> 8; float total = 0.0f;
+    for (unsigned int b = 0u; b < nb; ++b) {
+        const unsigned char *blk = row_bytes + b * 176u;
+        float d = spu_fp16_le_to_f32(blk[0], blk[1]), dm = spu_fp16_le_to_f32(blk[2], blk[3]);
+        const unsigned char *sc = blk + 4, *qh = blk + 16, *qs = blk + 48; const float *xf = (const float *)(vx + (b << 6));
+        unsigned char u1 = 1u, u2 = 2u;
+        for (unsigned int j = 0u, is = 0u; j < 256u; j += 64u, qs += 32, is += 2u) {
+            unsigned char sc1, m1, sc2, m2; get_scale_min_k4(is, sc, &sc1, &m1); get_scale_min_k4(is + 1u, sc, &sc2, &m2);
+            float d1 = d * (float)sc1, min1 = dm * (float)m1, s1 = 0.0f, d2 = d * (float)sc2, min2 = dm * (float)m2, s2 = 0.0f;
+            for (unsigned int l = 0u; l < 32u; ++l) {
+                unsigned int q0 = (unsigned int)(qs[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u);
+                unsigned int q1 = (unsigned int)(qs[l] >> 4) + ((qh[l] & u2) ? 16u : 0u);
+                s1 += (d1 * (float)q0 - min1) * xf[j + l]; s2 += (d2 * (float)q1 - min2) * xf[j + 32u + l];
+            }
+            total += s1 + s2; u1 <<= 2; u2 <<= 2;
+        }
+    }
+    return total;
+}
+
 static inline float eval_row_qtype(const unsigned char *row, const vec_float4 *vx, unsigned int n, int qtype)
 {
     if (qtype == 1) return dot_iq4nl_row(row, vx, n);
     if (qtype == 2) return dot_q4k_row(row, vx, n);
     if (qtype == 3) return dot_q6k_row(row, vx, n);
     if (qtype == 4) return dot_iq4xs_row(row, vx, n);
+    if (qtype == 5) return dot_q5k_row(row, vx, n);
     return dot_q4_row(row, vx, n);
 }
 
@@ -855,12 +883,12 @@ int main(vector unsigned int arg)
             mfc_read_tag_status_all();
             continue;
         }
-        if (ctrl[1] == 13u || ctrl[1] == 16u) {
+        if (ctrl[1] == 13u || ctrl[1] == 16u || ctrl[1] == 18u) {
             unsigned long long w_gate_ea = ea_hi | (unsigned long long)ctrl[2], w_up_ea = ea_hi | (unsigned long long)ctrl[3];
             unsigned long long x_ea = ea_hi | (unsigned long long)ctrl[4], y_ea = ea_hi | (unsigned long long)ctrl[5];
             unsigned int n = ctrl[6], row_start = ctrl[7], row_count = ctrl[8], row_stride = ctrl[9];
-            int qts = (ctrl[1] == 13u) ? 2 : 4;
-            unsigned int min_s = (((n >> 8) * ((qts == 2) ? 144u : 136u)) + 15u) & ~15u;
+            int qts = (ctrl[1] == 13u) ? 2 : ((ctrl[1] == 16u) ? 4 : 5);
+            unsigned int min_s = (((n >> 8) * ((qts == 2) ? 144u : ((qts == 4) ? 136u : 176u))) + 15u) & ~15u;
             if (n == 0u || n > max_x || (n & 255u) != 0u || row_count > max_y ||
                 (row_count > 0u && (row_stride < min_s || row_stride > max_stride || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
@@ -870,11 +898,11 @@ int main(vector unsigned int arg)
             put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
             stat[2] = 0u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
         }
-        if (ctrl[1] == 12u || ctrl[1] == 14u || ctrl[1] == 15u) {
-            int qt = (ctrl[1] == 12u) ? 2 : ((ctrl[1] == 14u) ? 3 : 4);
+        if (ctrl[1] == 12u || ctrl[1] == 14u || ctrl[1] == 15u || ctrl[1] == 17u) {
+            int qt = (ctrl[1] == 12u) ? 2 : ((ctrl[1] == 14u) ? 3 : ((ctrl[1] == 15u) ? 4 : 5));
             unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[2], x_ea = ea_hi | (unsigned long long)ctrl[3], y_ea = ea_hi | (unsigned long long)ctrl[4];
             unsigned int n = ctrl[5], row_start = ctrl[6], row_count = ctrl[7], row_stride = ctrl[8];
-            unsigned int min_s = (((n >> 8) * ((qt == 2) ? 144u : ((qt == 3) ? 210u : 136u))) + 15u) & ~15u;
+            unsigned int min_s = (((n >> 8) * ((qt == 2) ? 144u : ((qt == 3) ? 210u : ((qt == 4) ? 136u : 176u)))) + 15u) & ~15u;
             if (n == 0u || n > max_x || (n & 255u) != 0u || row_count > max_y ||
                 (row_count > 0u && (row_stride < min_s || row_stride > max_stride || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
