@@ -226,11 +226,45 @@ static inline float dot_q6k_row(const unsigned char *row_bytes, const vec_float4
     return total;
 }
 
+static inline float dot_iq4xs_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n)
+{
+    unsigned int nb = n >> 8;
+    vec_float4 total = spu_splats(0.0f);
+    vec_uchar16 nibMask = spu_splats((unsigned char)0x0Fu);
+    for (unsigned int b = 0u; b < nb; ++b) {
+        const unsigned char *blk = row_bytes + b * 136u;
+        float d = spu_fp16_le_to_f32(blk[0], blk[1]);
+        unsigned int scales_h = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);
+        const unsigned char *scales_l = blk + 4;
+        const vec_uchar16 *qvecs = (const vec_uchar16 *)(blk + 8);
+        const vec_float4 *xb0 = vx + (b << 6);
+        for (unsigned int ib = 0u; ib < 8u; ++ib) {
+            unsigned int ls = ((scales_l[ib >> 1] >> (4u * (ib & 1u))) & 0x0Fu) | (((scales_h >> (2u * ib)) & 3u) << 4);
+            vec_float4 vscale = spu_splats(d * (float)((int)ls - 32));
+            vec_uchar16 packed = qvecs[ib];
+            vec_uchar16 q0 = spu_shuffle(iq4nl_lut, iq4nl_lut, spu_and(packed, nibMask));
+            vec_uchar16 q1 = spu_shuffle(iq4nl_lut, iq4nl_lut, spu_and((vec_uchar16)spu_rlmask((vec_uint4)packed, -4), nibMask));
+            const vec_float4 *xb = xb0 + (ib << 3);
+            vec_float4 s0 = spu_mul(spu_convtf((vec_int4)spu_shuffle(q0, q0, shuf_q8_0), 24), xb[0]);
+            vec_float4 s1 = spu_mul(spu_convtf((vec_int4)spu_shuffle(q0, q0, shuf_q8_1), 24), xb[1]);
+            s0 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q0, q0, shuf_q8_2), 24), xb[2], s0);
+            s1 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q0, q0, shuf_q8_3), 24), xb[3], s1);
+            s0 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q1, q1, shuf_q8_0), 24), xb[4], s0);
+            s1 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q1, q1, shuf_q8_1), 24), xb[5], s1);
+            s0 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q1, q1, shuf_q8_2), 24), xb[6], s0);
+            s1 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q1, q1, shuf_q8_3), 24), xb[7], s1);
+            total = spu_madd(spu_add(s0, s1), vscale, total);
+        }
+    }
+    return spu_extract(total, 0) + spu_extract(total, 1) + spu_extract(total, 2) + spu_extract(total, 3);
+}
+
 static inline float eval_row_qtype(const unsigned char *row, const vec_float4 *vx, unsigned int n, int qtype)
 {
     if (qtype == 1) return dot_iq4nl_row(row, vx, n);
     if (qtype == 2) return dot_q4k_row(row, vx, n);
     if (qtype == 3) return dot_q6k_row(row, vx, n);
+    if (qtype == 4) return dot_iq4xs_row(row, vx, n);
     return dot_q4_row(row, vx, n);
 }
 
@@ -821,25 +855,26 @@ int main(vector unsigned int arg)
             mfc_read_tag_status_all();
             continue;
         }
-        if (ctrl[1] == 13u) {
+        if (ctrl[1] == 13u || ctrl[1] == 16u) {
             unsigned long long w_gate_ea = ea_hi | (unsigned long long)ctrl[2], w_up_ea = ea_hi | (unsigned long long)ctrl[3];
             unsigned long long x_ea = ea_hi | (unsigned long long)ctrl[4], y_ea = ea_hi | (unsigned long long)ctrl[5];
             unsigned int n = ctrl[6], row_start = ctrl[7], row_count = ctrl[8], row_stride = ctrl[9];
-            unsigned int min_s = ((n >> 8) * 144u + 15u) & ~15u;
+            int qts = (ctrl[1] == 13u) ? 2 : 4;
+            unsigned int min_s = (((n >> 8) * ((qts == 2) ? 144u : 136u)) + 15u) & ~15u;
             if (n == 0u || n > max_x || (n & 255u) != 0u || row_count > max_y ||
                 (row_count > 0u && (row_stride < min_s || row_stride > max_stride || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
             }
             mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
-            stream_rows_q(w_gate_ea + (unsigned long long)row_start * row_stride, w_up_ea + (unsigned long long)row_start * row_stride, 2u, n, row_count, row_stride, 1u, 2);
+            stream_rows_q(w_gate_ea + (unsigned long long)row_start * row_stride, w_up_ea + (unsigned long long)row_start * row_stride, 2u, n, row_count, row_stride, 1u, qts);
             put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
             stat[2] = 0u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
         }
-        if (ctrl[1] == 12u || ctrl[1] == 14u) {
-            int qt = (ctrl[1] == 12u) ? 2 : 3;
+        if (ctrl[1] == 12u || ctrl[1] == 14u || ctrl[1] == 15u) {
+            int qt = (ctrl[1] == 12u) ? 2 : ((ctrl[1] == 14u) ? 3 : 4);
             unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[2], x_ea = ea_hi | (unsigned long long)ctrl[3], y_ea = ea_hi | (unsigned long long)ctrl[4];
             unsigned int n = ctrl[5], row_start = ctrl[6], row_count = ctrl[7], row_stride = ctrl[8];
-            unsigned int min_s = (((n >> 8) * ((qt == 2) ? 144u : 210u)) + 15u) & ~15u;
+            unsigned int min_s = (((n >> 8) * ((qt == 2) ? 144u : ((qt == 3) ? 210u : 136u))) + 15u) & ~15u;
             if (n == 0u || n > max_x || (n & 255u) != 0u || row_count > max_y ||
                 (row_count > 0u && (row_stride < min_s || row_stride > max_stride || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;

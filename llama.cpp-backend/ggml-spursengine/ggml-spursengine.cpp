@@ -57,7 +57,7 @@ static bool spurs_is_supported_weight(ggml_type t, uint32_t cols, uint32_t rows)
     if (cols < 32u || cols > 2048u || (cols & 31u) != 0u) return false;
     if (rows < 4u  || rows > 16384u || (rows & 3u) != 0u) return false;
     if (t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_F32) return true;
-    if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K) return (cols & 255u) == 0u;
+    if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS) return (cols & 255u) == 0u;
     return false;
 }
 static size_t spurs_q4_stride(uint32_t cols) {
@@ -122,6 +122,7 @@ static size_t spurs_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_t
     if (tensor->op == GGML_OP_NONE && spurs_is_supported_weight(tensor->type, cols, rows)) {
         if (tensor->type == GGML_TYPE_Q4_K) return size_t(rows) * ((((size_t(cols) >> 8) * 144u) + 15u) & ~size_t(15u));
         if (tensor->type == GGML_TYPE_Q6_K) return size_t(rows) * ((((size_t(cols) >> 8) * 210u) + 15u) & ~size_t(15u));
+        if (tensor->type == GGML_TYPE_IQ4_XS) return size_t(rows) * ((((size_t(cols) >> 8) * 136u) + 15u) & ~size_t(15u));
         return size_t(rows) * spurs_q4_stride(cols);
     }
     return ggml_nbytes(tensor);
