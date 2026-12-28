@@ -10,6 +10,7 @@
 #include <immintrin.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace pxvc;
@@ -22,6 +23,7 @@ constexpr uint32_t MAX_OUT    = 16384;
 constexpr uint32_t MAX_M      = 32;
 
 inline uint32_t f2be(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+inline uint32_t kquant_row_stride(uint32_t n, uint32_t blkBytes) { return (((n >> 8) * blkBytes) + 15u) & ~15u; }
 inline uint32_t q4_row_stride(uint32_t n) {
     uint32_t sb = ((n >> 5) * 4u + 15u) & ~15u;
     return (sb + (n >> 1) + 127u) & ~127u;
@@ -53,6 +55,9 @@ struct ggml_backend_spurs_context {
     TelemetryWriter telem;
     uint32_t nextBufId       = 1;
     std::unordered_map<uint32_t, ManagedBuffer> buffers;
+    std::unordered_set<uint64_t> iq4nlOffsets;
+    std::unordered_set<uint64_t> q4kOffsets;
+    std::unordered_set<uint64_t> q6kOffsets;
 };
 
 extern "C" {
@@ -222,6 +227,11 @@ bool ggml_backend_spurs_set_tensor_q4_blocks(ggml_backend_spurs_t ctx, uint32_t 
     }
     return true;
 }
+bool ggml_backend_spurs_set_tensor_iq4nl_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, const void* src_iq4_nl, uint32_t rows, uint32_t cols) {
+    if (!ggml_backend_spurs_set_tensor_q4_blocks(ctx, buffer_id, offset, src_iq4_nl, rows, cols)) return false;
+    ctx->iq4nlOffsets.insert((uint64_t(buffer_id) << 32) | uint32_t(offset));
+    return true;
+}
 bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                       const float* src_f32, uint32_t rows, uint32_t cols) {
     if (!ctx || !src_f32 || (cols & 31u) != 0u) return false;
@@ -268,21 +278,21 @@ bool ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buf
     size_t srcRowBytes = (ggml_type == 12u) ? ((size_t(cols) >> 8) * 144u) : ((ggml_type == 14u) ? ((size_t(cols) >> 8) * 210u) : 0u);
     if (srcRowBytes == 0u) return false;
 
-    uint32_t dstStride = q4_row_stride(cols);
+    uint32_t dstStride = kquant_row_stride(cols, (ggml_type == 12u) ? 144u : 210u);
     if (offset + size_t(rows) * dstStride > it->second.requestedBytes) return false;
 
-    uint32_t maxRowsPerDma = std::max(1u, uint32_t(SPURS_STAGING_CHUNK_BYTES / dstStride));
-    uint32_t chunkCap      = std::min(rows, std::min(maxRowsPerDma, std::max(1u, 65536u / cols)));
-    std::vector<float> tmpF32(size_t(chunkCap) * cols);
-
     const auto* srcBase = static_cast<const uint8_t*>(src_kquant);
-    for (uint32_t r = 0; r < rows; r += chunkCap) {
-        uint32_t batch = std::min(rows - r, chunkCap);
-        for (uint32_t i = 0; i < batch; ++i) {
-            if (!dequant_kquant_row(ggml_type, srcBase + size_t(r + i) * srcRowBytes, tmpF32.data() + size_t(i) * cols, cols)) return false;
+    uint32_t rowsPerChunk = std::max(1u, uint32_t(SPURS_STAGING_CHUNK_BYTES / dstStride));
+    for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {
+        uint32_t chunkRows = std::min(rowsPerChunk, rows - r0), chunkBytes = chunkRows * dstStride;
+        std::memset(ctx->staging, 0, chunkBytes);
+        for (uint32_t r = 0; r < chunkRows; ++r) {
+            std::memcpy(ctx->staging + size_t(r) * dstStride, srcBase + size_t(r0 + r) * srcRowBytes, srcRowBytes);
         }
-        if (!ggml_backend_spurs_set_tensor_q4(ctx, buffer_id, offset + size_t(r) * dstStride, tmpF32.data(), batch, cols)) return false;
+        if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * dstStride), ctx->staging, chunkBytes, true) != 0) return false;
     }
+    uint64_t key = (uint64_t(buffer_id) << 32) | uint32_t(offset);
+    if (ggml_type == 12u) ctx->q4kOffsets.insert(key); else ctx->q6kOffsets.insert(key);
     return true;
 }
 
@@ -305,17 +315,22 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
         if (it == ctx->buffers.end()) return false;
 
         uint64_t tStartUs   = ctx->telem.now_us();
-        uint32_t stride     = q4_row_stride(cols);
+        uint64_t kOp = (uint64_t(ops[k].buffer_id) << 32) | uint32_t(ops[k].offset);
+        bool isQ4K = ctx->q4kOffsets.count(kOp) > 0, isQ6K = ctx->q6kOffsets.count(kOp) > 0;
+        uint32_t stride     = isQ4K ? kquant_row_stride(cols, 144u) : (isQ6K ? kquant_row_stride(cols, 210u) : q4_row_stride(cols));
         uint32_t rowsPerSpe = rows / NUM_SPE;
         uint32_t wEa        = it->second.xdr.ea + uint32_t(ops[k].offset);
 
-        for (uint32_t t0 = 0; t0 < n_tokens; t0 += 4u) {
-            uint32_t curM = std::min(4u, n_tokens - t0);
+        bool isSingleOnly = isQ4K || isQ6K || (ctx->iq4nlOffsets.count(kOp) > 0);
+        uint32_t step = isSingleOnly ? 1u : 4u;
+        uint32_t op1 = isQ4K ? 12u : (isQ6K ? 14u : ((ctx->iq4nlOffsets.count(kOp) > 0) ? 9u : 1u));
+        for (uint32_t t0 = 0; t0 < n_tokens; t0 += step) {
+            uint32_t curM = std::min(step, n_tokens - t0);
             ++ctx->seq;
             for (int i = 0; i < NUM_SPE; ++i) {
                 uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
                 put_be32(slot + 0,  ctx->seq);
-                put_be32(slot + 4,  (curM == 1u) ? 1u : 6u);
+                put_be32(slot + 4,  (curM == 1u) ? op1 : 6u);
                 put_be32(slot + 8,  wEa);
                 put_be32(slot + 12, ctx->xdrJob.ea + t0 * ctx->xStrideBytes);
                 put_be32(slot + 16, ctx->xdrY.ea   + t0 * ctx->yStrideBytes);
@@ -358,7 +373,9 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
     if (itG == ctx->buffers.end() || itU == ctx->buffers.end()) return false;
 
     uint64_t tStartUs   = ctx->telem.now_us();
-    uint32_t stride     = q4_row_stride(cols);
+    uint64_t kSwi = (uint64_t(gate_buf_id) << 32) | uint32_t(gate_offset);
+    bool isQ4K = ctx->q4kOffsets.count(kSwi) > 0;
+    uint32_t stride     = isQ4K ? kquant_row_stride(cols, 144u) : q4_row_stride(cols);
     uint32_t rowsPerSpe = rows / NUM_SPE;
     uint32_t wGateEa    = itG->second.xdr.ea + uint32_t(gate_offset);
     uint32_t wUpEa      = itU->second.xdr.ea + uint32_t(up_offset);
@@ -372,7 +389,8 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
     for (int i = 0; i < NUM_SPE; ++i) {
         uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
         put_be32(slot + 0,  ctx->seq);
-        put_be32(slot + 4,  8u);
+        bool isIq = ctx->iq4nlOffsets.count(kSwi) > 0;
+        put_be32(slot + 4,  isQ4K ? 13u : (isIq ? 10u : 8u));
         put_be32(slot + 8,  wGateEa);
         put_be32(slot + 12, wUpEa);
         put_be32(slot + 16, ctx->xdrJob.ea);
@@ -407,7 +425,9 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
     if (it == ctx->buffers.end()) return false;
 
     uint64_t tStartUs = ctx->telem.now_us();
-    uint32_t stride = q4_row_stride(cols);
+    uint64_t kMat = (uint64_t(buffer_id) << 32) | uint32_t(offset);
+    bool isQ4K = ctx->q4kOffsets.count(kMat) > 0, isQ6K = ctx->q6kOffsets.count(kMat) > 0;
+    uint32_t stride = isQ4K ? kquant_row_stride(cols, 144u) : (isQ6K ? kquant_row_stride(cols, 210u) : q4_row_stride(cols));
     uint32_t baseEa = it->second.xdr.ea + uint32_t(offset);
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
@@ -422,13 +442,16 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
         uint32_t rowsPerSpe = tileRows / NUM_SPE;
         uint32_t wEa        = baseEa + r0 * stride;
 
-        for (uint32_t t0 = 0; t0 < n_tokens; t0 += 4u) {
-            uint32_t curM = std::min(4u, n_tokens - t0);
+        bool isSingleOnly = isQ4K || isQ6K || (ctx->iq4nlOffsets.count(kMat) > 0);
+        uint32_t step = isSingleOnly ? 1u : 4u;
+        uint32_t op1 = isQ4K ? 12u : (isQ6K ? 14u : ((ctx->iq4nlOffsets.count(kMat) > 0) ? 9u : 1u));
+        for (uint32_t t0 = 0; t0 < n_tokens; t0 += step) {
+            uint32_t curM = std::min(step, n_tokens - t0);
             ++ctx->seq;
             for (int i = 0; i < NUM_SPE; ++i) {
                 uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
                 put_be32(slot + 0,  ctx->seq);
-                put_be32(slot + 4,  (curM == 1u) ? 1u : 6u);
+                put_be32(slot + 4,  (curM == 1u) ? op1 : 6u);
                 put_be32(slot + 8,  wEa);
                 put_be32(slot + 12, ctx->xdrJob.ea + t0 * ctx->xStrideBytes);
                 put_be32(slot + 16, ctx->xdrY.ea   + t0 * ctx->yStrideBytes);
