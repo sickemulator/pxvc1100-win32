@@ -68,6 +68,23 @@ HICON make_spurs_chip_icon(COLORREF coreFill) {
     return ico;
 }
 
+#include "../include/pxvc_telemetry.hpp"
+static bool read_live_telemetry(uint32_t& loadPct, double& xdrMb, double& budgetMb, double& gflops) {
+    loadPct = 0u; xdrMb = 0.0; budgetMb = 94.0; gflops = 0.0;
+    HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\PxvcSpursTelemetryV1");
+    if (!h) return false;
+    const auto* v = static_cast<const pxvc::SpursTelemetry*>(MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(pxvc::SpursTelemetry)));
+    if (!v || v->magic != 0x53505531u) { if (v) UnmapViewOfFile(v); CloseHandle(h); return false; }
+    pxvc::SpursTelemetry s = *v; UnmapViewOfFile(v); CloseHandle(h);
+    xdrMb = double(s.xdrUsedBytes) / (1024.0 * 1024.0);
+    budgetMb = (s.xdrBudgetBytes > 0) ? (double(s.xdrBudgetBytes) / (1024.0 * 1024.0)) : 94.0;
+    uint64_t nowMs = GetTickCount64();
+    if (s.lastUpdateMs != 0 && nowMs >= s.lastUpdateMs && (nowMs - s.lastUpdateMs) <= 500ull) {
+        uint64_t sum = 0; for (int i = 0; i < 4; ++i) sum += (s.speLoadPct[i] > 100u ? 100u : s.speLoadPct[i]);
+        loadPct = uint32_t(sum / 4u); gflops = s.lastGflops;
+    }
+    return true;
+}
 CardState probe_card() {
     Device dev;
     dev.claimSession = false;
@@ -97,7 +114,7 @@ void update_tray(HWND hwnd) {
         wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Alive (4 SPEs @ 1.5 GHz, Ready)");
         break;
     case CardState::Busy:
-        g_nid.hIcon = g_icoCyan;
+        { uint32_t lp = 0; double xm = 0, bm = 94, gf = 0; if (read_live_telemetry(lp, xm, bm, gf)) swprintf_s(g_nid.szTip, L"PxVC1100: Active | SPE Load: %u%% | XDR: %.1f/%.0f MB | %.1f GFLOP/s", lp, xm, bm, gf); else wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Active (Inference Session Running)"); }
         wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Active (Inference Session Running)");
         break;
     case CardState::Standby:
@@ -125,7 +142,7 @@ void show_context_menu(HWND hwnd) {
     AppendMenuW(hMenu, MF_STRING | MF_DISABLED, 0, hdr);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_WAKE, L"Wake / Boot Firmware Now");
-    AppendMenuW(hMenu, MF_STRING | MF_DISABLED, IDM_TELEMETRY, L"SPE Core Load & Power Widget (Planned)");
+    { uint32_t lp = 0; double xm = 0, bm = 94, gf = 0; wchar_t tbuf[128]; if (read_live_telemetry(lp, xm, bm, gf)) swprintf_s(tbuf, L"SPE Load: %u%% (4x SPE) | XDR: %.1f / %.0f MB | %.1f GFLOP/s", lp, xm, bm, gf); else wcscpy_s(tbuf, L"SPE Telemetry: Idle (No Active Session)"); AppendMenuW(hMenu, MF_STRING | MF_DISABLED, IDM_TELEMETRY, tbuf); }
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"Exit Tray Monitor");
 
@@ -151,7 +168,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Probing...");
         Shell_NotifyIconW(NIM_ADD, &g_nid);
 
-        update_tray(hwnd);
+        SetTimer(hwnd, ID_TIMER_POLL, 500, nullptr);
         SetTimer(hwnd, ID_TIMER_POLL, 2000, nullptr);
         return 0;
 
