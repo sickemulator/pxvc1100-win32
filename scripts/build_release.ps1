@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $PSScriptRoot
-$version  = "0.2.1"
+$version  = "0.2.2"
 $baseVer  = "2.90.0"
 $relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
 $zipPath  = "$relDir.zip"
@@ -16,13 +16,14 @@ $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 g++ -O2 -march=native -fopenmp -std=c++20 -static -I"$root\include" "$root\src\pxvc_server.cpp" -o "$root\pxvc_server.exe" -lsetupapi -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "pxvc_server.exe build failed" }
 
-Write-Host "3. Staging minimal 0.2.1 server + LM Studio runtime payload..."
+Write-Host "3. Staging minimal 0.2.2 server + LM Studio runtime payload..."
 if (Test-Path $relDir) { Remove-Item $relDir -Recurse -Force }
 $subDirs = @("spu", "docs", "src", "include", "llama.cpp-backend\ggml-spursengine", "lmstudio-extension")
 foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d" | Out-Null }
 
 # Basic server + SPU kernels
-Copy-Item "$root\pxvc_server.exe" "$relDir\pxvc_server.exe" -Force
+Copy-Item "$root\pxvc_server.exe", "$root\pxvc_tray.exe" "$relDir\" -Force
+Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.elf", "$root\spu\llama_matmul_q8.elf" "$relDir\spu\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c" "$relDir\spu\" -Force
 

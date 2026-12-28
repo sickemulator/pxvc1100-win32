@@ -1,0 +1,153 @@
+# pxvc1100-win32 â€” LLM Inference on the 2008 Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000)
+
+> **Hardware Video Codec Documentation:** See the [SE1000 Hardware H.264 / MPEG-2 Codec Takeover Protocol](docs/codec_takeover_protocol.html) for verified MeP firmware opcodes (`0x38`â€“`0x4F`), XDR `I420` framebuffer layout, and 1+3 SPE streaming pipeline notes.
+
+Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4Ã— Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
+
+---
+
+## Verified Benchmark Results (4 Cell SPEs @ 1.5 GHz)
+
+| Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
+| :--- | :--- | :--- | :--- | :--- |
+| **SmolLM2-135M-Instruct** (`v0.2.0` OpenMP + Fused SwiGLU) | GGUF `Q4_0` (`-ngl 99 -nkvo`) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **348.61 tok/s** (`1,469.52 tok/s` prefill) |
+| **SmolLM2-135M-Instruct** (`v0.2.0` OpenMP + Fused SwiGLU) | GGUF `Q4_K_M` (`-ngl 99 -nkvo`) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **303.17 tok/s** (`1,068.39 tok/s` prefill) |
+| **SmolLM2-360M-Instruct** (`v0.2.0` OpenMP + Fused SwiGLU) | GGUF `Q4_K_M` (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 layers + SwiGLU on SPE, 22 + KV on Host | **119.48 tok/s** (`507.68 tok/s` prefill) |
+| **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **88.83 tok/s** (`63 tok in 709.2 ms`) |
+| **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **22.88 tok/s** (`63 tok in 2753.0 ms`) |
+| **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
+| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot "ffn_.*=CPU"`) | GGUF `Q8_0` (`--q8`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
+| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 70MB Cap) | GGUF `Q8_0` (`--q8`) | **69.75 MB** | 16/30 layers on SPE, 14/30 + `wcls` on Host | **8.28 tok/s** (`95 tok in 11470.1 ms`) |
+| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 96MB Cap) | GGUF `Q8_0` (`--q8`) | **95.91 MB** | 22/30 layers on SPE, 8/30 + `wcls` on Host | **6.45 tok/s** (`95 tok in 14725.4 ms`) |
+| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`) | GGUF `Q4_K` / `Q6_K` (`--q4`) | **67.50 MB** | 30/30 layers on SPE, `wcls` on Host OpenMP | **5.60 tok/s** (`95 tok in 16957.0 ms`) |
+| **SmolLM-135M** (`SmolLM-135M-Q4_0.gguf`) | GGUF `Q4_0` (`--q4`) | **67.50 MB** | 30/30 layers on SPE, `wcls` on Host OpenMP | **4.81 tok/s** (`63 tok in 13102.9 ms`) |
+
+
+---
+
+## Dual-GPU Speculative Decoding (`Vulkan0` + `SpursEngine0`)
+
+When `ggml-vulkan.dll` and `ggml-spursengine.dll` are linked together in `ggml_llamacpp.dll`, `llama-server.exe` exposes both your discrete GPU (`Vulkan0`) and the Toshiba SpursEngine SE1000 (`SpursEngine0`) simultaneously. Offloading the entire draft model (30/30 layers of `SmolLM2-135M-Instruct`, 67.50 MB) into the PxVC1100's 94 MB XDR DRAM leaves 100% of the primary GPU's VRAM and compute shaders free for the target model.
+
+### Verified Benchmark (`SmolLM2-1.7B-Instruct-Q4_K_M` Target + `SmolLM2-135M-Instruct` Draft)
+
+| Configuration | Target Device | Draft Device | Generation Speed | Latency / Token | Draft Acceptance | Speedup |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **19.45 tok/s** | 51.41 ms | â€” | 1.00Ã— |
+| **RX 480 + PxVC1100 (`v0.1.0` `Q4_K_M`)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ã— Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 31.56 ms | **48.96%** (mean len 3.94) | **1.63Ã— (+62.9%)** |
+| **RX 480 + PxVC1100 (`v0.2.0` `Q4_0` Fused)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ã— Cell SPEs) | **34.29 tok/s** | **29.16 ms** | **50.80%** (mean len 4.00) | **1.76Ã— (+76.3%)** |
+
+### Draft Model Selection & 94 MB XDR DRAM Budget Rule
+
+| Target Model (`Vulkan0`) | Draft Model (`SpursEngine0`) | Draft XDR Residency | Draft Acceptance | Baseline (`Vulkan0` Only) | Dual-GPU (`Vulkan0` + `SpursEngine0`) | Net Result |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-135M-Instruct (`Q4_0`)** | **100%** (30/30 layers, 67.50 MB) | **50.80%** (mean len 4.00) | 19.45 tok/s | **34.29 tok/s** | **1.76Ã— (+76.3%)** |
+| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-360M-Instruct (`Q4_K_M`, `-ngld 10`)** | **Partial** (10/32 layers, ~85.00 MB) | **65.00%** | 19.45 tok/s | **26.50 tok/s** | **1.36Ã— (+36.2%)** |
+| **Qwen2.5-Coder-7B-Instruct (`Q4_K_M`)** | **Qwen2.5-Coder-0.5B-Instruct (`Q4_K_M`)** | **Partial** (~16/24 layers, 142 MB > 94 MB) | **66.67%** (mean len 5.00) | 21.16 tok/s | 13.40 tok/s | ðŸ”´ **DO NOT USE** Spills > 94 MB XDR cap |
+
+### `Q4_0` vs. `Q4_K_M` & Speculation-Length Sweep (`SmolLM2-1.7B` Target + `SmolLM2-135M` Draft)
+
+| Draft Quant | `--spec-draft-n-max` | Generation Speed | Latency / Token | Draft Accepted / Gen | Acceptance Rate | Mean Accepted Len | Speedup vs. RX 480 (`19.45 tok/s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Q4_0`** (`v0.2.0` Fused SwiGLU + `RMS_NORM`) | **6** | **34.29 tok/s** | **29.16 ms** | `96 / 189` | **50.80%** | 4.00 | **1.76Ã— (+76.3%)** |
+| **`Q4_0`** (`v0.1.0` baseline) | **6** | **33.74 tok/s** | **29.64 ms** | `94 / 193` | **48.70%** | 3.85 | **1.73Ã— (+73.5%)** |
+| **`Q4_0`** (`v0.2.0` Fused SwiGLU) | **2** | **32.49 tok/s** | **30.78 ms** | `74 / 105` | **70.48%** | 2.40 | **1.67Ã— (+67.0%)** |
+| **`Q4_K_M`** | **2** | **32.31 tok/s** | **30.95 ms** | `75 / 103` | **72.82%** | 2.44 | **1.66Ã— (+66.1%)** |
+| **`Q4_K_M`** | **6** | **31.93 tok/s** | **31.32 ms** | `94 / 192` | **48.96%** | 3.94 | **1.64Ã— (+64.2%)** |
+| **`Q4_K_M`** | **4** | **31.46 tok/s** | **31.79 ms** | `89 / 150` | **59.33%** | 3.34 | **1.62Ã— (+61.7%)** |
+| **`Q4_K_M`** | **8** | **19.55 tok/s** | **51.15 ms** | `97 / 239` | **40.59%** | 4.23 | **1.01Ã— (+0.5%)** |
+
+> **Tuning Note (`--spec-draft-n-max`):** Keep `--spec-draft-n-max` between `2` and `6` on AMD Polaris GPUs (`RX 480`). At `n_max = 8` (`N = 9` verification tokens), `ggml-vulkan` crosses its `M = 8` small-batch shader threshold into a heavier tiled GEMM path, adding ~90 ms per verification step.
+
+### Dual-GPU CLI / Server Invocation
+
+```powershell
+llama-server.exe -m SmolLM2-1.7B-Instruct-Q4_K_M.gguf -md smollm2-135m-instruct-q4_0.gguf `
+  --spec-type draft-simple --device Vulkan0 --device-draft SpursEngine0 `
+  -ngl 99 -ngld 99 -nkvo --spec-draft-n-max 6 --no-spec-draft-backend-sampling
+```
+---
+
+## Binaries & Build Commands
+
+Compile with MSYS2 UCRT64 `g++` (`-O2 -march=native -fopenmp -std=c++20`) and the Cell SPU cross-compiler (`spu-gcc`):
+
+```powershell
+# 1. Cell SPU Q4_0 / Q8_0 / FP32 kernels (WSL Debian /opt/cell/toolchain)
+wsl -d Debian /opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.c -o /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.elf
+
+# 2. Llama2 .bin CLI runner (supports --fused5 --host-wcls --q8)
+g++ -O2 -march=native -fopenmp -std=c++20 -Iinclude src/pxvc_llama.cpp -o pxvc_llama.exe -lsetupapi
+
+# 3. Universal GGUF v3 CLI runner (supports F32, F16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q6_K + hybrid layer split)
+g++ -O2 -march=native -fopenmp -std=c++20 -Iinclude src/pxvc_gguf.cpp -o pxvc_gguf.exe -lsetupapi
+
+# 4. Unified Ollama (/api/*) & OpenAI (/v1/*) HTTP server (default port 11434)
+g++ -O2 -march=native -fopenmp -std=c++20 -Iinclude src/pxvc_server.cpp -o pxvc_server.exe -lsetupapi -lws2_32
+
+# 5. Contiguous XDR DRAM capacity probe
+g++ -O2 -std=c++20 -Iinclude src/pxvc_xdr_probe.cpp -o pxvc_xdr_probe.exe -lsetupapi
+
+# 6. ggml-spursengine backend C/C++ API + memory budget & ubatch GEMM test (94 MB XDR budget, 1 MB transient staging)
+g++ -O2 -march=native -std=c++20 -Iinclude src/ggml_spursengine.cpp src/test_ggml_spurs.cpp -o test_ggml_spurs.exe -lsetupapi
+```
+
+---
+
+## Quick Start
+
+```powershell
+# TinyStories-15M at 88.83 tok/s
+.\pxvc_llama.exe --fused5 --host-wcls -m .\(\models\stories15M.\)bin -i "Once upon a time" -n 64 -t 0.0
+
+# TinyStories-110M at 22.88 tok/s
+.\pxvc_llama.exe --fused5 --host-wcls -m .\(\models\stories110M.\)bin -i "Once upon a time" -n 64 -t 0.0
+
+# SmolLM2-135M-Instruct (Q4_K_M GGUF) at 4.83 tok/s
+.\pxvc_gguf.exe --q4 -m .\(\models\SmolLM2-135M-\)Instruct-Q4_K_M.gguf -i "Once upon a time, in a quiet forest, a wise old owl" -n 96
+
+# Serve over Ollama & OpenAI-compatible HTTP API on http://127.0.0.1:11434
+.\pxvc_server.exe --q4 -m .\(\models\SmolLM2-135M-\)Instruct-Q4_K_M.gguf
+```
+
+---
+
+## LM Studio Integration (`SpursEngine llama.cpp`)
+
+The `llama.cpp-backend/ggml-spursengine/` plugin builds as a drop-in dynamic `GGML_BACKEND_API_VERSION 3` backend (`ggml-spursengine.dll` + custom `ggml_llamacpp.dll` registry bridge) for **LM Studio (`0.4.32+`)** on Windows x64:
+
+```powershell
+# Compile ggml-spursengine.dll + ggml_llamacpp.dll and register the SpursEngine runtime in LM Studio
+powershell -ExecutionPolicy Bypass -File .\llama.cpp-backend\ggml-spursengine\install_lmstudio.ps1
+```
+
+* **Recommended LM Studio Settings:** Select **SpursEngine llama.cpp (Windows)** in **Developer -> Runtimes**, load `Q4_K_M` / `Q6_K` / `Q4_0` GGUF models, keep **Offload KV Cache to GPU Memory** and **Flash Attention** **OFF**, and cap **GPU Offload** so offloaded layers fit within the **94 MB XDR DRAM** budget (e.g., `10` layers for `SmolLM2-360M-Instruct-Q4_K_M`).
+* Full architectural walkthrough: [docs/lmstudio_takeover_protocol.html](docs/lmstudio_takeover_protocol.html).
+
+## Acknowledgments & References
+This project builds on open-source reverse engineering, compilers, and LLM runtimes across the Cell/B.E. and `ggml` ecosystems:
+* **`spursengine-linux`:** Linux kernel driver and user-space reverse-engineering of the Toshiba SpursEngine SE1000 (`sp3` IOCTLs, MeP firmware loading/boot sequence, and XDR DRAM mapping), which served as the protocol blueprint for `include/pxvc_transport.hpp`.
+* **IBM Cell Broadband Engine SDK (`spu-gcc` / `spu_intrinsics.h` / `spu_mfcio.h`):** SPU C/C++ cross-compiler toolchain, 128-bit SIMD intrinsics (`spu_madd`, `spu_shuffle`, `spu_convtf`), and MFC DMA channel primitives (`mfc_get`, `mfc_put`) used in `spu/llama_matmul_q4.c`.
+* **`llama.cpp` & `ggml` (`ggml-org/llama.cpp`):** GGUF file container specification, `Q4_0` / `Q4_K` / `Q6_K` block quantization formats, and the `GGML_BACKEND_API_VERSION 3` plugin interface (`llama.cpp-backend/ggml-spursengine/`).
+* **`llama2.c` (`karpathy/llama2.c`):** Clean reference Llama-2 forward-pass architecture and `.bin` checkpoint layout used for the standalone `pxvc_llama.exe` engine.
+* **Upstream Models:**
+  * `roneneldan/TinyStories` (`TinyStories-15M` and `TinyStories-110M`)
+  * `HuggingFaceTB/SmolLM-135M` and `HuggingFaceTB/SmolLM2-135M-Instruct` / `SmolLM2-360M-Instruct`
+
+## Verified Resilience & Fallback Behavior
+
+| Test Case | Trigger / Condition | Expected Behavior | Verified Result |
+| :--- | :--- | :--- | :---: |
+| **XDR Allocation Overflow (`> 94 MB`)** | `SmolLM2-360M-Instruct` (`~235 MB`) with `--device SpursEngine0 -ngl 99` | `ggml_backend_spurs_alloc_buffer` rejects overflow cleanly; remaining layers spill to CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
+| **Accelerator Unavailable** | `SPURS_ELF_PATH` set to missing firmware with `-ngl 99` | `spurs_reg_dev_count()` returns `0` with zero crash; `llama-server.exe` runs on CPU | **Pass** (`2 + 2 is 4.`) |
+| **Hybrid SPU + CPU Fallback** | `SmolLM2-360M-Instruct` with `--device SpursEngine0 -ngl 10` | Top 10 layers run on `SpursEngine0`; remaining 22 layers + KV execute on host CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
+
+## Release v0.2.1 Package & Prerequisites
+
+> **Model Weights Not Included:** GGUF model files are **not** bundled in the release archive. Download a compatible model (such as `SmolLM2-135M-Instruct-Q4_0.gguf` or `SmolLM2-360M-Instruct-Q4_K_M.gguf`) from Hugging Face and pass it explicitly via `-m`.
+
+### Hardware & Software Prerequisites (Not Bundled)
+- **Hardware & Driver:** 64-bit Windows 10/11 PC with a **Leadtek WinFast PxVC1100** (Toshiba SpursEngine SE1000) PCIe card and working SpursEngine kernel driver.
+- **Standalone Server (`pxvc_server.exe`):** Self-contained static x64 binary; resolves `spu\llama_matmul_q4.elf` automatically relative to the executable (or via `--elf <path>` / `SPURS_ELF_PATH`) and binds strictly to loopback (`http://127.0.0.1:11434`, configurable with `-p <port>`).
+- **LM Studio Runtime (`install_release.ps1`):** Requires **LM Studio 0.4.32+** with the matching **Vulkan llama.cpp (Windows) v2.90.0** runtime already installed as the base template. Run via `powershell -ExecutionPolicy Bypass -File .\install_release.ps1`.
+- **Building from Source (`install_lmstudio.ps1`):** Requires MSYS2 UCRT64 `g++`, a matching `llama.cpp` source checkout (`-LlamaCppRoot`), and the IBM Cell `spu-gcc` toolchain (under WSL) if recompiling `.elf` kernels.

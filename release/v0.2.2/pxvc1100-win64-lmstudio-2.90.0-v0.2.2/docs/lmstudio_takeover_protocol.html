@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PxVC1100 / SpursEngine SE1000 â€” LM Studio Runtime Takeover Protocol</title>
+<style>
+  :root { --bg:#0f1318; --card:#161c24; --border:#2a3441; --text:#e6edf3; --muted:#8b949e; --accent:#38bdf8; --green:#3fb950; --amber:#d29922; --code:#0b0e12; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:2.5rem 1.25rem; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.65; }
+  .container { max-width:980px; margin:0 auto; }
+  header { border-bottom:1px solid var(--border); padding-bottom:1.5rem; margin-bottom:2rem; }
+  .badge { display:inline-block; background:rgba(56,189,248,.14); color:var(--accent); border:1px solid rgba(56,189,248,.35); padding:.2rem .65rem; border-radius:999px; font-size:.8rem; font-weight:600; margin-bottom:.75rem; }
+  h1 { margin:0 0 .5rem; font-size:1.85rem; line-height:1.25; }
+  .subtitle { color:var(--muted); margin:0; }
+  h2 { margin-top:2.2rem; margin-bottom:.85rem; font-size:1.3rem; color:#fff; border-left:4px solid var(--accent); padding-left:.75rem; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:1.2rem 1.45rem; margin-bottom:1.2rem; }
+  ul { padding-left:1.35rem; margin:.5rem 0; }
+  li { margin-bottom:.4rem; }
+  code { font-family:"Cascadia Code",Consolas,monospace; background:var(--code); border:1px solid var(--border); padding:.1rem .35rem; border-radius:5px; font-size:.88em; color:#79c0ff; }
+  pre { background:var(--code); border:1px solid var(--border); border-radius:8px; padding:1rem 1.15rem; overflow-x:auto; font-family:"Cascadia Code",Consolas,monospace; font-size:.86rem; color:#c9d1d9; }
+  table { width:100%; border-collapse:collapse; margin:1rem 0 1.4rem; background:var(--card); border:1px solid var(--border); border-radius:8px; overflow:hidden; font-size:.92rem; }
+  th, td { padding:.65rem .85rem; text-align:left; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { background:#1d2530; color:#fff; font-weight:600; }
+  tr:last-child td { border-bottom:none; }
+  .st-ok { color:var(--green); font-weight:600; }
+  footer { margin-top:2.5rem; padding-top:1.1rem; border-top:1px solid var(--border); color:var(--muted); font-size:.85rem; display:flex; justify-content:space-between; }
+  a { color:var(--accent); text-decoration:none; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="badge">GGML BACKEND &amp; LM STUDIO INTEGRATION</div>
+    <h1>Toshiba SpursEngine SE1000 (WinFast PxVC1100)<br>LM Studio Runtime Takeover Protocol</h1>
+    <p class="subtitle">Injecting a native <code>GGML_BACKEND_API_VERSION 3</code> Cell SPE accelerator DLL into LM Studio's <code>llama.cpp</code> engine runtime on Windows x64.</p>
+  </header>
+
+  <h2>1. LM Studio Engine Architecture &amp; Discovery Invariants</h2>
+  <div class="card">
+    <ul>
+      <li><strong>User-Space Extension Directory:</strong> LM Studio (<code>v0.4.32+</code>) discovers all <code>llama.cpp</code> engines under <code>%USERPROFILE%\.lmstudio\extensions\backends\</code> and indexes them via <code>llmster.exe</code> into <code>%USERPROFILE%\.lmstudio\.internal\internal-engine-index.json</code>.</li>
+      <li><strong>GPU-Enabled Template Requirement:</strong> LM Studio's CPU-only engine (<code>llama.cpp-win-x86_64-avx2</code>) omits GPU device enumeration. Cloning <code>llama.cpp-win-x86_64-vulkan-avx2-2.90.0</code> provides GPU-aware <code>llama.dll</code>, <code>llama-server.exe</code>, and <code>llm_engine_vulkan.node</code> binaries that enumerate <code>GGML_BACKEND_DEVICE_TYPE_GPU</code> devices and honor <code>--gpu-layers</code> (<code>-ngl</code>).</li>
+      <li><strong>Static Registry Bridge (<code>ggml_llamacpp.dll</code>):</strong> LM Studio's <code>ggml_llamacpp.dll</code> is compiled from <code>ggml-backend-reg.cpp</code> without wildcard directory scanning. Rebuilding <code>ggml_llamacpp.dll</code> with <code>-DGGML_USE_CPU -DGGML_USE_SPURSENGINE</code> linked against <code>ggml-base.dll</code>, <code>ggml-cpu.dll</code>, and <code>ggml-spursengine.dll</code> registers <code>SpursEngine0</code> at startup.</li>
+      <li><strong>Strict JSON &amp; Schema Invariants:</strong>
+        <ul>
+          <li>All JSON files (<code>backend-manifest.json</code>, <code>display-data.json</code>, <code>engine-protocol-server-artifacts.json</code>, <code>backend-preferences-v2.json</code>) <strong>must be UTF-8 without BOM</strong>; Node.js <code>JSON.parse()</code> rejects UTF-8 BOM (<code>0xEF 0xBB 0xBF</code>).</li>
+          <li><code>backend-manifest.json</code> restricts <code>gpu.framework</code> to a fixed enum (<code>CUDA</code>, <code>Vulkan</code>, <code>Metal</code>, <code>ROCm</code>, <code>OpenCL</code>). Omitting the top-level <code>gpu</code> object while keeping <code>GGML_BACKEND_DEVICE_TYPE_GPU</code> in <code>ggml-spursengine.dll</code> passes manifest validation and preserves full <code>-ngl</code> offloading.</li>
+          <li><code>engine-protocol-server-artifacts.json</code> must list <code>ggml-spursengine.dll</code>, <code>llama_matmul_q4.elf</code>, and <code>libwinpthread-1.dll</code> while removing <code>ggml-vulkan.dll</code>.</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+
+  <h2>2. GGML Graph Scheduler &amp; Hybrid Memory Partitioning</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Dynamic Firmware Resolution:</strong> <code>ggml-spursengine.dll</code> resolves <code>llama_matmul_q4.elf</code> next to itself via <code>GetModuleHandleExA</code> + <code>GetModuleFileNameA</code> (falling back to <code>C:\SpursEngine\Projects\pxvc1100-win32\spu\llama_matmul_q4.elf</code>).</li>
+      <li><strong>Host-Backed KV Cache + XDR Weight Partitioning:</strong> Model weight tensors (native <code>Q4_0</code>, <code>IQ4_NL</code>, <code>IQ4_XS</code>, <code>Q4_K</code>, <code>Q6_K</code>, and <code>F32</code>) reside inside the <code>94.00 MB</code> XDR DRAM aperture (<code>ea = 0x10000000</code>), while KV cache tensors (<code>cache_k_l*</code>, <code>cache_v_l*</code>) use aligned host RAM (<code>hostPtr != nullptr</code>). Returning <code>true</code> from <code>spurs_buft_is_host()</code> and for <code>GGML_OP_NONE</code> allows CPU <code>SET_ROWS</code> and attention to operate directly on host KV cache while routing offloaded <code>GGML_OP_MUL_MAT</code> ops to the 4 SPEs.</li>
+      <li><strong>Cross-ABI Linking:</strong> Built with MSYS2 UCRT64 <code>g++ -O2 -march=native -shared -std=c++20 -static-libgcc -static-libstdc++</code> directly against LM Studio's MSVC <code>ggml-base.dll</code> via <code>GGML_BACKEND_API_VERSION 3</code>.</li>
+    </ul>
+  </div>
+
+  <h2>3. Optimal LM Studio Load Configuration</h2>
+  <table>
+    <thead><tr><th>Parameter</th><th>Recommended Value</th><th>Hardware Rationale</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Runtime Engine</strong></td><td><code>SpursEngine llama.cpp (Windows) v2.90.0</code></td><td>Routes offloaded <code>MUL_MAT</code> layers to <code>SpursEngine0</code> (4&times; SPE @ 1.5 GHz).</td></tr>
+      <tr><td><strong>Quantization</strong></td><td><code>Q4_K_M</code>, <code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, or <code>Q4_0</code></td><td>Native SPU microcode (zero <code>amax/7</code> loss); <code>Q5_K</code> (planned <code>v0.2.x</code>), <code>Q8_0</code>, and MoE fall back cleanly.</td></tr>
+      <tr><td><strong>GPU Offload (<code>-ngl</code>)</strong></td><td>All layers (&le; 90 MB) or <code>10</code> layers (360M <code>Q4_K_M</code>)</td><td>Stays strictly within the <code>94.00 MB</code> XDR DRAM weight budget.</td></tr>
+      <tr><td><strong>Offload KV Cache to GPU</strong></td><td><span class="st-ok">OFF</span></td><td>Keeps KV cache in system RAM for CPU attention and reserves 94 MB XDR for weights.</td></tr>
+      <tr><td><strong>Flash Attention</strong></td><td><span class="st-ok">OFF</span></td><td>Avoids split-device fused-attention fallback across <code>SpursEngine0</code> and <code>CPU</code>.</td></tr>
+      <tr><td><strong>Eval Batch Size (<code>n_batch</code>)</strong></td><td><code>128</code> &ndash; <code>256</code></td><td>Engages the 4-token micro-tiled SPU kernel (<code>cmd = 6</code>) during prompt prefill.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>4. Verified LM Studio Telemetry &amp; Deployment</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Unified Live Telemetry &amp; Tray HUD:</strong> All runtimes (LM Studio, <code>llama.cpp</code>, <code>pxvc_server.exe</code>, <code>pxvc_gguf.exe</code>) publish rolling SPE duty cycle, XDR usage, and GFLOP/s to <code>Local\PxvcSpursTelemetryV1</code> for <code>pxvc_tray.exe</code> (500 ms idle decay).</li>
+<li><strong>Device Survey:</strong> <code>SpursEngine0: Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000, 4x SPE) (94 MiB, 94 MiB free)</code></li>
+      <li><strong>SmolLM2-360M-Instruct-Q4_K_M.gguf (<code>-ngl 10</code>):</strong> <strong>426.87 tok/s</strong> prompt eval (<code>74 tok</code>), <strong>103.38&ndash;113.26 tok/s</strong> token generation (<code>122 tok</code>, <code>0</code> graph reallocs).</li>
+    </ul>
+    <pre>powershell -ExecutionPolicy Bypass -File .\llama.cpp-backend\ggml-spursengine\install_lmstudio.ps1</pre>
+  </div>
+
+  <footer>
+    <span>Repository: <code>pxvc1100-win32</code> &mdash; LM Studio 0.4.32+ / llama.cpp Runtime 2.90.0</span>
+    <a href="../README.md">&larr; Back to README.md</a>
+  </footer>
+</div>
+</body>
+</html>
