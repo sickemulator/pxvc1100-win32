@@ -310,7 +310,7 @@ public:
             if (done) break;
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
-        for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
+        for (int i = 0; i < NUM_SPE; ++i) { uint32_t st = be32(dmaStat + i * 128 + 8); if (st != 0u) { std::fprintf(stderr, "\n[fused5 fault] SPE %d stat=0x%08X seq=%u\n", i, st, seq); wedged = true; return false; } }
         telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(n) * double(d));
         return true;
     }
@@ -368,7 +368,14 @@ public:
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x_in, dim, xOff, xBytesAligned);
         ++seq;
-        uint32_t dStride = row_stride(dim), hStride = row_stride(hiddenDim);
+        auto meta_for = [&](uint32_t off, uint32_t cols) -> std::pair<uint32_t, uint32_t> {
+            auto it = nativeMeta.find(off);
+            if (it == nativeMeta.end()) return {0u, row_stride(cols)};
+            uint8_t qt = uint8_t(it->second.first & 0xFFu);
+            return {uint32_t(pxvc::find_spurs_quant_by_qtype(qt)->fused5Qtype), it->second.second};
+        };
+        auto mWo = meta_for(woOff, dim), mW13 = meta_for(w13Off, dim), mW2 = meta_for(w2Off, hiddenDim), mNw = meta_for(nextWOff, dim);
+        uint32_t packedMode = (mode & 0xFFu) | (mWo.first << 8) | (mW13.first << 12) | (mW2.first << 16) | (mNw.first << 20);
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = dmaJob + maxInBytes + i * 128;
             put_be32(slot + 0,  seq); put_be32(slot + 4, 5u); put_be32(slot + 8, xdrW.ea + woOff);
@@ -376,10 +383,12 @@ public:
             put_be32(slot + 16, (mode & F5_LAYER) ? xdrRes.ea : (xdrJob.ea + xOff));
             put_be32(slot + 20, xdrY.ea); put_be32(slot + 24, dim); put_be32(slot + 28, hiddenDim);
             put_be32(slot + 32, xdrW.ea + w13Off); put_be32(slot + 36, xdrW.ea + w2Off);
-            put_be32(slot + 40, xdrNorm.ea + ffnNormByteOff); put_be32(slot + 44, dStride); put_be32(slot + 48, hStride);
+            put_be32(slot + 40, xdrNorm.ea + ffnNormByteOff); put_be32(slot + 44, mWo.second); put_be32(slot + 48, mW2.second);
             put_be32(slot + 52, xdrScratch.ea); put_be32(slot + 56, 0u); put_be32(slot + 60, uint32_t(i));
-            put_be32(slot + 64, mode); put_be32(slot + 68, xdrNorm.ea + nextNormByteOff);
+            put_be32(slot + 64, packedMode); put_be32(slot + 68, xdrNorm.ea + nextNormByteOff);
             put_be32(slot + 72, xdrW.ea + nextWOff); put_be32(slot + 76, nextRows); put_be32(slot + 80, xdrRes.ea);
+            put_be32(slot + 84, mW13.second); put_be32(slot + 88, mNw.second);
+            put_be32(slot + 84, mW13.second); put_be32(slot + 88, mNw.second);
         }
         if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) { wedged = true; return false; }
         for (int p = 0; p < 3000; ++p) _mm_pause();
@@ -393,7 +402,7 @@ public:
             if (done) break;
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
-        for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
+        for (int i = 0; i < NUM_SPE; ++i) { uint32_t st = be32(dmaStat + i * 128 + 8); if (st != 0u) { std::fprintf(stderr, "\n[fused5 fault] SPE %d stat=0x%08X seq=%u\n", i, st, seq); wedged = true; return false; } }
         telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(dim) * double(dim + 2 * hiddenDim + nextRows));
         if (nextRows > 0) {
             uint32_t outBytes = (nextRows * 4u + 127u) & ~127u;
@@ -787,7 +796,7 @@ int main(int argc, char** argv) {
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
-    bool canFused5 = !noFused5 && nativeMeta.empty() && (qmode == SpuMatmulPool::QuantMode::Q4) && (spuTensors == 7 * cfg.n_layers) &&
+    bool canFused5 = !noFused5 && (qmode == SpuMatmulPool::QuantMode::Q4) && (spuTensors == 7 * cfg.n_layers) &&
                      ((cfg.dim & 15) == 0) && ((cfg.hidden_dim & 15) == 0) && (((cfg.dim + 2 * kv_dim) & 15) == 0) &&
                      (cfg.dim <= 2048) && (cfg.hidden_dim <= 2048) && (!wclsOnSpu || ((cfg.vocab_size & 15) == 0 && cfg.vocab_size <= 65536));
     if (canFused5) {
