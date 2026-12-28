@@ -236,7 +236,7 @@ static inline float dot_iq4xs_row(const unsigned char *row_bytes, const vec_floa
         float d = spu_fp16_le_to_f32(blk[0], blk[1]);
         unsigned int scales_h = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);
         const unsigned char *scales_l = blk + 4;
-        const vec_uchar16 *qvecs = (const vec_uchar16 *)(blk + 8);
+        vec_uchar16 qvecs[8]; __builtin_memcpy(qvecs, blk + 8, 128);
         const vec_float4 *xb0 = vx + (b << 6);
         for (unsigned int ib = 0u; ib < 8u; ++ib) {
             unsigned int ls = ((scales_l[ib >> 1] >> (4u * (ib & 1u))) & 0x0Fu) | (((scales_h >> (2u * ib)) & 3u) << 4);

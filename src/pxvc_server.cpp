@@ -8,8 +8,11 @@
 #include "../include/pxvc_transport.hpp"
 #include "../include/pxvc_telemetry.hpp"
 #include "../include/pxvc_kquants.hpp"
+#include "../include/pxvc_quant_layout.hpp"
 #include "../include/pxvc_kquants.hpp"
+#include "../include/pxvc_quant_layout.hpp"
 #include "../include/pxvc_kquants.hpp"
+#include "../include/pxvc_quant_layout.hpp"
 #include <algorithm>
 #include <omp.h>
 #include <immintrin.h>
@@ -138,25 +141,12 @@ public:
 
     static uint32_t q8_row_stride(uint32_t n) { return ((((n >> 5) * 4u + 15u) & ~15u) + n + 127u) & ~127u; }
     static uint32_t q4_row_stride(uint32_t n) { return ((((n >> 5) * 4u + 15u) & ~15u) + (n >> 1) + 127u) & ~127u; }
-    static uint32_t kquant_row_stride(uint32_t n, uint32_t b) { return (((n >> 8) * b) + 15u) & ~15u; }
-    static uint32_t pack_quant_geom(uint32_t t, uint32_t cols) {
-        if (t == 20u) return 1u | (32u << 8) | (18u << 20);
-        if ((cols & 255u) != 0u) return 0u;
-        if (t == 12u) return 2u | (256u << 8) | (144u << 20);
-        if (t == 14u) return 3u | (256u << 8) | (210u << 20);
-        if (t == 23u) return 4u | (256u << 8) | (136u << 20);
-        if (t == 13u) return 5u | (256u << 8) | (176u << 20);
-        return 0u;
-    }
     static uint32_t tensor_row_stride(uint32_t t, uint32_t cols, QuantMode mode) {
-        if (mode == QuantMode::Q4 && (cols & 255u) == 0u) {
-            if (t == 12u) return kquant_row_stride(cols, 144u);
-            if (t == 14u) return kquant_row_stride(cols, 210u);
-            if (t == 23u) return kquant_row_stride(cols, 136u);
+        if (mode == QuantMode::Q4) {
+            if (const auto* fmt = pxvc::find_spurs_quant(t, cols)) return fmt->row_stride(cols);
         }
         return (mode == QuantMode::Q4) ? q4_row_stride(cols) : (mode == QuantMode::Q8) ? q8_row_stride(cols) : (cols * 4u);
     }
-
 
     uint32_t row_stride(uint32_t n) const {
         if (qmode == QuantMode::Q8) return q8_row_stride(n);
@@ -212,29 +202,15 @@ public:
         arena.resize(size_t(start) + size_t(rows) * stride, 0);
         f.seekg(std::streamoff(dataStart + info.offset), std::ios::beg);
 
-        if ((info.type == GGML_Q4_0 || info.type == 20u) && mode == QuantMode::Q4) {
-            std::vector<uint8_t> raw(numBlocks * 18u);
-            for (uint32_t r = 0; r < rows; ++r) {
-                f.read(reinterpret_cast<char*>(raw.data()), raw.size());
-                uint8_t* dstRow = arena.data() + start + size_t(r) * stride;
-                uint8_t* qDst = dstRow + scalesBytes;
-                for (uint32_t b = 0; b < numBlocks; ++b) {
-                    const uint8_t* blk = raw.data() + b * 18u;
-                    put_be32(dstRow + b * 4, f2be(fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8))));
-                    int w32[32];
-                    for (int j = 0; j < 16; ++j) {
-                        w32[j]      = (int(blk[2 + j] & 0x0F) - 8) & 0x0F;
-                        w32[16 + j] = (int((blk[2 + j] >> 4) & 0x0F) - 8) & 0x0F;
-                    }
-                    for (int k = 0; k < 16; ++k) qDst[b * 16 + k] = uint8_t(w32[2 * k] | (w32[2 * k + 1] << 4));
+        if (mode == QuantMode::Q4) {
+            if (const auto* fmt = pxvc::find_spurs_quant(info.type, cols)) {
+                std::vector<uint8_t> raw(fmt->raw_row_bytes(cols));
+                for (uint32_t r = 0; r < rows; ++r) {
+                    f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+                    pxvc::repack_quant_row(*fmt, raw.data(), arena.data() + start + size_t(r) * stride, cols, fp16_to_fp32);
                 }
+                return start;
             }
-            return start;
-        }
-        if (mode == QuantMode::Q4 && (cols & 255u) == 0u && (info.type == 12u || info.type == 14u || info.type == 23u)) {
-            size_t rawB = (info.type == 12u) ? ((cols >> 8) * 144u) : ((info.type == 14u) ? ((cols >> 8) * 210u) : ((cols >> 8) * 136u));
-            for (uint32_t r = 0; r < rows; ++r) f.read(reinterpret_cast<char*>(arena.data() + start + size_t(r) * stride), rawB);
-            return start;
         }
         std::vector<float> rowF32(cols);
         for (uint32_t r = 0; r < rows; ++r) {
@@ -732,10 +708,12 @@ UnifiedTokenizer tok;
                 if (wantSpu && (bigWBytes.size() + needBytes <= (96u * 1024u * 1024u))) {
                     spuOff = SpuMatmulPool::repack_gguf_tensor(f, dataStart, info, bigWBytes, qmode);
                     if (qmode == SpuMatmulPool::QuantMode::Q4) {
-                        if (info.type == 20u) nativeMeta[spuOff] = {9u, rStride};
-                        else if (info.type == 12u && (cols & 255u) == 0u) nativeMeta[spuOff] = {12u, rStride};
-                        else if (info.type == 14u && (cols & 255u) == 0u) nativeMeta[spuOff] = {14u, rStride};
-                        else if (info.type == 23u && (cols & 255u) == 0u) nativeMeta[spuOff] = {15u, rStride};
+                        if (const auto* fmt = pxvc::find_spurs_quant(info.type, cols)) {
+                            if (fmt->qtype != 0u) nativeMeta[spuOff] = {fmt->geom_word(), rStride};
+                            std::printf("[quant] %-32s (type=%2u, %ux%u) -> native(%s, stride=%u)\n", tname.c_str(), info.type, cols, rows, fmt->name, rStride);
+                        } else {
+                            std::printf("[quant] %-32s (type=%2u, %ux%u) -> fallback(amax/7, stride=%u)\n", tname.c_str(), info.type, cols, rows, rStride);
+                        }
                     }
                     ++spuTensors;
                 } else {

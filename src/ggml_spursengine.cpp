@@ -2,6 +2,7 @@
 #include "../include/pxvc_transport.hpp"
 #include "../include/pxvc_kquants.hpp"
 #include "../include/pxvc_telemetry.hpp"
+#include "../include/pxvc_quant_layout.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -55,11 +56,7 @@ struct ggml_backend_spurs_context {
     TelemetryWriter telem;
     uint32_t nextBufId       = 1;
     std::unordered_map<uint32_t, ManagedBuffer> buffers;
-    std::unordered_set<uint64_t> iq4nlOffsets;
-    std::unordered_set<uint64_t> q4kOffsets;
-    std::unordered_set<uint64_t> q6kOffsets;
-    std::unordered_set<uint64_t> iq4xsOffsets;
-    std::unordered_set<uint64_t> q5kOffsets;
+    std::unordered_map<uint64_t, const pxvc::SpursQuantFormat*> tensorFormats;
 };
 
 extern "C" {
@@ -221,35 +218,32 @@ inline float fp16_to_fp32_spurs(uint16_t h) {
     float out; std::memcpy(&out, &f, 4); return out;
 }
 
-bool ggml_backend_spurs_set_tensor_q4_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
-                                             const void* src_q4_0, uint32_t rows, uint32_t cols) {
-    if (!ctx || !src_q4_0 || (cols & 31u) != 0u) return false;
+static bool upload_spurs_quant_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, uint32_t ggml_type, const void* src_blocks, uint32_t rows, uint32_t cols) {
+    if (!ctx || !src_blocks) return false;
+    const auto* fmt = pxvc::find_spurs_quant(ggml_type, cols);
+    if (!fmt) return false;
     auto it = ctx->buffers.find(buffer_id);
     if (it == ctx->buffers.end()) return false;
-    uint32_t nb = cols >> 5, sb = (nb * 4u + 15u) & ~15u, stride = q4_row_stride(cols);
+    uint32_t stride = fmt->row_stride(cols);
+    size_t srcRowBytes = fmt->raw_row_bytes(cols);
     if (offset + size_t(rows) * stride > it->second.requestedBytes) return false;
-    const auto* srcBytes = static_cast<const uint8_t*>(src_q4_0);
+    const auto* srcBase = static_cast<const uint8_t*>(src_blocks);
     uint32_t rowsPerChunk = std::max(1u, uint32_t(SPURS_STAGING_CHUNK_BYTES / stride));
     for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {
         uint32_t chunkRows = std::min(rowsPerChunk, rows - r0), chunkBytes = chunkRows * stride;
-        std::memset(ctx->staging, 0, chunkBytes);
         for (uint32_t r = 0; r < chunkRows; ++r) {
-            const uint8_t* sRow = srcBytes + size_t(r0 + r) * (nb * 18u);
-            uint8_t* dRow = ctx->staging + size_t(r) * stride;
-            for (uint32_t b = 0; b < nb; ++b) {
-                uint16_t d16 = uint16_t(sRow[b * 18]) | (uint16_t(sRow[b * 18 + 1]) << 8);
-                put_be32(dRow + b * 4, f2be(fp16_to_fp32_spurs(d16)));
-                std::memcpy(dRow + sb + b * 16, sRow + b * 18 + 2, 16);
-            }
+            pxvc::repack_quant_row(*fmt, srcBase + size_t(r0 + r) * srcRowBytes, ctx->staging + size_t(r) * stride, cols, fp16_to_fp32_spurs);
         }
         if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride), ctx->staging, chunkBytes, true) != 0) return false;
     }
+    ctx->tensorFormats[(uint64_t(buffer_id) << 32) | uint32_t(offset)] = fmt;
     return true;
 }
+bool ggml_backend_spurs_set_tensor_q4_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, const void* src_q4_0, uint32_t rows, uint32_t cols) {
+    return upload_spurs_quant_blocks(ctx, buffer_id, offset, 2u, src_q4_0, rows, cols);
+}
 bool ggml_backend_spurs_set_tensor_iq4nl_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, const void* src_iq4_nl, uint32_t rows, uint32_t cols) {
-    if (!ggml_backend_spurs_set_tensor_q4_blocks(ctx, buffer_id, offset, src_iq4_nl, rows, cols)) return false;
-    ctx->iq4nlOffsets.insert((uint64_t(buffer_id) << 32) | uint32_t(offset));
-    return true;
+    return upload_spurs_quant_blocks(ctx, buffer_id, offset, 20u, src_iq4_nl, rows, cols);
 }
 bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                       const float* src_f32, uint32_t rows, uint32_t cols) {
@@ -291,40 +285,14 @@ bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_
 }
 
 bool ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, uint32_t ggml_type, const void* src_kquant, uint32_t rows, uint32_t cols) {
-    if (!ctx || !src_kquant || (cols & 255u) != 0u) return false;
-    auto it = ctx->buffers.find(buffer_id);
-    if (it == ctx->buffers.end()) return false;
-    size_t srcRowBytes = (ggml_type == 12u) ? ((size_t(cols) >> 8) * 144u) : ((ggml_type == 13u) ? ((size_t(cols) >> 8) * 176u) : ((ggml_type == 14u) ? ((size_t(cols) >> 8) * 210u) : ((ggml_type == 23u) ? ((size_t(cols) >> 8) * 136u) : 0u)));
-    if (srcRowBytes == 0u) return false;
-
-    uint32_t dstStride = kquant_row_stride(cols, (ggml_type == 12u) ? 144u : ((ggml_type == 13u) ? 176u : ((ggml_type == 14u) ? 210u : 136u)));
-    if (offset + size_t(rows) * dstStride > it->second.requestedBytes) return false;
-
-    const auto* srcBase = static_cast<const uint8_t*>(src_kquant);
-    uint32_t rowsPerChunk = std::max(1u, uint32_t(SPURS_STAGING_CHUNK_BYTES / dstStride));
-    for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {
-        uint32_t chunkRows = std::min(rowsPerChunk, rows - r0), chunkBytes = chunkRows * dstStride;
-        std::memset(ctx->staging, 0, chunkBytes);
-        for (uint32_t r = 0; r < chunkRows; ++r) {
-            std::memcpy(ctx->staging + size_t(r) * dstStride, srcBase + size_t(r0 + r) * srcRowBytes, srcRowBytes);
-        }
-        if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * dstStride), ctx->staging, chunkBytes, true) != 0) return false;
-    }
-    uint64_t key = (uint64_t(buffer_id) << 32) | uint32_t(offset);
-    if (ggml_type == 12u) ctx->q4kOffsets.insert(key); else if (ggml_type == 13u) ctx->q5kOffsets.insert(key); else if (ggml_type == 14u) ctx->q6kOffsets.insert(key); else ctx->iq4xsOffsets.insert(key);
-    return true;
+    return upload_spurs_quant_blocks(ctx, buffer_id, offset, ggml_type, src_kquant, rows, cols);
 }
 
 struct SpursQuantDesc { uint8_t qtype; uint16_t blockElems; uint16_t blockBytes; uint32_t stride; uint32_t geomWord; };
 static inline SpursQuantDesc resolve_quant_desc(const ggml_backend_spurs_context* ctx, uint64_t key, uint32_t cols) {
-    uint8_t qt = 0u; uint16_t be = 32u, bb = 18u; uint32_t st = q4_row_stride(cols);
-    if (ctx->iq4nlOffsets.count(key) > 0)      { qt = 1u; }
-    else if (ctx->q4kOffsets.count(key) > 0)   { qt = 2u; be = 256u; bb = 144u; st = kquant_row_stride(cols, 144u); }
-    else if (ctx->q6kOffsets.count(key) > 0)   { qt = 3u; be = 256u; bb = 210u; st = kquant_row_stride(cols, 210u); }
-    else if (ctx->iq4xsOffsets.count(key) > 0) { qt = 4u; be = 256u; bb = 136u; st = kquant_row_stride(cols, 136u); }
-    else if (ctx->q5kOffsets.count(key) > 0)   { qt = 5u; be = 256u; bb = 176u; st = kquant_row_stride(cols, 176u); }
-    uint32_t gw = uint32_t(qt) | (uint32_t(be) << 8) | (uint32_t(bb) << 20);
-    return { qt, be, bb, st, gw };
+    auto it = ctx->tensorFormats.find(key);
+    const auto* fmt = (it != ctx->tensorFormats.end()) ? it->second : &pxvc::kSpursQuantFormats[0];
+    return { fmt->qtype, fmt->blockElems, fmt->blockBytes, fmt->row_stride(cols), fmt->geom_word() };
 }
 
 bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src_x, uint32_t cols, uint32_t n_tokens, const spurs_batch_op* ops, uint32_t n_ops) {

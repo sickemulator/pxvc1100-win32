@@ -2,6 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "ggml_spursengine.h"
+#include "pxvc_quant_layout.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
