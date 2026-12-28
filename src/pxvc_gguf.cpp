@@ -2,6 +2,7 @@
 // PART 1: Native GGUF v2/v3 Parser & FP16/Quantized Tensor Repacker for PxVC1100
 // ============================================================================
 #include "../include/pxvc_transport.hpp"
+#include "../include/pxvc_telemetry.hpp"
 #include "../include/pxvc_kquants.hpp"
 #include <algorithm>
 #include <omp.h>
@@ -317,6 +318,7 @@ public:
     }
 
     bool wedged = false;
+    pxvc::TelemetryWriter telem;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> nativeMeta;
     bool dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
         if (wedged) return false;
@@ -336,6 +338,7 @@ public:
                         : dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
         if (xrc != 0) { wedged = true; return false; }
         for (int p = 0; p < 4000; ++p) _mm_pause();
+        uint64_t tUs0 = telem.now_us();
         ULONGLONG t0 = GetTickCount64();
         while (true) {
             if (GetTickCount64() - t0 > 3000ULL) { wedged = true; return false; }
@@ -346,6 +349,7 @@ public:
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
         for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
+        telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(n) * double(d));
         return true;
     }
 
@@ -417,6 +421,7 @@ public:
         }
         if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) { wedged = true; return false; }
         for (int p = 0; p < 3000; ++p) _mm_pause();
+        uint64_t tUs0 = telem.now_us();
         ULONGLONG t0 = GetTickCount64();
         while (true) {
             if (GetTickCount64() - t0 > 3000ULL) { wedged = true; return false; }
@@ -427,6 +432,7 @@ public:
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
         for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
+        telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(dim) * double(dim + 2 * hiddenDim + nextRows));
         if (nextRows > 0) {
             uint32_t outBytes = (nextRows * 4u + 127u) & ~127u;
             if (dev.xfer(xdrY.mem, 0, dmaY, outBytes, false) != 0) { wedged = true; return false; }

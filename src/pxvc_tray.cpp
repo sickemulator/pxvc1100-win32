@@ -196,7 +196,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         Shell_NotifyIconW(NIM_ADD, &g_nid);
 
         SetTimer(hwnd, ID_TIMER_POLL, 500, nullptr);
-        SetTimer(hwnd, ID_TIMER_POLL, 2000, nullptr);
         return 0;
 
     case WM_TIMER:
