@@ -843,6 +843,7 @@ int main(int argc, char** argv) {
     std::string modelPath;
     std::string tokPath = "tokenizer.bin";
     std::string customElf;
+    std::string corsOrigins = "localhost";
     int port = 11434; bool noFused5 = false;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::Q4;
 
@@ -850,7 +851,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string flag = argv[i];
         if (flag == "-h" || flag == "--help") {
-            std::printf("Usage: pxvc_server.exe -m <model.gguf> [-p <port>] [--q4|--q8|--fp32] [--elf <path>] [--host-wcls] [--no-fused5]\n");
+            std::printf("Usage: pxvc_server.exe -m <model.gguf> [-p <port>] [--q4|--q8|--fp32] [--elf <path>] [--host-wcls] [--no-fused5] [--cors-origins <localhost|origin|*>]\n");
             return 0;
         }
         if (flag == "--fp32")     qmode = SpuMatmulPool::QuantMode::FP32;
@@ -870,6 +871,7 @@ int main(int argc, char** argv) {
             else if (flag == "-z")     tokPath   = argv[++i];
             else if (flag == "-p")     port      = std::atoi(argv[++i]);
             else if (flag == "--elf")  customElf = argv[++i];
+            else if (flag == "--cors-origins") corsOrigins = argv[++i];
         }
     }
 
@@ -1181,7 +1183,52 @@ int main(int argc, char** argv) {
             return false;
         };
 
-        if (req.rfind("GET /api/tags", 0) == 0) {
+        auto extract_origin = [&]() -> std::string {
+            size_t endH = (bPos != std::string::npos) ? bPos : req.size();
+            size_t pos = 0;
+            while (pos < endH) {
+                size_t eol = req.find("\r\n", pos);
+                if (eol == std::string::npos || eol > endH) eol = endH;
+                if (eol - pos > 7 && _strnicmp(req.c_str() + pos, "Origin:", 7) == 0) {
+                    size_t v = pos + 7;
+                    while (v < eol && (req[v] == ' ' || req[v] == '\t')) ++v;
+                    std::string o = req.substr(v, eol - v);
+                    if (o.find_first_of("\r\n") != std::string::npos) return {};
+                    return o;
+                }
+                pos = eol + 2;
+            }
+            return {};
+        };
+        auto is_loopback_origin = [](const std::string& o) -> bool {
+            size_t p = (o.rfind("http://", 0) == 0) ? 7 : ((o.rfind("https://", 0) == 0) ? 8 : std::string::npos);
+            if (p == std::string::npos) return false;
+            for (const char* h : {"localhost", "127.0.0.1", "[::1]"}) {
+                size_t hl = std::strlen(h);
+                if (o.compare(p, hl, h) == 0) {
+                    if (o.size() == p + hl) return true;
+                    if (o[p + hl] == ':' && o.size() > p + hl + 1) {
+                        bool digits = true;
+                        for (size_t k = p + hl + 1; k < o.size(); ++k) if (o[k] < '0' || o[k] > '9') digits = false;
+                        if (digits) return true;
+                    }
+                }
+            }
+            return false;
+        };
+        std::string reqOrigin = extract_origin(), corsHdr;
+        bool originAllowed = !reqOrigin.empty() && ((corsOrigins == "*") || (corsOrigins == "localhost" && is_loopback_origin(reqOrigin)) || (reqOrigin == corsOrigins));
+        if (originAllowed) corsHdr = "Access-Control-Allow-Origin: " + reqOrigin + "\r\nVary: Origin\r\n";
+
+        if (req.rfind("OPTIONS ", 0) == 0) {
+            if (originAllowed) {
+                statusLine = "204 No Content";
+                corsHdr += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
+            } else {
+                statusLine = "403 Forbidden";
+                resp = "{\"error\":\"origin not allowed\"}";
+            }
+        } else if (req.rfind("GET /api/tags", 0) == 0) {
             resp = "{\"models\":[{\"name\":\"" + mEsc + "\",\"model\":\"" + mEsc + "\"}]}";
         } else if (req.rfind("GET /api/version", 0) == 0) {
             resp = "{\"version\":\"0.5.0-pxvc1100\"}";
@@ -1212,7 +1259,7 @@ int main(int argc, char** argv) {
             resp = "{\"error\":\"endpoint not found\"}";
         }
 
-        std::string http = "HTTP/1.1 " + statusLine + "\r\nContent-Type: " + contentType + "\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
+        std::string http = "HTTP/1.1 " + statusLine + "\r\nContent-Type: " + contentType + "\r\n" + corsHdr + "Content-Length: "
                          + std::to_string(resp.size()) + "\r\nConnection: close\r\n\r\n" + resp;
         send(cli, http.data(), int(http.size()), 0);
         closesocket(cli);
