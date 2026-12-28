@@ -127,6 +127,15 @@ public:
 
     static uint32_t q8_row_stride(uint32_t n) { return ((((n >> 5) * 4u + 15u) & ~15u) + n + 127u) & ~127u; }
     static uint32_t q4_row_stride(uint32_t n) { return ((((n >> 5) * 4u + 15u) & ~15u) + (n >> 1) + 127u) & ~127u; }
+    static uint32_t kquant_row_stride(uint32_t n, uint32_t b) { return (((n >> 8) * b) + 15u) & ~15u; }
+    static uint32_t tensor_row_stride(uint32_t t, uint32_t cols, QuantMode mode) {
+        if (mode == QuantMode::Q4 && (cols & 255u) == 0u) {
+            if (t == 12u) return kquant_row_stride(cols, 144u);
+            if (t == 14u) return kquant_row_stride(cols, 210u);
+            if (t == 23u) return kquant_row_stride(cols, 136u);
+        }
+        return (mode == QuantMode::Q4) ? q4_row_stride(cols) : (mode == QuantMode::Q8) ? q8_row_stride(cols) : (cols * 4u);
+    }
 
     uint32_t row_stride(uint32_t n) const {
         if (qmode == QuantMode::Q8) return q8_row_stride(n);
@@ -182,7 +191,7 @@ public:
         arena.resize(size_t(startOffset) + size_t(rows) * stride, 0);
         f.seekg(std::streamoff(dataStart + info.offset), std::ios::beg);
 
-        if (info.type == GGML_TYPE_Q4_0 && targetMode == QuantMode::Q4) {
+        if ((info.type == GGML_TYPE_Q4_0 || info.type == 20u) && targetMode == QuantMode::Q4) {
             std::vector<uint8_t> rawRow(numBlocks * 18u);
             for (uint32_t r = 0; r < rows; ++r) {
                 f.read(reinterpret_cast<char*>(rawRow.data()), rawRow.size());
@@ -219,6 +228,11 @@ public:
             return startOffset;
         }
 
+        if (targetMode == QuantMode::Q4 && (cols & 255u) == 0u && (info.type == 12u || info.type == 14u || info.type == 23u)) {
+            size_t rawB = (info.type == 12u) ? ((cols >> 8) * 144u) : ((info.type == 14u) ? ((cols >> 8) * 210u) : ((cols >> 8) * 136u));
+            for (uint32_t r = 0; r < rows; ++r) f.read(reinterpret_cast<char*>(arena.data() + startOffset + size_t(r) * stride), rawB);
+            return startOffset;
+        }
         std::vector<float> rowF32(cols);
         for (uint32_t r = 0; r < rows; ++r) {
             dequant_gguf_stream(info.type, f, rowF32.data(), cols, fp16_to_fp32);
@@ -303,14 +317,17 @@ public:
     }
 
     bool wedged = false;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> nativeMeta;
     bool dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
         if (wedged) return false;
         ++seq;
         uint32_t rowsPerSpe = d / NUM_SPE;
-        uint32_t rStride = row_stride(n);
+        auto mit = nativeMeta.find(wByteOffset);
+        uint32_t opCode = (mit != nativeMeta.end()) ? mit->second.first : 1u;
+        uint32_t rStride = (mit != nativeMeta.end()) ? mit->second.second : row_stride(n);
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = dmaJob + maxInBytes + i * 128;
-            put_be32(slot + 0, seq); put_be32(slot + 4, 1u); put_be32(slot + 8, xdrW.ea + wByteOffset);
+            put_be32(slot + 0, seq); put_be32(slot + 4, opCode); put_be32(slot + 8, xdrW.ea + wByteOffset);
             put_be32(slot + 12, xdrJob.ea + xOff); put_be32(slot + 16, xdrY.ea + yByteOffset); put_be32(slot + 20, n);
             put_be32(slot + 24, uint32_t(i) * rowsPerSpe); put_be32(slot + 28, rowsPerSpe);
             put_be32(slot + 32, rStride);
@@ -732,6 +749,7 @@ int main(int argc, char** argv) {
     struct HostLayer { std::vector<float> wq, wk, wv, wo, w1, w3, w2; };
     std::vector<HostLayer> hlayers(cfg.n_layers);
     int spuTensors = 0, hostTensors = 0;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> nativeMeta;
     uint32_t dimStride = (qmode == SpuMatmulPool::QuantMode::Q4) ? SpuMatmulPool::q4_row_stride(cfg.dim)
                        : (qmode == SpuMatmulPool::QuantMode::Q8) ? SpuMatmulPool::q8_row_stride(cfg.dim)
                                                                  : uint32_t(cfg.dim) * 4u;
@@ -741,13 +759,18 @@ int main(int argc, char** argv) {
         const auto& info = tensors.at(tname);
         uint32_t cols = uint32_t(info.dims[0]);
         uint32_t rows = (info.dims.size() > 1) ? uint32_t(info.dims[1]) : 1u;
-        uint32_t rStride = (qmode == SpuMatmulPool::QuantMode::Q4) ? SpuMatmulPool::q4_row_stride(cols)
-                         : (qmode == SpuMatmulPool::QuantMode::Q8) ? SpuMatmulPool::q8_row_stride(cols) : (cols * 4u);
+        uint32_t rStride = SpuMatmulPool::tensor_row_stride(info.type, cols, qmode);
         size_t needBytes = size_t(rows) * rStride;
         int ov = match_tensor_override(tname, overrides);
         bool wantSpu = (ov == 1) || (ov == -1 && (bigWBytes.size() + needBytes <= (96u * 1024u * 1024u)));
         if (wantSpu && (bigWBytes.size() + needBytes <= (96u * 1024u * 1024u))) {
             spuOff = SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, info, bigWBytes, qmode);
+            if (qmode == SpuMatmulPool::QuantMode::Q4) {
+                if (info.type == 20u) nativeMeta[spuOff] = {9u, rStride};
+                else if (info.type == 12u && (cols & 255u) == 0u) nativeMeta[spuOff] = {12u, rStride};
+                else if (info.type == 14u && (cols & 255u) == 0u) nativeMeta[spuOff] = {14u, rStride};
+                else if (info.type == 23u && (cols & 255u) == 0u) nativeMeta[spuOff] = {15u, rStride};
+            }
             ++spuTensors;
         } else {
             spuOff = UINT32_MAX;
@@ -790,10 +813,11 @@ int main(int argc, char** argv) {
     int kv_dim = (cfg.dim * cfg.n_kv_heads) / cfg.n_heads;
     int head_size = cfg.dim / cfg.n_heads;
     uint32_t maxDim = uint32_t(std::max({cfg.dim, cfg.hidden_dim, wclsOnSpu ? cfg.vocab_size : 0}));
+    pool.nativeMeta = nativeMeta;
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(cfg.dim, cfg.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
-    bool canFused5 = !noFused5 && (qmode == SpuMatmulPool::QuantMode::Q4) && (spuTensors == 7 * cfg.n_layers) &&
+    bool canFused5 = !noFused5 && nativeMeta.empty() && (qmode == SpuMatmulPool::QuantMode::Q4) && (spuTensors == 7 * cfg.n_layers) &&
                      ((cfg.dim & 15) == 0) && ((cfg.hidden_dim & 15) == 0) && (((cfg.dim + 2 * kv_dim) & 15) == 0) &&
                      (cfg.dim <= 2048) && (cfg.hidden_dim <= 2048) && (!wclsOnSpu || ((cfg.vocab_size & 15) == 0 && cfg.vocab_size <= 65536));
     if (canFused5) {
