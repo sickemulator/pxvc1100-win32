@@ -750,10 +750,17 @@ UnifiedTokenizer tok;
                     !place_weight(p + "ffn_up.weight",      loff[l].w3, hlayers[l].w3) ||
                     !place_weight(p + "ffn_down.weight",    loff[l].w2, hlayers[l].w2)) return false;
             }            int wclsOv = match_tensor_override(tmap.count("output.weight") ? "output.weight" : "token_embd.weight", overrides);
-            wclsOnSpu = ((wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (vocab_size <= 16384))) &&
-                        ((bigWBytes.size() + size_t(vocab_size) * dimStride) <= (68u * 1024u * 1024u));
             const auto& outInfo = tmap.count("output.weight") ? tmap.at("output.weight") : tmap.at("token_embd.weight");
-            if (wclsOnSpu) wclsOff = SpuMatmulPool::repack_gguf_tensor(f, dataStart, outInfo, bigWBytes, qmode);
+            uint32_t wclsStride = SpuMatmulPool::tensor_row_stride(outInfo.type, uint32_t(dim), qmode);
+            wclsOnSpu = ((wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (vocab_size <= 16384))) &&
+                        ((bigWBytes.size() + size_t(vocab_size) * wclsStride) <= (68u * 1024u * 1024u));
+            if (wclsOnSpu) {
+                wclsOff = SpuMatmulPool::repack_gguf_tensor(f, dataStart, outInfo, bigWBytes, qmode);
+                if (qmode == SpuMatmulPool::QuantMode::Q4) {
+                    if (const auto* fmt = pxvc::find_spurs_quant(outInfo.type, uint32_t(dim)); fmt && fmt->qtype != 0u)
+                        nativeMeta[wclsOff] = {fmt->geom_word(), wclsStride};
+                }
+            }
             else if (tmap.count("output.weight")) { wcls_host = read_f32("output.weight"); if (wcls_host.empty()) return false; }
             else wcls_host = tok_emb;
             return true;
