@@ -89,27 +89,29 @@ static bool read_live_telemetry(uint32_t& loadPct, double& xdrMb, double& budget
 HWND g_hudWnd = nullptr;
 LRESULT CALLBACK HudProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CLOSE) { ShowWindow(hw, SW_HIDE); return 0; }
+    if (msg == WM_LBUTTONDOWN) { int x = LOWORD(lp), y = HIWORD(lp); if (x >= 312 && x <= 334 && y >= 6 && y <= 26) { ShowWindow(hw, SW_HIDE); return 0; } SendMessageW(hw, WM_NCLBUTTONDOWN, HTCAPTION, 0); return 0; }
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps; HDC hdc = BeginPaint(hw, &ps); RECT rc; GetClientRect(hw, &rc);
         HBRUSH bg = CreateSolidBrush(RGB(22, 26, 32)), trk = CreateSolidBrush(RGB(38, 44, 54));
         HBRUSH cSpe = CreateSolidBrush(RGB(40, 180, 240)), cXdr = CreateSolidBrush(RGB(235, 175, 45));
         FillRect(hdc, &rc, bg); SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(230, 235, 242));
-        uint32_t lpPct = 0; double xMb = 0, bMb = 94, gf = 0; bool act = read_live_telemetry(lpPct, xMb, bMb, gf);
-        wchar_t hdr[96]; swprintf_s(hdr, L"PxVC1100 Telemetry  |  %.1f GFLOP/s", gf); TextOutW(hdc, 12, 10, hdr, int(wcslen(hdr)));
+        HFONT hf = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); HGDIOBJ oldF = SelectObject(hdc, hf);
+        uint32_t lpPct = 0; double xMb = 0, bMb = 94, gf = 0; read_live_telemetry(lpPct, xMb, bMb, gf);
+        wchar_t hdr[96]; swprintf_s(hdr, L"PxVC1100 Telemetry  |  %.1f GFLOP/s", gf); TextOutW(hdc, 12, 8, hdr, int(wcslen(hdr)));
+        SetTextColor(hdc, RGB(180, 190, 205)); TextOutW(hdc, 319, 7, L"X", 1); SetTextColor(hdc, RGB(230, 235, 242));
         for (int i = 0; i < 4; ++i) {
-            int y = 36 + i * 22; wchar_t lbl[32]; swprintf_s(lbl, L"SPE %d: %3u%%", i, lpPct); TextOutW(hdc, 12, y, lbl, int(wcslen(lbl)));
-            RECT rT{92, y + 2, 282, y + 15}; FillRect(hdc, &rT, trk);
-            RECT rF{92, y + 2, 92 + int((190 * lpPct) / 100), y + 15}; if (lpPct > 0) FillRect(hdc, &rF, cSpe);
+            int y = 38 + i * 24; wchar_t lbl[32]; swprintf_s(lbl, L"SPE %d: %3u%%", i, lpPct); TextOutW(hdc, 12, y, lbl, int(wcslen(lbl)));
+            RECT rT{102, y + 3, 326, y + 16}; FillRect(hdc, &rT, trk);
+            RECT rF{102, y + 3, 102 + int((224 * lpPct) / 100), y + 16}; if (lpPct > 0) FillRect(hdc, &rF, cSpe);
         }
-        int yx = 132; wchar_t xlbl[48]; swprintf_s(xlbl, L"XDR: %.1f/%.0fMB", xMb, bMb); TextOutW(hdc, 12, yx, xlbl, int(wcslen(xlbl)));
+        int yx = 142; wchar_t xlbl[48]; swprintf_s(xlbl, L"XDR: %.1f/%.0fMB", xMb, bMb); TextOutW(hdc, 12, yx, xlbl, int(wcslen(xlbl)));
         int xPct = (bMb > 0) ? int(std::min(100.0, (xMb * 100.0) / bMb)) : 0;
-        RECT rXT{122, yx + 2, 282, yx + 15}; FillRect(hdc, &rXT, trk);
-        RECT rXF{122, yx + 2, 122 + (160 * xPct) / 100, yx + 15}; if (xPct > 0) FillRect(hdc, &rXF, cXdr);
-        DeleteObject(bg); DeleteObject(trk); DeleteObject(cSpe); DeleteObject(cXdr); EndPaint(hw, &ps); return 0;
+        RECT rXT{128, yx + 3, 326, yx + 16}; FillRect(hdc, &rXT, trk);
+        RECT rXF{128, yx + 3, 128 + (198 * xPct) / 100, yx + 16}; if (xPct > 0) FillRect(hdc, &rXF, cXdr);
+        SelectObject(hdc, oldF); DeleteObject(hf); DeleteObject(bg); DeleteObject(trk); DeleteObject(cSpe); DeleteObject(cXdr); EndPaint(hw, &ps); return 0;
     }
     return DefWindowProcW(hw, msg, wp, lp);
 }
-
 CardState probe_card() {
     Device dev;
     dev.claimSession = false;
@@ -214,7 +216,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             update_tray(hwnd);
             break;
         }
-        case IDM_TELEMETRY: { if (!g_hudWnd) { WNDCLASSW hc{}; hc.lpfnWndProc = HudProc; hc.hInstance = GetModuleHandleW(nullptr); hc.lpszClassName = L"PxvcHudClass"; RegisterClassW(&hc); RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); g_hudWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, hc.lpszClassName, L"PxVC1100 SPE & XDR Monitor", WS_POPUP | WS_CAPTION | WS_SYSMENU, wa.right - 310, wa.bottom - 175, 298, 165, nullptr, nullptr, hc.hInstance, nullptr); } ShowWindow(g_hudWnd, IsWindowVisible(g_hudWnd) ? SW_HIDE : SW_SHOW); InvalidateRect(g_hudWnd, nullptr, FALSE); break; }
+        case IDM_TELEMETRY: { if (!g_hudWnd) { WNDCLASSW hc{}; hc.lpfnWndProc = HudProc; hc.hInstance = GetModuleHandleW(nullptr); hc.lpszClassName = L"PxvcHudClass"; RegisterClassW(&hc); RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); g_hudWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, hc.lpszClassName, L"PxVC1100 SPE & XDR Monitor", WS_POPUP | WS_BORDER, wa.right - 352, wa.bottom - 186, 340, 174, nullptr, nullptr, hc.hInstance, nullptr); } ShowWindow(g_hudWnd, IsWindowVisible(g_hudWnd) ? SW_HIDE : SW_SHOW); InvalidateRect(g_hudWnd, nullptr, FALSE); break; }
         case IDM_EXIT:
             DestroyWindow(hwnd);
             break;
