@@ -1241,6 +1241,9 @@ int main(int argc, char** argv) {
                 statusLine = "403 Forbidden";
                 resp = "{\"error\":\"origin not allowed\"}";
             }
+        } else if (req.rfind("POST ", 0) == 0 && !reqOrigin.empty() && !originAllowed) {
+            statusLine = "403 Forbidden";
+            resp = "{\"error\":\"origin not allowed\"}";
         } else if (req.rfind("GET /api/tags", 0) == 0) {
             resp = "{\"models\":[{\"name\":\"" + mEsc + "\",\"model\":\"" + mEsc + "\"}]}";
         } else if (req.rfind("GET /api/version", 0) == 0) {
