@@ -139,6 +139,15 @@ public:
     static uint32_t q8_row_stride(uint32_t n) { return ((((n >> 5) * 4u + 15u) & ~15u) + n + 127u) & ~127u; }
     static uint32_t q4_row_stride(uint32_t n) { return ((((n >> 5) * 4u + 15u) & ~15u) + (n >> 1) + 127u) & ~127u; }
     static uint32_t kquant_row_stride(uint32_t n, uint32_t b) { return (((n >> 8) * b) + 15u) & ~15u; }
+    static uint32_t pack_quant_geom(uint32_t t, uint32_t cols) {
+        if (t == 20u) return 1u | (32u << 8) | (18u << 20);
+        if ((cols & 255u) != 0u) return 0u;
+        if (t == 12u) return 2u | (256u << 8) | (144u << 20);
+        if (t == 14u) return 3u | (256u << 8) | (210u << 20);
+        if (t == 23u) return 4u | (256u << 8) | (136u << 20);
+        if (t == 13u) return 5u | (256u << 8) | (176u << 20);
+        return 0u;
+    }
     static uint32_t tensor_row_stride(uint32_t t, uint32_t cols, QuantMode mode) {
         if (mode == QuantMode::Q4 && (cols & 255u) == 0u) {
             if (t == 12u) return kquant_row_stride(cols, 144u);
@@ -317,14 +326,15 @@ public:
         ++seq;
         uint32_t rowsPerSpe = d / NUM_SPE;
         auto mit = nativeMeta.find(wByteOffset);
-        uint32_t opCode = (mit != nativeMeta.end()) ? mit->second.first : 1u;
-        uint32_t rStride = (mit != nativeMeta.end()) ? mit->second.second : row_stride(n);
+        uint32_t geomWord = (mit != nativeMeta.end()) ? mit->second.first : 0u;
+        uint32_t opCode   = (geomWord != 0u) ? 20u : 1u;
+        uint32_t rStride  = (mit != nativeMeta.end()) ? mit->second.second : row_stride(n);
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = dmaJob + maxInBytes + i * 128;
             put_be32(slot + 0, seq); put_be32(slot + 4, opCode); put_be32(slot + 8, xdrW.ea + wByteOffset);
             put_be32(slot + 12, xdrJob.ea + xOff); put_be32(slot + 16, xdrY.ea + yByteOffset); put_be32(slot + 20, n);
             put_be32(slot + 24, uint32_t(i) * rowsPerSpe); put_be32(slot + 28, rowsPerSpe);
-            put_be32(slot + 32, rStride);
+            put_be32(slot + 32, rStride); put_be32(slot + 36, geomWord);
         }
         if (sendX) dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
         else       dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
