@@ -1126,10 +1126,17 @@ int main(int argc, char** argv) {
                     req.append(buf, m);
                 }
             }
-        }
-        size_t bPos = req.find("\r\n\r\n");
-        std::string body = (bPos != std::string::npos) ? req.substr(bPos + 4) : "";
         std::string mEsc = json_escape(mdl.modelName), resp;
+        std::string statusLine = "200 OK";
+        std::string contentType = "application/json";
+        auto check_gen_error = [&](const std::string& r) -> bool {
+            if (r.rfind("[error:", 0) == 0) {
+                statusLine = pool.wedged ? "503 Service Unavailable" : "500 Internal Server Error";
+                resp = "{\"error\":\"" + json_escape(r) + "\"}";
+                return true;
+            }
+            return false;
+        };
 
         if (req.rfind("GET /api/tags", 0) == 0) {
             resp = "{\"models\":[{\"name\":\"" + mEsc + "\",\"model\":\"" + mEsc + "\"}]}";
@@ -1139,26 +1146,31 @@ int main(int argc, char** argv) {
             resp = "{\"modelfile\":\"FROM " + mEsc + "\",\"details\":{\"family\":\"llama\",\"quantization_level\":\"Q8_0\"}}";
         } else if (req.rfind("POST /api/generate", 0) == 0) {
             std::string reply = generate_text(json_get_string(body, "prompt"), int(json_get_number(body, "num_predict", 96.0f)), json_get_number(body, "temperature", 0.0f));
-            resp = "{\"model\":\"" + mEsc + "\",\"response\":\"" + json_escape(reply) + "\",\"done\":true}";
+            if (!check_gen_error(reply)) resp = "{\"model\":\"" + mEsc + "\",\"response\":\"" + json_escape(reply) + "\",\"done\":true}";
         } else if (req.rfind("POST /api/chat", 0) == 0) {
             std::string reply = generate_text(extract_chat_prompt(body), int(json_get_number(body, "num_predict", 96.0f)), json_get_number(body, "temperature", 0.0f));
-            resp = "{\"model\":\"" + mEsc + "\",\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(reply) + "\"},\"done\":true}";
+            if (!check_gen_error(reply)) resp = "{\"model\":\"" + mEsc + "\",\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(reply) + "\"},\"done\":true}";
         } else if (req.rfind("GET /v1/models", 0) == 0) {
             resp = "{\"object\":\"list\",\"data\":[{\"id\":\"" + mEsc + "\",\"object\":\"model\"}]}";
         } else if (req.rfind("POST /v1/chat/completions", 0) == 0 || req.rfind("POST /v1/completions", 0) == 0) {
             bool isChat = (req.rfind("POST /v1/chat/completions", 0) == 0);
             std::string prompt = isChat ? extract_chat_prompt(body) : json_get_string(body, "prompt");
             std::string reply = generate_text(prompt, int(json_get_number(body, "max_tokens", 96.0f)), json_get_number(body, "temperature", 0.0f));
-            resp = isChat
-                ? ("{\"object\":\"chat.completion\",\"model\":\"" + mEsc + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(reply) + "\"},\"finish_reason\":\"stop\"}]}")
-                : ("{\"object\":\"text_completion\",\"model\":\"" + mEsc + "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(reply) + "\",\"finish_reason\":\"stop\"}]}");
-        } else {
+            if (!check_gen_error(reply)) {
+                resp = isChat
+                    ? ("{\"object\":\"chat.completion\",\"model\":\"" + mEsc + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(reply) + "\"},\"finish_reason\":\"stop\"}]}")
+                    : ("{\"object\":\"text_completion\",\"model\":\"" + mEsc + "\",\"choices\":[{\"index\":0,\"text\":\"" + json_escape(reply) + "\",\"finish_reason\":\"stop\"}]}");
+            }
+        } else if (req.rfind("GET /", 0) == 0) {
+            contentType = "text/plain; charset=utf-8";
             resp = "Ollama is running (WinFast PxVC1100 4x Cell SPE)";
+        } else {
+            statusLine = "404 Not Found";
+            resp = "{\"error\":\"endpoint not found\"}";
         }
 
-        std::string http = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
+        std::string http = "HTTP/1.1 " + statusLine + "\r\nContent-Type: " + contentType + "\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
                          + std::to_string(resp.size()) + "\r\nConnection: close\r\n\r\n" + resp;
-        send(cli, http.data(), int(http.size()), 0);
         closesocket(cli);
     }
    WSACleanup();
