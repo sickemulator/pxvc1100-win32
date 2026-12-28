@@ -8,7 +8,7 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 
 ---
 
-## Verified Benchmark Results (v0.2.5 — Native K-Quants on 4 Cell SPEs @ 1.5 GHz)
+## Verified Benchmark Results (v0.2.51 — Native K-Quants on 4 Cell SPEs @ 1.5 GHz)
 
 | Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
 | :--- | :--- | :--- | :--- | :--- |
@@ -28,7 +28,7 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 ---
 
 
-### What's New in v0.2.5
+### What's New in v0.2.51
 - **Unified Quantization Layout (include/pxvc_quant_layout.hpp):** Single kSpursQuantFormats descriptor table shared across ggml-spursengine.dll, pxvc_server.exe, and pxvc_gguf.exe with 128-byte aligned row strides and explicit [quant] path logging.
 - **Native Q5_K & K-Quant used5 (cmd = 5):** Added native Cell SPE Q5_K (176 B / 256 weights) microcode, enabled native K-quant/IQ4 matrices inside cmd = 5 cross-layer fusion with uniform layer qtype verification and native wclsOff registration, and fixed Q4_0 nibble repacking and IQ4_XS 16-byte SPU vector alignment.
 - **Hardware & Transport Hardening:** Checked all PCIe DMA dev.xfer calls, added 32-bit XDR offset/allocation overflow guards, skipped ree_xdr on wedged SPEs, and verified all 6 native formats via 	ests/test_quant_golden.cpp.
@@ -150,7 +150,7 @@ This project builds on open-source reverse engineering, compilers, and LLM runti
 | **Accelerator Unavailable** | `SPURS_ELF_PATH` set to missing firmware with `-ngl 99` | `spurs_reg_dev_count()` returns `0` with zero crash; `llama-server.exe` runs on CPU | **Pass** (`2 + 2 is 4.`) |
 | **Hybrid SPU + CPU Fallback** | `SmolLM2-360M-Instruct` with `--device SpursEngine0 -ngl 10` | Top 10 layers run on `SpursEngine0`; remaining 22 layers + KV execute on host CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
 
-## Release v0.2.5 Package & Prerequisites
+## Release v0.2.51 Package & Prerequisites
 
 > **Model Weights Not Included:** GGUF model files are **not** bundled in the release archive. Download a compatible model (such as `SmolLM2-135M-Instruct-Q4_0.gguf` or `SmolLM2-360M-Instruct-Q4_K_M.gguf`) from Hugging Face and pass it explicitly via `-m`.
 
