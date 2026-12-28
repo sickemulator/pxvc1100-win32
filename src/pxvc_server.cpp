@@ -853,6 +853,7 @@ int main(int argc, char** argv) {
     std::string tokPath = "tokenizer.bin";
     std::string customElf;
     std::string corsOrigins = "localhost";
+    bool logPrompts = (std::getenv("PXVC_LOG_PROMPTS") && std::string(std::getenv("PXVC_LOG_PROMPTS")) == "1");
     int port = 11434; bool noFused5 = false;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::Q4;
 
@@ -860,13 +861,13 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string flag = argv[i];
         if (flag == "-h" || flag == "--help") {
-            std::printf("Usage: pxvc_server.exe -m <model.gguf> [-p <port>] [--q4|--q8|--fp32] [--elf <path>] [--host-wcls] [--no-fused5] [--cors-origins <localhost|origin|*>]\n");
+            std::printf("Usage: pxvc_server.exe -m <model.gguf> [-p <port>] [--q4|--q8|--fp32] [--elf <path>] [--host-wcls] [--no-fused5] [--cors-origins <localhost|origin|*>] [--log-prompts]\n");
             return 0;
         }
         if (flag == "--fp32")     qmode = SpuMatmulPool::QuantMode::FP32;
         else if (flag == "--q8")  qmode = SpuMatmulPool::QuantMode::Q8;
         else if (flag == "--q4")  qmode = SpuMatmulPool::QuantMode::Q4;
-        else if (flag == "--host-wcls") mdl.forceHostWcls = true; else if (flag == "--no-fused5") noFused5 = true;
+        else if (flag == "--host-wcls") mdl.forceHostWcls = true; else if (flag == "--no-fused5") noFused5 = true; else if (flag == "--log-prompts") logPrompts = true;
         else if ((flag == "--override-tensor" || flag == "-ot") && i + 1 < argc) {
             std::string spec = argv[++i]; auto eq = spec.rfind('=');
             if (eq != std::string::npos) {
@@ -943,7 +944,8 @@ int main(int argc, char** argv) {
         std::vector<int> prompt = mdl.tok.encode(promptStr, mdl.bos_id);
         if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id)); if (int(prompt.size()) > mdl.seq_len) return "[error: prompt exceeds max context length]"; maxTokens = std::max(0, std::min(maxTokens, mdl.seq_len));
         size_t keep = 0; while (keep < kvTokens.size() && keep + 1 < prompt.size() && kvTokens[keep] == prompt[keep]) ++keep; kvTokens.resize(keep);
-        std::printf("[REQ] prompt=\"%s\" (toks=%zu, kv_reused=%zu)\n", promptStr.c_str(), prompt.size(), keep); int steps = std::min(mdl.seq_len, int(prompt.size()) + maxTokens);
+        if (logPrompts) std::printf("[REQ] prompt=\"%s\" (toks=%zu, kv_reused=%zu)\n", promptStr.c_str(), prompt.size(), keep);
+        else std::printf("[REQ] prompt=<redacted> (chars=%zu, toks=%zu, kv_reused=%zu)\n", promptStr.size(), prompt.size(), keep); int steps = std::min(mdl.seq_len, int(prompt.size()) + maxTokens);
         int token = prompt[keep], pos = int(keep), kv_mul = (mdl.n_kv_heads > 0) ? (mdl.n_heads / mdl.n_kv_heads) : 0; if (kv_mul <= 0) return {};
         std::string out;
 
