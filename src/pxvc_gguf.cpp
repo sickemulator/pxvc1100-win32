@@ -642,7 +642,7 @@ int main(int argc, char** argv) {
             else if (ends_with(".block_count"))             cfg.n_layers = int(v);
             else if (ends_with(".attention.head_count"))    cfg.n_heads = int(v);
             else if (ends_with(".attention.head_count_kv")) cfg.n_kv_heads = int(v);
-            else if (ends_with(".context_length"))          cfg.seq_len = std::min(int(v), 2048);
+            else if (ends_with(".context_length"))          cfg.seq_len = int(std::min<uint64_t>(v, 2048ULL));
             else if (key == "tokenizer.ggml.bos_token_id")  cfg.bos_id = int(v);
             else if (key == "tokenizer.ggml.eos_token_id")  cfg.eos_id = int(v);
             else if (key == "general.alignment")            alignment = v;
@@ -799,7 +799,7 @@ int main(int argc, char** argv) {
                 wclsOnSpu ? "SPE" : "Host", canFused5 ? ", fused5" : "");
     std::vector<float> x(cfg.dim), xb(cfg.dim), xb2(cfg.dim);
     std::vector<float> q(cfg.dim), k_vec(kv_dim), v_vec(kv_dim), hb(cfg.hidden_dim), hb2(cfg.hidden_dim);
-    std::vector<float> att(cfg.n_heads * cfg.seq_len), logits(cfg.vocab_size);
+    std::vector<float> att(size_t(cfg.n_heads) * size_t(cfg.seq_len)), logits(cfg.vocab_size);
     std::vector<float> key_cache(size_t(cfg.n_layers) * cfg.seq_len * kv_dim);
     std::vector<float> value_cache(size_t(cfg.n_layers) * cfg.seq_len * kv_dim);
 
@@ -822,7 +822,7 @@ int main(int argc, char** argv) {
                     q_p[i] = q0 * fcr - q1 * fci; q_p[i + 1] = q0 * fci + q1 * fcr;
                     if (i < kv_dim) { float k0 = k_p[i], k1 = k_p[i + 1]; k_p[i] = k0 * fcr - k1 * fci; k_p[i + 1] = k0 * fci + k1 * fcr; }
                 }
-                int loff_kv = l * cfg.seq_len * kv_dim;
+                size_t loff_kv = size_t(l) * size_t(cfg.seq_len) * size_t(kv_dim);
                 std::memcpy(key_cache.data() + loff_kv + pos * kv_dim, k_p, kv_dim * sizeof(float));
                 std::memcpy(value_cache.data() + loff_kv + pos * kv_dim, v_p, kv_dim * sizeof(float));
                 for (int h = 0; h < cfg.n_heads; ++h) {
@@ -890,7 +890,7 @@ int main(int argc, char** argv) {
                     k_vec[i] = k0 * fcr - k1 * fci; k_vec[i + 1] = k0 * fci + k1 * fcr;
                 }
             }
-            int loff_kv = l * cfg.seq_len * kv_dim;
+            size_t loff_kv = size_t(l) * size_t(cfg.seq_len) * size_t(kv_dim);
             std::memcpy(key_cache.data() + loff_kv + pos * kv_dim, k_vec.data(), kv_dim * sizeof(float));
             std::memcpy(value_cache.data() + loff_kv + pos * kv_dim, v_vec.data(), kv_dim * sizeof(float));
             for (int h = 0; h < cfg.n_heads; ++h) {

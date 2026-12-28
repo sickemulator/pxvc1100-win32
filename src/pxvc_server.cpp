@@ -635,7 +635,7 @@ UnifiedTokenizer tok;
                     else if (ew(".block_count"))             n_layers = int(v);
                     else if (ew(".attention.head_count"))    n_heads = int(v);
                     else if (ew(".attention.head_count_kv")) n_kv_heads = int(v);
-                    else if (ew(".context_length"))          seq_len = std::min(int(v), 2048);
+                    else if (ew(".context_length"))          seq_len = int(std::min<uint64_t>(v, 2048ULL));
                     else if (k == "tokenizer.ggml.bos_token_id") bos_id = int(v);
                     else if (k == "tokenizer.ggml.eos_token_id") eos_id = int(v);
                     else if (k == "general.alignment")       align = v;
@@ -724,7 +724,7 @@ UnifiedTokenizer tok;
         bool shared = hdr[5] > 0; vocab_size = std::abs(hdr[5]); seq_len = hdr[6]; bos_id = -1; eos_id = 1;
         if (dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 ||
             n_heads <= 0 || n_kv_heads <= 0 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 ||
-            seq_len <= 0 || seq_len > 32768) return false;
+            seq_len <= 0 || seq_len > 2048) return false;
         int kv_dim = (dim * n_kv_heads) / n_heads, head_size = dim / n_heads;
         if (kv_dim <= 0 || head_size <= 0) return false;
         tok_emb.resize(size_t(vocab_size) * size_t(dim));
@@ -877,7 +877,7 @@ int main(int argc, char** argv) {
                 double(bigWBytes.size()) / (1024.0 * 1024.0), mdl.spuTensors, mdl.hostTensors,
                 mdl.wclsOnSpu ? "SPE" : "Host", canFused5 ? ", fused5" : "");
     std::vector<float> x(mdl.dim), xb(mdl.dim), xb2(mdl.dim), q(mdl.dim), k_vec(kv_dim), v_vec(kv_dim);
-    std::vector<float> hb(mdl.hidden_dim), hb2(mdl.hidden_dim), att(mdl.n_heads * mdl.seq_len), logits(mdl.vocab_size);
+    std::vector<float> hb(mdl.hidden_dim), hb2(mdl.hidden_dim), att(size_t(mdl.n_heads) * size_t(mdl.seq_len)), logits(mdl.vocab_size);
     std::vector<float> key_cache(size_t(mdl.n_layers) * mdl.seq_len * kv_dim), value_cache(size_t(mdl.n_layers) * mdl.seq_len * kv_dim);
     uint64_t rngState = 42ULL; std::vector<int> kvTokens;
 
@@ -886,7 +886,7 @@ int main(int argc, char** argv) {
         pool.dispatches = 0;
         auto reqT0 = std::chrono::steady_clock::now(); auto genT0 = reqT0; bool genStarted = false; int genToks = 0;
         std::vector<int> prompt = mdl.tok.encode(promptStr, mdl.bos_id);
-	if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id));
+        if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id)); if (int(prompt.size()) > mdl.seq_len) return "[error: prompt exceeds max context length]"; maxTokens = std::max(0, std::min(maxTokens, mdl.seq_len));
         size_t keep = 0; while (keep < kvTokens.size() && keep + 1 < prompt.size() && kvTokens[keep] == prompt[keep]) ++keep; kvTokens.resize(keep);
         std::printf("[REQ] prompt=\"%s\" (toks=%zu, kv_reused=%zu)\n", promptStr.c_str(), prompt.size(), keep); int steps = std::min(mdl.seq_len, int(prompt.size()) + maxTokens);
         int token = prompt[keep], pos = int(keep), kv_mul = (mdl.n_kv_heads > 0) ? (mdl.n_heads / mdl.n_kv_heads) : 0; if (kv_mul <= 0) return {};
