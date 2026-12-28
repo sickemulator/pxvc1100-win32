@@ -2,7 +2,7 @@
 
 > **Hardware Video Codec Documentation:** See the [SE1000 Hardware H.264 / MPEG-2 Codec Takeover Protocol](docs/codec_takeover_protocol.html) for verified MeP firmware opcodes (`0x38`& `0x4F`), XDR `I420` framebuffer layout, and 1+3 SPE streaming pipeline notes.
 
-Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4Ãƒâ€” Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
+Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4Ãƒ— Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
 
 ---
 
@@ -33,29 +33,29 @@ When `ggml-vulkan.dll` and `ggml-spursengine.dll` are linked together in `ggml_l
 
 | Configuration | Target Device | Draft Device | Generation Speed | Latency / Token | Draft Acceptance | Speedup |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **19.45 tok/s** | 51.41 ms | Ã¢â‚¬â€ | 1.00Ãƒâ€” |
-| **RX 480 + PxVC1100 (`v0.1.0` `Q4_K_M`)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ãƒâ€” Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 31.56 ms | **48.96%** (mean len 3.94) | **1.63Ãƒâ€” (+62.9%)** |
-| **RX 480 + PxVC1100 (`v0.2.0` `Q4_0` Fused)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ãƒâ€” Cell SPEs) | **34.29 tok/s** | **29.16 ms** | **50.80%** (mean len 4.00) | **1.76Ãƒâ€” (+76.3%)** |
+| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **19.45 tok/s** | 51.41 ms | — | 1.00Ãƒ— |
+| **RX 480 + PxVC1100 (`v0.1.0` `Q4_K_M`)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ãƒ— Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 31.56 ms | **48.96%** (mean len 3.94) | **1.63Ãƒ— (+62.9%)** |
+| **RX 480 + PxVC1100 (`v0.2.0` `Q4_0` Fused)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4Ãƒ— Cell SPEs) | **34.29 tok/s** | **29.16 ms** | **50.80%** (mean len 4.00) | **1.76Ãƒ— (+76.3%)** |
 
 ### Draft Model Selection & 94 MB XDR DRAM Budget Rule
 
 | Target Model (`Vulkan0`) | Draft Model (`SpursEngine0`) | Draft XDR Residency | Draft Acceptance | Baseline (`Vulkan0` Only) | Dual-GPU (`Vulkan0` + `SpursEngine0`) | Net Result |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-135M-Instruct (`Q4_0`)** | **100%** (30/30 layers, 67.50 MB) | **50.80%** (mean len 4.00) | 19.45 tok/s | **34.29 tok/s** | **1.76Ãƒâ€” (+76.3%)** |
-| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-360M-Instruct (`Q4_K_M`, `-ngld 10`)** | **Partial** (10/32 layers, ~85.00 MB) | **65.00%** | 19.45 tok/s | **26.50 tok/s** | **1.36Ãƒâ€” (+36.2%)** |
+| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-135M-Instruct (`Q4_0`)** | **100%** (30/30 layers, 67.50 MB) | **50.80%** (mean len 4.00) | 19.45 tok/s | **34.29 tok/s** | **1.76Ãƒ— (+76.3%)** |
+| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-360M-Instruct (`Q4_K_M`, `-ngld 10`)** | **Partial** (10/32 layers, ~85.00 MB) | **65.00%** | 19.45 tok/s | **26.50 tok/s** | **1.36Ãƒ— (+36.2%)** |
 | **Qwen2.5-Coder-7B-Instruct (`Q4_K_M`)** | **Qwen2.5-Coder-0.5B-Instruct (`Q4_K_M`)** | **Partial** (~16/24 layers, 142 MB > 94 MB) | **66.67%** (mean len 5.00) | 21.16 tok/s | 13.40 tok/s | Ã°Å¸â€Â´ **DO NOT USE** Spills > 94 MB XDR cap |
 
 ### `Q4_0` vs. `Q4_K_M` & Speculation-Length Sweep (`SmolLM2-1.7B` Target + `SmolLM2-135M` Draft)
 
 | Draft Quant | `--spec-draft-n-max` | Generation Speed | Latency / Token | Draft Accepted / Gen | Acceptance Rate | Mean Accepted Len | Speedup vs. RX 480 (`19.45 tok/s`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Q4_0`** (`v0.2.0` Fused SwiGLU + `RMS_NORM`) | **6** | **34.29 tok/s** | **29.16 ms** | `96 / 189` | **50.80%** | 4.00 | **1.76Ãƒâ€” (+76.3%)** |
-| **`Q4_0`** (`v0.1.0` baseline) | **6** | **33.74 tok/s** | **29.64 ms** | `94 / 193` | **48.70%** | 3.85 | **1.73Ãƒâ€” (+73.5%)** |
-| **`Q4_0`** (`v0.2.0` Fused SwiGLU) | **2** | **32.49 tok/s** | **30.78 ms** | `74 / 105` | **70.48%** | 2.40 | **1.67Ãƒâ€” (+67.0%)** |
-| **`Q4_K_M`** | **2** | **32.31 tok/s** | **30.95 ms** | `75 / 103` | **72.82%** | 2.44 | **1.66Ãƒâ€” (+66.1%)** |
-| **`Q4_K_M`** | **6** | **31.93 tok/s** | **31.32 ms** | `94 / 192` | **48.96%** | 3.94 | **1.64Ãƒâ€” (+64.2%)** |
-| **`Q4_K_M`** | **4** | **31.46 tok/s** | **31.79 ms** | `89 / 150` | **59.33%** | 3.34 | **1.62Ãƒâ€” (+61.7%)** |
-| **`Q4_K_M`** | **8** | **19.55 tok/s** | **51.15 ms** | `97 / 239` | **40.59%** | 4.23 | **1.01Ãƒâ€” (+0.5%)** |
+| **`Q4_0`** (`v0.2.0` Fused SwiGLU + `RMS_NORM`) | **6** | **34.29 tok/s** | **29.16 ms** | `96 / 189` | **50.80%** | 4.00 | **1.76Ãƒ— (+76.3%)** |
+| **`Q4_0`** (`v0.1.0` baseline) | **6** | **33.74 tok/s** | **29.64 ms** | `94 / 193` | **48.70%** | 3.85 | **1.73Ãƒ— (+73.5%)** |
+| **`Q4_0`** (`v0.2.0` Fused SwiGLU) | **2** | **32.49 tok/s** | **30.78 ms** | `74 / 105` | **70.48%** | 2.40 | **1.67Ãƒ— (+67.0%)** |
+| **`Q4_K_M`** | **2** | **32.31 tok/s** | **30.95 ms** | `75 / 103` | **72.82%** | 2.44 | **1.66Ãƒ— (+66.1%)** |
+| **`Q4_K_M`** | **6** | **31.93 tok/s** | **31.32 ms** | `94 / 192` | **48.96%** | 3.94 | **1.64Ãƒ— (+64.2%)** |
+| **`Q4_K_M`** | **4** | **31.46 tok/s** | **31.79 ms** | `89 / 150` | **59.33%** | 3.34 | **1.62Ãƒ— (+61.7%)** |
+| **`Q4_K_M`** | **8** | **19.55 tok/s** | **51.15 ms** | `97 / 239` | **40.59%** | 4.23 | **1.01Ãƒ— (+0.5%)** |
 
 > **Tuning Note (`--spec-draft-n-max`):** Keep `--spec-draft-n-max` between `2` and `6` on AMD Polaris GPUs (`RX 480`). At `n_max = 8` (`N = 9` verification tokens), `ggml-vulkan` crosses its `M = 8` small-batch shader threshold into a heavier tiled GEMM path, adding ~90 ms per verification step.
 
