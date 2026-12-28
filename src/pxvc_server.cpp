@@ -429,17 +429,27 @@ public:
 
     void shutdown() {
         if (!threads[0]) return;
-        if (wedged) {
-            for (int i = 0; i < NUM_SPE; ++i) { dev.cmd_words(SP3_THREAD_DELETE, &threads[i], 1, 4); threads[i] = 0; }
-            return;
-        }
         ++seq;
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = dmaJob + maxInBytes + i * 128;
             put_be32(slot + 0, seq); put_be32(slot + 4, 2u);
         }
-        dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
+        bool xok = (dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true) == 0);
+        ULONGLONG t0 = GetTickCount64();
+        while (xok && (GetTickCount64() - t0) <= 500ULL) {
+            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) break;
+            bool allAck = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { allAck = false; break; }
+            if (allAck) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
+        }
         for (int i = 0; i < NUM_SPE; ++i) {
+            bool ack = xok && (be32(dmaStat + i * 128) == seq);
+            if (!ack) {
+                wedged = true;
+                std::fprintf(stderr, "[warn] SPE %d wedged at shutdown; skipping thread delete\n", i);
+                threads[i] = 0; continue;
+            }
             SpursCmd tWait{}; tWait.op = SP3_THREAD_WAIT; tWait.len = 4;
             put_be32(tWait.data + 0x00, threads[i]); dev.cmd(tWait);
             dev.cmd_words(SP3_THREAD_DELETE, &threads[i], 1, 4); threads[i] = 0;

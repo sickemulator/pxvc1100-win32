@@ -126,26 +126,43 @@ ggml_backend_spurs_t ggml_backend_spurs_init(const char* elf_path) {
 
 void ggml_backend_spurs_free(ggml_backend_spurs_t ctx) {
     if (!ctx) return;
+    bool anyWedged = false;
     if (ctx->threads[0]) {
         ++ctx->seq;
         for (int i = 0; i < NUM_SPE; ++i) {
             uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
             put_be32(slot + 0, ctx->seq); put_be32(slot + 4, 2u);
         }
-        ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true);
+        bool xok = (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) == 0);
+        ULONGLONG t0 = GetTickCount64();
+        while (xok && (GetTickCount64() - t0) <= 500ULL) {
+            if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) break;
+            bool allAck = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { allAck = false; break; }
+            if (allAck) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
+        }
         for (int i = 0; i < NUM_SPE; ++i) {
+            bool ack = xok && (be32(ctx->dmaStat + i * 128) == ctx->seq);
+            if (!ack) {
+                anyWedged = true;
+                std::fprintf(stderr, "[ggml-spurs] WARN: SPE %d wedged at shutdown; skipping thread delete & XDR free\n", i);
+                continue;
+            }
             SpursCmd tw{}; tw.op = SP3_THREAD_WAIT; tw.len = 4; put_be32(tw.data, ctx->threads[i]); ctx->dev.cmd(tw);
             ctx->dev.cmd_words(SP3_THREAD_DELETE, &ctx->threads[i], 1, 4);
         }
     }
-    for (auto& kv : ctx->buffers) ctx->dev.free_xdr(kv.second.xdr);
+    if (!anyWedged) {
+        for (auto& kv : ctx->buffers) ctx->dev.free_xdr(kv.second.xdr);
+        ctx->dev.free_xdr(ctx->xdrStat); ctx->dev.free_xdr(ctx->xdrY);
+        ctx->dev.free_xdr(ctx->xdrJob);  ctx->dev.free_xdr(ctx->prog);
+    }
     ctx->buffers.clear();
     if (ctx->staging) _aligned_free(ctx->staging);
     if (ctx->dmaJob)  _aligned_free(ctx->dmaJob);
     if (ctx->dmaY)    _aligned_free(ctx->dmaY);
     if (ctx->dmaStat) _aligned_free(ctx->dmaStat);
-    ctx->dev.free_xdr(ctx->xdrStat); ctx->dev.free_xdr(ctx->xdrY);
-    ctx->dev.free_xdr(ctx->xdrJob);  ctx->dev.free_xdr(ctx->prog);
     delete ctx;
 }
 
