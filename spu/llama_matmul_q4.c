@@ -286,6 +286,24 @@ static inline float dot_q5k_row(const unsigned char *row_bytes, const vec_float4
     return total;
 }
 
+typedef struct { unsigned short block_elems; unsigned short block_bytes; unsigned char align_mask; } QuantFormatSpec;
+static const QuantFormatSpec kQuantSpecs[] = {
+    {  32u,  18u,  31u }, /* 0: Q4_0   */
+    {  32u,  18u,  31u }, /* 1: IQ4_NL */
+    { 256u, 144u, 255u }, /* 2: Q4_K   */
+    { 256u, 210u, 255u }, /* 3: Q6_K   */
+    { 256u, 136u, 255u }, /* 4: IQ4_XS */
+    { 256u, 176u, 255u }, /* 5: Q5_K   */
+};
+#define NUM_QUANT_SPECS (sizeof(kQuantSpecs) / sizeof(kQuantSpecs[0]))
+
+static inline unsigned int spec_min_stride(unsigned int qtype, unsigned int n)
+{
+    if (qtype <= 1u) return ((((n >> 5) * 4u + 15u) & ~15u) + (n >> 1) + 15u) & ~15u;
+    const QuantFormatSpec *sp = &kQuantSpecs[qtype];
+    return (((n / (unsigned int)sp->block_elems) * (unsigned int)sp->block_bytes) + 15u) & ~15u;
+}
+
 static inline float eval_row_qtype(const unsigned char *row, const vec_float4 *vx, unsigned int n, int qtype)
 {
     if (qtype == 1) return dot_iq4nl_row(row, vx, n);
@@ -882,6 +900,29 @@ int main(vector unsigned int arg)
             mfc_write_tag_mask(1u << 0);
             mfc_read_tag_status_all();
             continue;
+        }
+        if (ctrl[1] == 20u || ctrl[1] == 21u) {
+            int is_swiglu = (ctrl[1] == 21u);
+            unsigned int geom = is_swiglu ? ctrl[10] : ctrl[9];
+            unsigned int qtype = geom & 0xFFu, blk_elems = (geom >> 8) & 0xFFFu, blk_bytes = (geom >> 20) & 0xFFFu;
+            unsigned int n = is_swiglu ? ctrl[6] : ctrl[5];
+            unsigned int row_start = is_swiglu ? ctrl[7] : ctrl[6];
+            unsigned int row_count = is_swiglu ? ctrl[8] : ctrl[7];
+            unsigned int row_stride = is_swiglu ? ctrl[9] : ctrl[8];
+            if (qtype >= NUM_QUANT_SPECS || blk_elems != kQuantSpecs[qtype].block_elems || blk_bytes != kQuantSpecs[qtype].block_bytes ||
+                n == 0u || n > max_x || (n & (unsigned int)kQuantSpecs[qtype].align_mask) != 0u || row_count > max_y ||
+                (row_count > 0u && (row_stride < spec_min_stride(qtype, n) || row_stride > max_stride || (row_stride & 15u) != 0u))) {
+                stat[2] = 0xDEAD0002u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
+            }
+            unsigned long long w0_ea = ea_hi | (unsigned long long)ctrl[2];
+            unsigned long long w1_ea = is_swiglu ? (ea_hi | (unsigned long long)ctrl[3]) : 0ULL;
+            unsigned long long x_ea  = ea_hi | (unsigned long long)(is_swiglu ? ctrl[4] : ctrl[3]);
+            unsigned long long y_ea  = ea_hi | (unsigned long long)(is_swiglu ? ctrl[5] : ctrl[4]);
+            mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
+            stream_rows_q(w0_ea + (unsigned long long)row_start * row_stride, is_swiglu ? (w1_ea + (unsigned long long)row_start * row_stride) : 0ULL,
+                          is_swiglu ? 2u : 1u, n, row_count, row_stride, is_swiglu ? 1u : 0u, (int)qtype);
+            put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
+            stat[2] = 0u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
         }
         if (ctrl[1] == 13u || ctrl[1] == 16u || ctrl[1] == 18u) {
             unsigned long long w_gate_ea = ea_hi | (unsigned long long)ctrl[2], w_up_ea = ea_hi | (unsigned long long)ctrl[3];

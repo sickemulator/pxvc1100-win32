@@ -315,6 +315,18 @@ bool ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buf
     return true;
 }
 
+struct SpursQuantDesc { uint8_t qtype; uint16_t blockElems; uint16_t blockBytes; uint32_t stride; uint32_t geomWord; };
+static inline SpursQuantDesc resolve_quant_desc(const ggml_backend_spurs_context* ctx, uint64_t key, uint32_t cols) {
+    uint8_t qt = 0u; uint16_t be = 32u, bb = 18u; uint32_t st = q4_row_stride(cols);
+    if (ctx->iq4nlOffsets.count(key) > 0)      { qt = 1u; }
+    else if (ctx->q4kOffsets.count(key) > 0)   { qt = 2u; be = 256u; bb = 144u; st = kquant_row_stride(cols, 144u); }
+    else if (ctx->q6kOffsets.count(key) > 0)   { qt = 3u; be = 256u; bb = 210u; st = kquant_row_stride(cols, 210u); }
+    else if (ctx->iq4xsOffsets.count(key) > 0) { qt = 4u; be = 256u; bb = 136u; st = kquant_row_stride(cols, 136u); }
+    else if (ctx->q5kOffsets.count(key) > 0)   { qt = 5u; be = 256u; bb = 176u; st = kquant_row_stride(cols, 176u); }
+    uint32_t gw = uint32_t(qt) | (uint32_t(be) << 8) | (uint32_t(bb) << 20);
+    return { qt, be, bb, st, gw };
+}
+
 bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src_x, uint32_t cols, uint32_t n_tokens, const spurs_batch_op* ops, uint32_t n_ops) {
     if (!ctx || !src_x || !ops || n_ops < 2u || n_ops > 4u) return false;
     if (n_tokens == 0u || n_tokens > MAX_M || cols > MAX_DIM || (cols & 31u) != 0u) return false;
@@ -335,14 +347,14 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
 
         uint64_t tStartUs   = ctx->telem.now_us();
         uint64_t kOp = (uint64_t(ops[k].buffer_id) << 32) | uint32_t(ops[k].offset);
-        bool isQ4K = ctx->q4kOffsets.count(kOp) > 0, isQ5K = ctx->q5kOffsets.count(kOp) > 0, isQ6K = ctx->q6kOffsets.count(kOp) > 0, isIQ4XS = ctx->iq4xsOffsets.count(kOp) > 0;
-        uint32_t stride     = isQ4K ? kquant_row_stride(cols, 144u) : (isQ5K ? kquant_row_stride(cols, 176u) : (isQ6K ? kquant_row_stride(cols, 210u) : (isIQ4XS ? kquant_row_stride(cols, 136u) : q4_row_stride(cols))));
+        SpursQuantDesc qd   = resolve_quant_desc(ctx, kOp, cols);
+        uint32_t stride     = qd.stride;
         uint32_t rowsPerSpe = rows / NUM_SPE;
         uint32_t wEa        = it->second.xdr.ea + uint32_t(ops[k].offset);
 
-        bool isSingleOnly = isQ4K || isQ5K || isQ6K || isIQ4XS || (ctx->iq4nlOffsets.count(kOp) > 0);
+        bool isSingleOnly = (qd.qtype != 0u);
         uint32_t step = isSingleOnly ? 1u : 4u;
-        uint32_t op1 = isQ4K ? 12u : (isQ5K ? 17u : (isQ6K ? 14u : (isIQ4XS ? 15u : ((ctx->iq4nlOffsets.count(kOp) > 0) ? 9u : 1u))));
+        uint32_t op1 = isSingleOnly ? 20u : 1u;
         for (uint32_t t0 = 0; t0 < n_tokens; t0 += step) {
             uint32_t curM = std::min(step, n_tokens - t0);
             ++ctx->seq;
@@ -357,7 +369,7 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
                 put_be32(slot + 24, uint32_t(i) * rowsPerSpe);
                 put_be32(slot + 28, rowsPerSpe);
                 put_be32(slot + 32, stride);
-                put_be32(slot + 36, curM);
+                put_be32(slot + 36, isSingleOnly ? qd.geomWord : curM);
                 put_be32(slot + 40, ctx->yStrideBytes);
             }
             if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
@@ -418,6 +430,7 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
         put_be32(slot + 28, uint32_t(i) * rowsPerSpe);
         put_be32(slot + 32, rowsPerSpe);
         put_be32(slot + 36, stride);
+        put_be32(slot + 40, qd.geomWord);
     }
     if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
     for (int p = 0; p < 3000; ++p) _mm_pause();
@@ -445,8 +458,8 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
 
     uint64_t tStartUs = ctx->telem.now_us();
     uint64_t kMat = (uint64_t(buffer_id) << 32) | uint32_t(offset);
-    bool isQ4K = ctx->q4kOffsets.count(kMat) > 0, isQ5K = ctx->q5kOffsets.count(kMat) > 0, isQ6K = ctx->q6kOffsets.count(kMat) > 0, isIQ4XS = ctx->iq4xsOffsets.count(kMat) > 0;
-    uint32_t stride = isQ4K ? kquant_row_stride(cols, 144u) : (isQ5K ? kquant_row_stride(cols, 176u) : (isQ6K ? kquant_row_stride(cols, 210u) : (isIQ4XS ? kquant_row_stride(cols, 136u) : q4_row_stride(cols))));
+    SpursQuantDesc qd = resolve_quant_desc(ctx, kMat, cols);
+    uint32_t stride = qd.stride;
     uint32_t baseEa = it->second.xdr.ea + uint32_t(offset);
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
@@ -461,9 +474,9 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
         uint32_t rowsPerSpe = tileRows / NUM_SPE;
         uint32_t wEa        = baseEa + r0 * stride;
 
-        bool isSingleOnly = isQ4K || isQ5K || isQ6K || isIQ4XS || (ctx->iq4nlOffsets.count(kMat) > 0);
+        bool isSingleOnly = (qd.qtype != 0u);
         uint32_t step = isSingleOnly ? 1u : 4u;
-        uint32_t op1 = isQ4K ? 12u : (isQ5K ? 17u : (isQ6K ? 14u : (isIQ4XS ? 15u : ((ctx->iq4nlOffsets.count(kMat) > 0) ? 9u : 1u))));
+        uint32_t op1 = isSingleOnly ? 20u : 1u;
         for (uint32_t t0 = 0; t0 < n_tokens; t0 += step) {
             uint32_t curM = std::min(step, n_tokens - t0);
             ++ctx->seq;
@@ -478,7 +491,7 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
                 put_be32(slot + 24, uint32_t(i) * rowsPerSpe);
                 put_be32(slot + 28, rowsPerSpe);
                 put_be32(slot + 32, stride);
-                put_be32(slot + 36, curM);
+                put_be32(slot + 36, isSingleOnly ? qd.geomWord : curM);
                 put_be32(slot + 40, ctx->yStrideBytes);
             }
             if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
