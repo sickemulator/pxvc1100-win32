@@ -1,4 +1,4 @@
-# pxvc1100-win32 â€” LLM Inference on the 2008 Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000)
+# pxvc1100-win32 LLM Inference on the 2008 Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000)
 
 > **Hardware Video Codec Documentation:** See the [SE1000 Hardware H.264 / MPEG-2 Codec Takeover Protocol](docs/codec_takeover_protocol.html) for verified MeP firmware opcodes (`0x38`â€“`0x4F`), XDR `I420` framebuffer layout, and 1+3 SPE streaming pipeline notes.
 
