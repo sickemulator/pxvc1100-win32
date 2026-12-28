@@ -2,6 +2,8 @@
 
 > **Hardware Video Codec Documentation:** See the [SE1000 Hardware H.264 / MPEG-2 Codec Takeover Protocol](docs/codec_takeover_protocol.html) for verified MeP firmware opcodes (`0x38`& `0x4F`), XDR `I420` framebuffer layout, and 1+3 SPE streaming pipeline notes.
 
+> **Related Cell SPE Video Work:** For open-source Cell Broadband Engine SPE H.264, MPEG-2, and AV1 decoding (plus GCC 16 SPU toolchain restoration) on PS3/Cell Linux by René Rebe, see [xrbln/spe-offload](https://github.com/rxrbln/spe-offload).
+
 Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenAI-compatible HTTP server running on the **2008 Leadtek WinFast PxVC1100** PCIe x1 coprocessor (**Toshiba SpursEngine SE1000**, 4Ãƒ— Cell Broadband Engine SPEs @ 1.5 GHz + 128 MB XDR DRAM @ 12.8 GB/s) on modern 64-bit Windows 10/11.
 
 ---
