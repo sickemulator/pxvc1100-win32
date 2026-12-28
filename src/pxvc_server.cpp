@@ -1126,6 +1126,9 @@ int main(int argc, char** argv) {
                     req.append(buf, m);
                 }
             }
+        }
+        size_t bPos = req.find("\r\n\r\n");
+        std::string body = (bPos != std::string::npos) ? req.substr(bPos + 4) : "";
         std::string mEsc = json_escape(mdl.modelName), resp;
         std::string statusLine = "200 OK";
         std::string contentType = "application/json";
@@ -1171,6 +1174,7 @@ int main(int argc, char** argv) {
 
         std::string http = "HTTP/1.1 " + statusLine + "\r\nContent-Type: " + contentType + "\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
                          + std::to_string(resp.size()) + "\r\nConnection: close\r\n\r\n" + resp;
+        send(cli, http.data(), int(http.size()), 0);
         closesocket(cli);
     }
    WSACleanup();
