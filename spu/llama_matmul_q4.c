@@ -583,7 +583,6 @@ int main(vector unsigned int arg)
             unsigned int dim_stride       = ctrl[11];
             unsigned int hid_stride       = ctrl[12];
             unsigned long long scratch_ea = ea_hi | (unsigned long long)ctrl[13];
-            unsigned long long sbase_ea   = ea_hi | (unsigned long long)ctrl[14];
             unsigned int spe_id           = ctrl[15];
 
             #if USE_CHUNKED_DMA
@@ -749,11 +748,6 @@ int main(vector unsigned int arg)
             unsigned long long persist_ea = ea_hi | (unsigned long long)ctrl[20];
             unsigned int w13_stride = (ctrl[21] != 0u) ? ctrl[21] : dim_stride, nw_stride = (ctrl[22] != 0u) ? ctrl[22] : dim_stride;
 
-#if USE_CHUNKED_DMA
-            const unsigned int max_s5 = CHUNK_BYTES;
-#else
-            const unsigned int max_s5 = (unsigned int)sizeof(w_row[0][0]);
-#endif
             if (spe_id > 3u || dim == 0u || dim > 2048u || (dim & 31u) != 0u ||
                 hidden_dim == 0u || hidden_dim > 2048u || (hidden_dim & 31u) != 0u ||
                 (next_rows & 3u) != 0u || (next_rows >> 2) > 16384u ||

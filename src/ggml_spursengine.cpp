@@ -78,7 +78,7 @@ ggml_backend_spurs_t ggml_backend_spurs_init(const char* elf_path) {
     if (!ef) { delete ctx; return nullptr; }
     std::vector<uint8_t> elf((std::istreambuf_iterator<char>(ef)), std::istreambuf_iterator<char>());
 
-    if (ctx->dev.alloc_xdr(uint32_t(elf.size()), SP3_SPE_MAPPED(SP3_R) | SP3_HOST(SP3_R | SP3_W | SP3_X),
+    if (elf.empty() || elf.size() > size_t(UINT32_MAX) || ctx->dev.alloc_xdr(uint32_t(elf.size()), SP3_SPE_MAPPED(SP3_R) | SP3_HOST(SP3_R | SP3_W | SP3_X),
                            SP3_MAP_READ, ctx->prog) != 0) { delete ctx; return nullptr; }
     void* pDma = _aligned_malloc(ctx->prog.size, XFER_ALIGN);
     std::memset(pDma, 0, ctx->prog.size); std::memcpy(pDma, elf.data(), elf.size());
@@ -172,7 +172,7 @@ void ggml_backend_spurs_get_memory(ggml_backend_spurs_t ctx, size_t* free_bytes,
 }
 
 uint32_t ggml_backend_spurs_alloc_buffer(ggml_backend_spurs_t ctx, size_t size_bytes, const char* tag) {
-    if (!ctx || size_bytes == 0) return 0;
+    if (!ctx || size_bytes == 0 || size_bytes > size_t(UINT32_MAX) - 127u) return 0;
     size_t aligned = (size_bytes + 127u) & ~size_t(127u);
     if (ctx->usedWeightBytes + aligned > SPURS_XDR_WEIGHT_BUDGET) {
         std::printf("[ggml-spurs] REJECT '%s' (%.2f MB): exceeds %.2f MB budget (used %.2f MB)\n",
@@ -218,6 +218,13 @@ inline float fp16_to_fp32_spurs(uint16_t h) {
     float out; std::memcpy(&out, &f, 4); return out;
 }
 
+static inline bool resolve_xdr_ea(const ManagedBuffer& mb, size_t offset, size_t spanBytes, uint32_t& outEa) {
+    if (offset > mb.requestedBytes || spanBytes > mb.requestedBytes - offset) return false;
+    if (offset > size_t(UINT32_MAX) || mb.xdr.ea > UINT32_MAX - uint32_t(offset)) return false;
+    outEa = mb.xdr.ea + uint32_t(offset);
+    return true;
+}
+
 static bool upload_spurs_quant_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, uint32_t ggml_type, const void* src_blocks, uint32_t rows, uint32_t cols) {
     if (!ctx || !src_blocks) return false;
     const auto* fmt = pxvc::find_spurs_quant(ggml_type, cols);
@@ -226,7 +233,7 @@ static bool upload_spurs_quant_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_
     if (it == ctx->buffers.end()) return false;
     uint32_t stride = fmt->row_stride(cols);
     size_t srcRowBytes = fmt->raw_row_bytes(cols);
-    if (offset + size_t(rows) * stride > it->second.requestedBytes) return false;
+    uint32_t baseEa = 0u; if (!resolve_xdr_ea(it->second, offset, size_t(rows) * stride, baseEa)) return false;
     const auto* srcBase = static_cast<const uint8_t*>(src_blocks);
     uint32_t rowsPerChunk = std::max(1u, uint32_t(SPURS_STAGING_CHUNK_BYTES / stride));
     for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {
@@ -254,7 +261,7 @@ bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_
     uint32_t numBlocks   = cols >> 5;
     uint32_t scalesBytes = (numBlocks * 4u + 15u) & ~15u;
     uint32_t stride      = q4_row_stride(cols);
-    if (offset + size_t(rows) * stride > it->second.requestedBytes) return false;
+    uint32_t baseEa = 0u; if (!resolve_xdr_ea(it->second, offset, size_t(rows) * stride, baseEa)) return false;
 
     uint32_t rowsPerChunk = std::max(1u, uint32_t(SPURS_STAGING_CHUNK_BYTES / stride));
     for (uint32_t r0 = 0; r0 < rows; r0 += rowsPerChunk) {
@@ -288,11 +295,11 @@ bool ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buf
     return upload_spurs_quant_blocks(ctx, buffer_id, offset, ggml_type, src_kquant, rows, cols);
 }
 
-struct SpursQuantDesc { uint8_t qtype; uint16_t blockElems; uint16_t blockBytes; uint32_t stride; uint32_t geomWord; };
+struct SpursQuantDesc { uint8_t qtype; uint16_t blockElems; uint16_t blockBytes; uint32_t stride; uint32_t geomWord; uint32_t matmulCmd; uint32_t swigluCmd; };
 static inline SpursQuantDesc resolve_quant_desc(const ggml_backend_spurs_context* ctx, uint64_t key, uint32_t cols) {
     auto it = ctx->tensorFormats.find(key);
     const auto* fmt = (it != ctx->tensorFormats.end()) ? it->second : &pxvc::kSpursQuantFormats[0];
-    return { fmt->qtype, fmt->blockElems, fmt->blockBytes, fmt->row_stride(cols), fmt->geom_word() };
+    return { fmt->qtype, fmt->blockElems, fmt->blockBytes, fmt->row_stride(cols), fmt->geom_word(), fmt->matmulCmd, fmt->swigluCmd };
 }
 
 bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src_x, uint32_t cols, uint32_t n_tokens, const spurs_batch_op* ops, uint32_t n_ops) {
@@ -314,15 +321,16 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
         if (it == ctx->buffers.end()) return false;
 
         uint64_t tStartUs   = ctx->telem.now_us();
+        if (ops[k].offset > it->second.requestedBytes) return false;
         uint64_t kOp = (uint64_t(ops[k].buffer_id) << 32) | uint32_t(ops[k].offset);
         SpursQuantDesc qd   = resolve_quant_desc(ctx, kOp, cols);
         uint32_t stride     = qd.stride;
         uint32_t rowsPerSpe = rows / NUM_SPE;
-        uint32_t wEa        = it->second.xdr.ea + uint32_t(ops[k].offset);
+        uint32_t wEa        = 0u; if (!resolve_xdr_ea(it->second, ops[k].offset, size_t(rows) * stride, wEa)) return false;
 
         bool isSingleOnly = (qd.qtype != 0u);
         uint32_t step = isSingleOnly ? 1u : 4u;
-        uint32_t op1 = isSingleOnly ? 20u : 1u;
+        uint32_t op1 = qd.matmulCmd;
         for (uint32_t t0 = 0; t0 < n_tokens; t0 += step) {
             uint32_t curM = std::min(step, n_tokens - t0);
             ++ctx->seq;
@@ -372,12 +380,13 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
     if (itG == ctx->buffers.end() || itU == ctx->buffers.end()) return false;
 
     uint64_t tStartUs   = ctx->telem.now_us();
+    if (gate_offset > itG->second.requestedBytes || up_offset > itU->second.requestedBytes) return false;
     uint64_t kSwi = (uint64_t(gate_buf_id) << 32) | uint32_t(gate_offset);
     SpursQuantDesc qd   = resolve_quant_desc(ctx, kSwi, cols);
     uint32_t stride     = qd.stride;
     uint32_t rowsPerSpe = rows / NUM_SPE;
-    uint32_t wGateEa    = itG->second.xdr.ea + uint32_t(gate_offset);
-    uint32_t wUpEa      = itU->second.xdr.ea + uint32_t(up_offset);
+    uint32_t wGateEa = 0u, wUpEa = 0u;
+    if (!resolve_xdr_ea(itG->second, gate_offset, size_t(rows) * stride, wGateEa) || !resolve_xdr_ea(itU->second, up_offset, size_t(rows) * stride, wUpEa)) return false;
 
     auto* dstX = reinterpret_cast<uint32_t*>(ctx->dmaJob);
     const auto* srcX = reinterpret_cast<const uint32_t*>(x);
@@ -388,7 +397,7 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
     for (int i = 0; i < NUM_SPE; ++i) {
         uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
         put_be32(slot + 0,  ctx->seq);
-        put_be32(slot + 4,  (qd.qtype != 0u) ? 21u : 8u);
+        put_be32(slot + 4,  qd.swigluCmd);
         put_be32(slot + 8,  wGateEa);
         put_be32(slot + 12, wUpEa);
         put_be32(slot + 16, ctx->xdrJob.ea);
@@ -424,10 +433,11 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
     if (it == ctx->buffers.end()) return false;
 
     uint64_t tStartUs = ctx->telem.now_us();
+    if (offset > it->second.requestedBytes) return false;
     uint64_t kMat = (uint64_t(buffer_id) << 32) | uint32_t(offset);
     SpursQuantDesc qd = resolve_quant_desc(ctx, kMat, cols);
     uint32_t stride = qd.stride;
-    uint32_t baseEa = it->second.xdr.ea + uint32_t(offset);
+    uint32_t baseEa = 0u; if (!resolve_xdr_ea(it->second, offset, size_t(rows) * stride, baseEa)) return false;
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
         auto* dst = reinterpret_cast<uint32_t*>(ctx->dmaJob + t * ctx->xStrideBytes);
@@ -443,7 +453,7 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
 
         bool isSingleOnly = (qd.qtype != 0u);
         uint32_t step = isSingleOnly ? 1u : 4u;
-        uint32_t op1 = isSingleOnly ? 20u : 1u;
+        uint32_t op1 = qd.matmulCmd;
         for (uint32_t t0 = 0; t0 < n_tokens; t0 += step) {
             uint32_t curM = std::min(step, n_tokens - t0);
             ++ctx->seq;

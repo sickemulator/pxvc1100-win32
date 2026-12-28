@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,9 +31,14 @@ constexpr DWORD IOCTL_SPURS_XFER       = 0x00222034; // EvtIoInCallerContext (0x
 
 constexpr size_t   SPURS_CMD_DATA_SIZE = 0x380;
 constexpr uint32_t XFER_ALIGN          = 128u;
+constexpr uint32_t XDR_TOTAL_BYTES     = 128u * 1024u * 1024u;
+constexpr uint32_t XDR_RUNTIME_RESERVE = 4u * 1024u * 1024u;
+constexpr uint32_t XDR_BUDGET_BYTES    = 94u * 1024u * 1024u;
+constexpr uint32_t XDR_STAGING_BYTES   = 1u * 1024u * 1024u;
 
 enum Sp3Op : uint16_t {
     SP3_SESSION_CONNECT = 0x00,
+    SP3_SESSION_DISCONNECT = 0x01, // verify against spursengine-linux
     SP3_VERSION         = 0x07,
     SP3_OBJECT_DELETE   = 0x0b,
     SP3_DATA_TRANSFER_R = 0x0f,
@@ -96,10 +102,13 @@ public:
     HANDLE sessionMutex = nullptr;
     bool claimSession = true;
     bool ownsMutex = false;
+    mutable std::mutex ioMutex;
+    uint32_t xdrAllocatedBytes = 0;
 
     ~Device() { close(); }
 
     bool open(DWORD deviceIndex = 0) {
+        std::lock_guard<std::mutex> lk(ioMutex);
         if (claimSession && !ownsMutex) {
             if (!sessionMutex) sessionMutex = CreateMutexA(nullptr, FALSE, "Local\\PxVC1100_ActiveSession");
             if (!sessionMutex) return false;
@@ -152,11 +161,16 @@ public:
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         }
         SetupDiDestroyDeviceInfoList(devInfo);
-        return h != INVALID_HANDLE_VALUE;
+        if (h == INVALID_HANDLE_VALUE) {
+            if (sessionMutex && ownsMutex) { ReleaseMutex(sessionMutex); ownsMutex = false; }
+            return false;
+        }
+        return true;
     }
 
 
     void close() {
+        std::lock_guard<std::mutex> lk(ioMutex);
         if (h != INVALID_HANDLE_VALUE) {
             DWORD bytes = 0;
             DeviceIoControl(h, IOCTL_SPURS_CLOSE, nullptr, 0, nullptr, 0, &bytes, nullptr);
@@ -168,9 +182,11 @@ public:
             CloseHandle(sessionMutex);
             sessionMutex = nullptr;
         }
+        xdrAllocatedBytes = 0;
     }
 
-    int cmd(SpursCmd& c) const {
+    int cmd(SpursCmd& c) {
+        std::lock_guard<std::mutex> lk(ioMutex);
         DWORD bytes = 0;
         if (!DeviceIoControl(h, IOCTL_SPURS_CMD, &c, sizeof(c), &c, sizeof(c), &bytes, nullptr)) {
             return -int(GetLastError());
@@ -178,7 +194,8 @@ public:
         return c.status & 0xFF;
     }
 
-    int cmd_words(uint16_t op, const uint32_t* w, size_t n, uint16_t len, uint32_t* out = nullptr) const {
+    int cmd_words(uint16_t op, const uint32_t* w, size_t n, uint16_t len, uint32_t* out = nullptr) {
+        if (n * 4u > SPURS_CMD_DATA_SIZE) return -ERROR_INSUFFICIENT_BUFFER;
         SpursCmd c{};
         c.op  = op;
         c.len = len;
@@ -188,15 +205,18 @@ public:
         return rc;
     }
 
-    int xfer(uint32_t mem, uint32_t offset, void* aligned_buf, uint32_t size, bool to_card) const {
+    int xfer(uint32_t mem, uint32_t offset, void* aligned_buf, uint32_t size, bool to_card) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(aligned_buf);
+        if (!aligned_buf || (addr % XFER_ALIGN) != 0 || (offset % XFER_ALIGN) != 0 || (size % XFER_ALIGN) != 0) return -ERROR_INVALID_PARAMETER;
         SpursXfer x{};
-        x.addr    = reinterpret_cast<uintptr_t>(aligned_buf);
+        x.addr    = addr;
         x.size    = size;
         x.dir     = to_card ? 1u : 0u;
         x.cmd.op  = SP3_DATA_TRANSFER_R;
         x.cmd.len = 0x24;
         const uint32_t w[9] = { to_card ? 1u : 2u, mem, offset, 0, 0, 0, size, 0, 0 };
         for (int i = 0; i < 9; ++i) put_be32(x.cmd.data + 4 * i, w[i]);
+        std::lock_guard<std::mutex> lk(ioMutex);
 
         DWORD bytes = 0;
         if (!DeviceIoControl(h, IOCTL_SPURS_XFER, &x, sizeof(x), &x, sizeof(x), &bytes, nullptr)) {
@@ -205,7 +225,7 @@ public:
         return x.cmd.status & 0xFF;
     }
 
-    bool boot_if_needed(const char* fw_path = "C:\\SpursEngine\\libexec\\leadtek\\spurs_engine.img") const {
+    bool boot_if_needed(const char* fw_path = "C:\\SpursEngine\\libexec\\leadtek\\spurs_engine.img") {
         // Test if SP3 runtime is already alive before re-uploading firmware
         SpursCmd probe{};
         probe.op  = SP3_VERSION;
@@ -225,13 +245,14 @@ public:
         #pragma pack(push, 1)
         struct { uint64_t ptr; uint32_t size; uint32_t flags; } cacheIn = {
             reinterpret_cast<uint64_t>(buf.data() + 0x40),
-            static_cast<uint32_t>(buf.size() - 0x40),
+            static_cast<uint32_t>(buf.size() - 0x40u),
             0x3
         };
         #pragma pack(pop)
 
         uint16_t cacheOut = 0xFFFF;
         DWORD bytes = 0;
+        std::lock_guard<std::mutex> lk(ioMutex);
         if (!DeviceIoControl(h, IOCTL_SPURS_LOAD_CACHE, &cacheIn, sizeof(cacheIn),
                              &cacheOut, sizeof(cacheOut), &bytes, nullptr)) {
             return false;
@@ -242,8 +263,10 @@ public:
                                bootOut, sizeof(bootOut), &bytes, nullptr) != FALSE;
     }
 
-    int alloc_xdr(uint32_t size, uint32_t attr, uint32_t map_flags, XdrBuffer& out) const {
+    int alloc_xdr(uint32_t size, uint32_t attr, uint32_t map_flags, XdrBuffer& out) {
+        if (size == 0u || size > UINT32_MAX - (XFER_ALIGN - 1u)) return -ERROR_INVALID_PARAMETER;
         uint32_t aligned = (size + XFER_ALIGN - 1u) & ~(XFER_ALIGN - 1u);
+        if (aligned > XDR_BUDGET_BYTES || xdrAllocatedBytes > XDR_BUDGET_BYTES - aligned) return -ERROR_OUTOFMEMORY;
         uint32_t create_w[5] = { attr, 0, 0, aligned, 0 };
         int rc = cmd_words(SP3_MEMORY_CREATE, create_w, 5, 0x14, &out.mem);
         if (rc != 0) return rc;
@@ -256,10 +279,11 @@ public:
             return rc;
         }
         out.size = aligned;
+        xdrAllocatedBytes += aligned;
         return 0;
     }
 
-    void free_xdr(XdrBuffer& buf) const {
+    void free_xdr(XdrBuffer& buf) {
         if (buf.ea) {
             uint32_t unmap_w[2] = { buf.ea, 0 };
             cmd_words(SP3_MEMORY_UNMAP, unmap_w, 2, 8);
@@ -269,6 +293,7 @@ public:
             cmd_words(SP3_OBJECT_DELETE, &buf.mem, 1, 4);
             buf.mem = 0;
         }
+        if (buf.size <= xdrAllocatedBytes) xdrAllocatedBytes -= buf.size; else xdrAllocatedBytes = 0;
         buf.size = 0;
     }
 };

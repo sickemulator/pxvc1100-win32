@@ -9,10 +9,6 @@
 #include "../include/pxvc_telemetry.hpp"
 #include "../include/pxvc_kquants.hpp"
 #include "../include/pxvc_quant_layout.hpp"
-#include "../include/pxvc_kquants.hpp"
-#include "../include/pxvc_quant_layout.hpp"
-#include "../include/pxvc_kquants.hpp"
-#include "../include/pxvc_quant_layout.hpp"
 #include <algorithm>
 #include <omp.h>
 #include <immintrin.h>
@@ -130,14 +126,21 @@ public:
     QuantMode qmode = QuantMode::Q4;
 
     explicit SpuMatmulPool(Device& d) : dev(d) {}
-    ~SpuMatmulPool() {
+    void release_resources() {
         shutdown();
-        if (dmaJob)  _aligned_free(dmaJob);
-        if (dmaY)    _aligned_free(dmaY);
-        if (dmaStat) _aligned_free(dmaStat);
-        dev.free_xdr(xdrRes); dev.free_xdr(xdrNorm); dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat); dev.free_xdr(xdrY);
-        dev.free_xdr(xdrJob);  dev.free_xdr(xdrW); dev.free_xdr(prog);
+        if (dmaJob)  { _aligned_free(dmaJob);  dmaJob  = nullptr; }
+        if (dmaY)    { _aligned_free(dmaY);    dmaY    = nullptr; }
+        if (dmaStat) { _aligned_free(dmaStat); dmaStat = nullptr; }
+        if (!wedged) {
+            dev.free_xdr(xdrRes); dev.free_xdr(xdrNorm); dev.free_xdr(xdrScratch); dev.free_xdr(xdrStat); dev.free_xdr(xdrY);
+            dev.free_xdr(xdrJob);  dev.free_xdr(xdrW); dev.free_xdr(prog);
+        } else {
+            std::fprintf(stderr, "[warn] Skipping XDR free because one or more SPEs are wedged\n");
+        }
+        xdrRes = {}; xdrNorm = {}; xdrScratch = {}; xdrStat = {}; xdrY = {}; xdrJob = {}; xdrW = {}; prog = {};
+        telem.set_xdr(0, 96ull * 1024ull * 1024ull);
     }
+    ~SpuMatmulPool() { release_resources(); }
 
     static uint32_t q8_row_stride(uint32_t n) { return ((((n >> 5) * 4u + 15u) & ~15u) + n + 127u) & ~127u; }
     static uint32_t q4_row_stride(uint32_t n) { return ((((n >> 5) * 4u + 15u) & ~15u) + (n >> 1) + 127u) & ~127u; }
@@ -227,33 +230,34 @@ public:
     bool init(const char* elfPath, const std::vector<uint8_t>& bigWBytes, uint32_t maxInDim, uint32_t maxOutDim) {
         constexpr uint32_t rwAttr = SP3_SPE_MAPPED(SP3_R | SP3_W) | SP3_HOST(SP3_R | SP3_W | SP3_X);
         constexpr uint32_t rwMap  = SP3_MAP_READ | SP3_MAP_WRITE;
+        auto fail = [&]() -> bool { release_resources(); return false; };
         std::ifstream ef(elfPath, std::ios::binary);
-        if (!ef) return false;
+        if (!ef) return fail();
         std::vector<uint8_t> elf((std::istreambuf_iterator<char>(ef)), std::istreambuf_iterator<char>());
 
-        if (dev.alloc_xdr(uint32_t(elf.size()), SP3_SPE_MAPPED(SP3_R) | SP3_HOST(SP3_R | SP3_W | SP3_X),
-                          SP3_MAP_READ, prog) != 0) return false;
+        if (elf.empty() || elf.size() > size_t(UINT32_MAX) || dev.alloc_xdr(uint32_t(elf.size()), SP3_SPE_MAPPED(SP3_R) | SP3_HOST(SP3_R | SP3_W | SP3_X),
+                          SP3_MAP_READ, prog) != 0) return fail();
         void* elfDma = _aligned_malloc(prog.size, XFER_ALIGN);
         std::memset(elfDma, 0, prog.size); std::memcpy(elfDma, elf.data(), elf.size());
         int rc = dev.xfer(prog.mem, 0, elfDma, prog.size, true);
         _aligned_free(elfDma);
-        if (rc != 0) return false;
+        if (rc != 0) return fail();
 
-        if (dev.alloc_xdr(uint32_t(bigWBytes.size()), rwAttr, rwMap, xdrW) != 0) return false;
+        if (bigWBytes.empty() || bigWBytes.size() > size_t(UINT32_MAX) || dev.alloc_xdr(uint32_t(bigWBytes.size()), rwAttr, rwMap, xdrW) != 0) return fail();
         telem.set_xdr(bigWBytes.size(), 96ull * 1024ull * 1024ull);
         maxInBytes = (maxInDim * sizeof(float) + 127u) & ~127u;
-        if (dev.alloc_xdr(maxInBytes + CTRL_BYTES, rwAttr, rwMap, xdrJob) != 0) return false;
-        if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return false;
-        if (dev.alloc_xdr(NUM_SPE * 128, rwAttr, rwMap, xdrStat) != 0) return false;
-        if (dev.alloc_xdr(32768u, rwAttr, rwMap, xdrScratch) != 0) return false;
-        { void* z = _aligned_malloc(32768u, XFER_ALIGN); std::memset(z, 0, 32768u); dev.xfer(xdrScratch.mem, 0, z, 32768u, true); _aligned_free(z); }
+        if (dev.alloc_xdr(maxInBytes + CTRL_BYTES, rwAttr, rwMap, xdrJob) != 0) return fail();
+        if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return fail();
+        if (dev.alloc_xdr(NUM_SPE * 128, rwAttr, rwMap, xdrStat) != 0) return fail();
+        if (dev.alloc_xdr(32768u, rwAttr, rwMap, xdrScratch) != 0) return fail();
+        { void* z = _aligned_malloc(32768u, XFER_ALIGN); std::memset(z, 0, 32768u); int zrc = dev.xfer(xdrScratch.mem, 0, z, 32768u, true); _aligned_free(z); if (zrc != 0) return fail(); }
 
         void* dmaW = _aligned_malloc(xdrW.size, XFER_ALIGN);
         std::memset(dmaW, 0, xdrW.size); std::memcpy(dmaW, bigWBytes.data(), bigWBytes.size());
         for (uint32_t off = 0; off < xdrW.size; off += 1048576u) {
             uint32_t len = std::min(1048576u, xdrW.size - off);
             if (dev.xfer(xdrW.mem, off, static_cast<uint8_t*>(dmaW) + off, len, true) != 0) {
-                _aligned_free(dmaW); return false;
+                _aligned_free(dmaW); return fail();
             }
         }
         _aligned_free(dmaW);
@@ -262,15 +266,14 @@ public:
         dmaY    = static_cast<uint8_t*>(_aligned_malloc(xdrY.size, XFER_ALIGN));
         dmaStat = static_cast<uint8_t*>(_aligned_malloc(xdrStat.size, XFER_ALIGN));
         std::memset(dmaJob, 0, xdrJob.size); std::memset(dmaStat, 0, xdrStat.size);
-        dev.xfer(xdrJob.mem, 0, dmaJob, xdrJob.size, true);
-        dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, true);
+        if (dev.xfer(xdrJob.mem, 0, dmaJob, xdrJob.size, true) != 0 || dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, true) != 0) return fail();
 
         for (int i = 0; i < NUM_SPE; ++i) {
             SpursCmd tCreate{}; tCreate.op = SP3_THREAD_CREATE; tCreate.len = 0xa0;
             put_be32(tCreate.data + 0x00, SP3_HOST(SP3_R | SP3_W | SP3_X));
             put_be32(tCreate.data + 0x1c, 12); put_be32(tCreate.data + 0x20, prog.ea);
             put_be32(tCreate.data + 0x24, prog.size); put_be32(tCreate.data + 0x28, 0);
-            if (dev.cmd(tCreate) != 0) return false;
+            if (dev.cmd(tCreate) != 0) return fail();
             threads[i] = be32(tCreate.data);
 
             SpursCmd tRun{}; tRun.op = SP3_THREAD_RESUME; tRun.len = 0x50;
@@ -278,7 +281,7 @@ public:
             put_be32(tRun.data + 0x08, 0xFFFFFFFFu); put_be32(tRun.data + 0x1c, 0x30);
             put_be32(tRun.data + 0x24, xdrJob.ea + maxInBytes + i * 128);
             put_be32(tRun.data + 0x28, xdrStat.ea + i * 128); put_be32(tRun.data + 0x2c, uint32_t(i));
-            if (dev.cmd(tRun) != 0) return false;
+            if (dev.cmd(tRun) != 0) return fail();
         }
         return true;
     }
@@ -312,14 +315,15 @@ public:
             put_be32(slot + 24, uint32_t(i) * rowsPerSpe); put_be32(slot + 28, rowsPerSpe);
             put_be32(slot + 32, rStride); put_be32(slot + 36, geomWord);
         }
-        if (sendX) dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true);
-        else       dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
+        int xrc = sendX ? dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true)
+                        : dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true);
+        if (xrc != 0) { wedged = true; return false; }
         for (int p = 0; p < 4000; ++p) _mm_pause();
         uint64_t tUs0 = telem.now_us();
         ULONGLONG t0 = GetTickCount64();
         while (true) {
             if (GetTickCount64() - t0 > 3000ULL) { wedged = true; return false; }
-            dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false);
+            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) { wedged = true; return false; }
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
             if (done) break;
@@ -335,7 +339,7 @@ public:
         upload_x(x, n, xOff, xBytesAligned);
         if (!dispatch_only(wByteOffset, xOff, 0, n, d, true, xBytesAligned)) return false;
         uint32_t yBytesAligned = (d * sizeof(float) + 127u) & ~127u;
-        dev.xfer(xdrY.mem, 0, dmaY, yBytesAligned, false);
+        if (dev.xfer(xdrY.mem, 0, dmaY, yBytesAligned, false) != 0) { wedged = true; return false; }
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
         auto* dst = reinterpret_cast<uint32_t*>(y);
         for (uint32_t r = 0; r < d; ++r) dst[r] = _byteswap_ulong(src[r]);
@@ -349,7 +353,7 @@ public:
         uint32_t offK = d * sizeof(float), offV = (d + kv_d) * sizeof(float);
         if (!dispatch_only(wqOff, xOff, 0, n, d, true, xBytesAligned) || !dispatch_only(wkOff, xOff, offK, n, kv_d, false, 0) || !dispatch_only(wvOff, xOff, offV, n, kv_d, false, 0)) return false;
         uint32_t totAligned = ((d + 2 * kv_d) * sizeof(float) + 127u) & ~127u;
-        dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
+        if (dev.xfer(xdrY.mem, 0, dmaY, totAligned, false) != 0) { wedged = true; return false; }
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
         auto* dq = reinterpret_cast<uint32_t*>(q);
         auto* dk = reinterpret_cast<uint32_t*>(k);
@@ -365,6 +369,7 @@ public:
     bool setup_fused5(const std::vector<float>& allNorms, uint32_t dim) {
         constexpr uint32_t rwAttr = SP3_SPE_MAPPED(SP3_R | SP3_W) | SP3_HOST(SP3_R | SP3_W | SP3_X);
         constexpr uint32_t rwMap  = SP3_MAP_READ | SP3_MAP_WRITE;
+        if (allNorms.empty() || allNorms.size() > (size_t(UINT32_MAX) / sizeof(float))) return false;
         uint32_t bytes = uint32_t(allNorms.size() * sizeof(float));
         if (dev.alloc_xdr(bytes, rwAttr, rwMap, xdrNorm) != 0) return false;
         void* dma = _aligned_malloc(xdrNorm.size, XFER_ALIGN);
@@ -435,7 +440,7 @@ public:
         uint32_t off2 = d * sizeof(float);
         if (!dispatch_only(w1Off, xOff, 0, n, d, true, xBytesAligned) || !dispatch_only(w2Off, xOff, off2, n, d, false, 0)) return false;
         uint32_t totAligned = (2 * d * sizeof(float) + 127u) & ~127u;
-        dev.xfer(xdrY.mem, 0, dmaY, totAligned, false);
+        if (dev.xfer(xdrY.mem, 0, dmaY, totAligned, false) != 0) { wedged = true; return false; }
         const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
         auto* d1 = reinterpret_cast<uint32_t*>(y1);
         auto* d2 = reinterpret_cast<uint32_t*>(y2);
@@ -461,6 +466,7 @@ public:
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
         for (int i = 0; i < NUM_SPE; ++i) {
+            if (!threads[i]) continue;
             bool ack = xok && (be32(dmaStat + i * 128) == seq);
             if (!ack) {
                 wedged = true;
@@ -900,7 +906,11 @@ int main(int argc, char** argv) {
     if (!pool.init(elfPath, bigWBytes, uint32_t(std::max(mdl.dim, mdl.hidden_dim)), maxDim)) {
         std::printf("Failed to initialize 4-SPE pool\n"); return 1;
     }
-    bool canFused5 = !noFused5 && (qmode == SpuMatmulPool::QuantMode::Q4) && (mdl.spuTensors == 7 * mdl.n_layers) &&
+    auto qt_of = [&](uint32_t o) { auto it = mdl.nativeMeta.find(o); return it == mdl.nativeMeta.end() ? 0u : (it->second.first & 0xFFu); };
+    bool uniform = true;
+    for (int l = 0; l < mdl.n_layers; ++l)
+        uniform &= (qt_of(mdl.loff[l].wq) == qt_of(mdl.loff[l].wk)) && (qt_of(mdl.loff[l].wk) == qt_of(mdl.loff[l].wv)) && (qt_of(mdl.loff[l].w1) == qt_of(mdl.loff[l].w3));
+    bool canFused5 = !noFused5 && uniform && (qmode == SpuMatmulPool::QuantMode::Q4) && (mdl.spuTensors == 7 * mdl.n_layers) &&
                      ((mdl.dim & 15) == 0) && ((mdl.hidden_dim & 15) == 0) && (((mdl.dim + 2 * kv_dim) & 15) == 0) &&
                      (mdl.dim <= 2048) && (mdl.hidden_dim <= 2048) && (!mdl.wclsOnSpu || ((mdl.vocab_size & 15) == 0 && mdl.vocab_size <= 65536));
     if (canFused5) {
@@ -1229,7 +1239,12 @@ int main(int argc, char** argv) {
         } else if (req.rfind("GET /api/version", 0) == 0) {
             resp = "{\"version\":\"0.5.0-pxvc1100\"}";
         } else if (req.rfind("POST /api/show", 0) == 0) {
-            resp = "{\"modelfile\":\"FROM " + mEsc + "\",\"details\":{\"family\":\"llama\",\"quantization_level\":\"Q8_0\"}}";
+            std::string qLvl = (qmode == SpuMatmulPool::QuantMode::Q8) ? "Q8_0" : (qmode == SpuMatmulPool::QuantMode::FP32) ? "F32" : "Q4_0";
+            if (qmode == SpuMatmulPool::QuantMode::Q4 && !mdl.nativeMeta.empty()) {
+                uint8_t qt0 = uint8_t(mdl.nativeMeta.begin()->second.first & 0xFFu);
+                qLvl = pxvc::find_spurs_quant_by_qtype(qt0)->name;
+            }
+            resp = "{\"modelfile\":\"FROM " + mEsc + "\",\"details\":{\"family\":\"llama\",\"quantization_level\":\"" + qLvl + "\"}}";
         } else if (req.rfind("POST /api/generate", 0) == 0) {
             std::string reply = generate_text(json_get_string(body, "prompt"), int(json_get_number(body, "num_predict", 96.0f)), json_get_number(body, "temperature", 0.0f));
             if (!check_gen_error(reply)) resp = "{\"model\":\"" + mEsc + "\",\"response\":\"" + json_escape(reply) + "\",\"done\":true}";
