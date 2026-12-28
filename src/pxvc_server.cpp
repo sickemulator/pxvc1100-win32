@@ -879,7 +879,7 @@ int main(int argc, char** argv) {
     std::vector<float> x(mdl.dim), xb(mdl.dim), xb2(mdl.dim), q(mdl.dim), k_vec(kv_dim), v_vec(kv_dim);
     std::vector<float> hb(mdl.hidden_dim), hb2(mdl.hidden_dim), att(mdl.n_heads * mdl.seq_len), logits(mdl.vocab_size);
     std::vector<float> key_cache(size_t(mdl.n_layers) * mdl.seq_len * kv_dim), value_cache(size_t(mdl.n_layers) * mdl.seq_len * kv_dim);
-    uint64_t rngState = 42ULL;
+    uint64_t rngState = 42ULL; std::vector<int> kvTokens;
 
     auto generate_text = [&](const std::string& promptStr, int maxTokens, float temp) -> std::string {
         if (pool.wedged) return "[error: SPU wedged on earlier barrier/fault; restart pxvc_server]";
@@ -887,9 +887,9 @@ int main(int argc, char** argv) {
         auto reqT0 = std::chrono::steady_clock::now(); auto genT0 = reqT0; bool genStarted = false; int genToks = 0;
         std::vector<int> prompt = mdl.tok.encode(promptStr, mdl.bos_id);
 	if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id));
-	std::printf("[REQ] prompt=\"%s\" (toks=%zu)\n", promptStr.c_str(), prompt.size());
-       	int steps = std::min(mdl.seq_len, int(prompt.size()) + maxTokens);
-        int token = prompt[0], pos = 0, kv_mul = (mdl.n_kv_heads > 0) ? (mdl.n_heads / mdl.n_kv_heads) : 0; if (kv_mul <= 0) return {};
+        size_t keep = 0; while (keep < kvTokens.size() && keep + 1 < prompt.size() && kvTokens[keep] == prompt[keep]) ++keep; kvTokens.resize(keep);
+        std::printf("[REQ] prompt=\"%s\" (toks=%zu, kv_reused=%zu)\n", promptStr.c_str(), prompt.size(), keep); int steps = std::min(mdl.seq_len, int(prompt.size()) + maxTokens);
+        int token = prompt[keep], pos = int(keep), kv_mul = (mdl.n_kv_heads > 0) ? (mdl.n_heads / mdl.n_kv_heads) : 0; if (kv_mul <= 0) return {};
         std::string out;
 
         std::vector<float> qkv_f5(mdl.dim + 2 * kv_dim);
@@ -1013,7 +1013,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < mdl.vocab_size; ++i) { cdf += logits[i]; if (coin < cdf) { next = i; break; } }
                 }
             }
-         pos++;
+         kvTokens.push_back(token); pos++;
          if (pos >= int(prompt.size())) {
              if (!genStarted) { genT0 = std::chrono::steady_clock::now(); genStarted = true; } ++genToks;
              int endTok = mdl.tok.find_tok("<|end|>");
