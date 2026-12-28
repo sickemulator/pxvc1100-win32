@@ -405,8 +405,8 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
 
     uint64_t tStartUs   = ctx->telem.now_us();
     uint64_t kSwi = (uint64_t(gate_buf_id) << 32) | uint32_t(gate_offset);
-    bool isQ4K = ctx->q4kOffsets.count(kSwi) > 0, isQ5K = ctx->q5kOffsets.count(kSwi) > 0, isIQ4XS = ctx->iq4xsOffsets.count(kSwi) > 0;
-    uint32_t stride     = isQ4K ? kquant_row_stride(cols, 144u) : (isIQ4XS ? kquant_row_stride(cols, 136u) : q4_row_stride(cols));
+    SpursQuantDesc qd   = resolve_quant_desc(ctx, kSwi, cols);
+    uint32_t stride     = qd.stride;
     uint32_t rowsPerSpe = rows / NUM_SPE;
     uint32_t wGateEa    = itG->second.xdr.ea + uint32_t(gate_offset);
     uint32_t wUpEa      = itU->second.xdr.ea + uint32_t(up_offset);
@@ -420,8 +420,7 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
     for (int i = 0; i < NUM_SPE; ++i) {
         uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
         put_be32(slot + 0,  ctx->seq);
-        bool isIq = ctx->iq4nlOffsets.count(kSwi) > 0;
-        put_be32(slot + 4,  isQ4K ? 13u : (isQ5K ? 18u : (isIQ4XS ? 16u : (isIq ? 10u : 8u))));
+        put_be32(slot + 4,  (qd.qtype != 0u) ? 21u : 8u);
         put_be32(slot + 8,  wGateEa);
         put_be32(slot + 12, wUpEa);
         put_be32(slot + 16, ctx->xdrJob.ea);
