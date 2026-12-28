@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $PSScriptRoot
-$version  = "0.2.3"
+$version  = "0.2.4"
 $baseVer  = "2.90.0"
 $relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
 $zipPath  = "$relDir.zip"
@@ -16,7 +16,7 @@ $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 g++ -O2 -march=native -fopenmp -std=c++20 -static -I"$root\include" "$root\src\pxvc_server.cpp" -o "$root\pxvc_server.exe" -lsetupapi -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "pxvc_server.exe build failed" }
 
-Write-Host "3. Staging minimal 0.2.3 server + LM Studio runtime payload..."
+Write-Host "3. Staging minimal 0.2.4 server + LM Studio runtime payload..."
 if (Test-Path $relDir) { Remove-Item $relDir -Recurse -Force }
 $subDirs = @("spu", "docs", "src", "include", "llama.cpp-backend\ggml-spursengine", "lmstudio-extension")
 foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d" | Out-Null }
