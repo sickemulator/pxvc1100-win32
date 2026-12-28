@@ -66,7 +66,7 @@
     <thead><tr><th>Parameter</th><th>Recommended Value</th><th>Hardware Rationale</th></tr></thead>
     <tbody>
       <tr><td><strong>Runtime Engine</strong></td><td><code>SpursEngine llama.cpp (Windows) v2.90.0</code></td><td>Routes offloaded <code>MUL_MAT</code> layers to <code>SpursEngine0</code> (4&times; SPE @ 1.5 GHz).</td></tr>
-      <tr><td><strong>Quantization</strong></td><td><code>Q4_K_M</code>, <code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, or <code>Q4_0</code></td><td>Native SPU microcode (zero <code>amax/7</code> loss); <code>Q5_K</code> (planned <code>v0.2.x</code>), <code>Q8_0</code>, and MoE fall back cleanly.</td></tr>
+      <tr><td><strong>Quantization</strong></td><td><code>Q4_K_M</code>, <code>Q5_K_M</code>, <code>Q6_K</code>, <code>IQ4_XS</code>, <code>IQ4_NL</code>, or <code>Q4_0</code></td><td>Native SPU microcode (zero <code>amax/7</code> loss); <code>Q8_0</code>, and MoE fall back cleanly.</td></tr>
       <tr><td><strong>GPU Offload (<code>-ngl</code>)</strong></td><td>All layers (&le; 90 MB) or <code>10</code> layers (360M <code>Q4_K_M</code>)</td><td>Stays strictly within the <code>94.00 MB</code> XDR DRAM weight budget.</td></tr>
       <tr><td><strong>Offload KV Cache to GPU</strong></td><td><span class="st-ok">OFF</span></td><td>Keeps KV cache in system RAM for CPU attention and reserves 94 MB XDR for weights.</td></tr>
       <tr><td><strong>Flash Attention</strong></td><td><span class="st-ok">OFF</span></td><td>Avoids split-device fused-attention fallback across <code>SpursEngine0</code> and <code>CPU</code>.</td></tr>

@@ -27,6 +27,12 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 
 ---
 
+
+### What's New in v0.2.5
+- **Unified Quantization Layout (include/pxvc_quant_layout.hpp):** Single kSpursQuantFormats descriptor table shared across ggml-spursengine.dll, pxvc_server.exe, and pxvc_gguf.exe with 128-byte aligned row strides and explicit [quant] path logging.
+- **Native Q5_K & K-Quant used5 (cmd = 5):** Added native Cell SPE Q5_K (176 B / 256 weights) microcode, enabled native K-quant/IQ4 matrices inside cmd = 5 cross-layer fusion with uniform layer qtype verification and native wclsOff registration, and fixed Q4_0 nibble repacking and IQ4_XS 16-byte SPU vector alignment.
+- **Hardware & Transport Hardening:** Checked all PCIe DMA dev.xfer calls, added 32-bit XDR offset/allocation overflow guards, skipped ree_xdr on wedged SPEs, and verified all 6 native formats via 	ests/test_quant_golden.cpp.
+
 ## Dual-GPU Speculative Decoding (`Vulkan0` + `SpursEngine0`)
 
 When `ggml-vulkan.dll` and `ggml-spursengine.dll` are linked together in `ggml_llamacpp.dll`, `llama-server.exe` exposes both your discrete GPU (`Vulkan0`) and the Toshiba SpursEngine SE1000 (`SpursEngine0`) simultaneously. Offloading the entire draft model (30/30 layers of `SmolLM2-135M-Instruct`, 67.50 MB) into the PxVC1100's 94 MB XDR DRAM leaves 100% of the primary GPU's VRAM and compute shaders free for the target model.
