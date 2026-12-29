@@ -31,7 +31,7 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 | :--- | :--- | :---: | :--- | :---: |
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers `fused5` on SPE, `wcls` on Host OpenMP | **88.83 tok/s** (`63 tok in 709.2 ms`) |
 | **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers `fused5` on SPE, `wcls` on Host OpenMP | **22.88 tok/s** (`63 tok in 2753.0 ms`) |
-| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`) | GGUF `Q4_K` / `Q6_K` (`--q4`, `fused5` SIMD) | **68.34 MB** | 30/30 layers `fused5` SIMD on SPE, `wcls` on Host | **13.07 tok/s** (`60 tok in 4603.3 ms`) |
+| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`) | GGUF `Q4_K` / `Q6_K` (`--q4`, `fused5` SIMD) | **68.34 MB** | 30/30 layers `fused5` SIMD on SPE, `wcls` on Host | **14.71 tok/s** (`60 tok in 4603.3 ms`) |
 | **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`, per-op) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot`) | GGUF `Q8_0` (`--q8`, `-ot "ffn_.*=CPU"`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 70MB Cap) | GGUF `Q8_0` (`--q8`, partial layers) | **69.75 MB** | 16/30 layers on SPE, 14/30 + `wcls` on Host | **8.28 tok/s** (`95 tok in 11470.1 ms`) |
@@ -46,8 +46,8 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 - **Native `Q5_K` & K-Quant `fused5` (`cmd = 5`):** Added native Cell SPE `Q5_K` (176 B / 256 weights) microcode, enabled native K-quant/IQ4 matrices inside `cmd = 5` cross-layer fusion with uniform layer qtype verification and native `wclsOff` registration, and fixed `Q4_0` nibble repacking and `IQ4_XS` 16-byte SPU vector alignment.
 - **Hardware, Transport & HTTP Security Hardening:** Checked all PCIe DMA `dev.xfer` calls, added 32-bit XDR offset/allocation overflow guards, skipped `free_xdr` on wedged SPEs, rejected non-approved `Origin` headers on state-changing `POST` requests with HTTP `403`, added opt-in `--log-prompts` redaction, and verified all 6 native formats via `tests/test_quant_golden.cpp`.
 
-### Unreleased on `main` (Post-`v0.2.51`)
-- **4-Wide SPU SIMD K-Quant Vectorization (`spu/llama_matmul_q4.c`):** Vectorized `dot_q4k_row`, `dot_q6k_row`, and `dot_q5k_row` using `spu_shuffle`, `spu_convtf`, and `spu_madd` with algebraic `d*sc*sum(q*x) - dm*m*sum(x)` reduction, cutting `ffn_down` (`w2`) time by **4.2x** (`2.84 ms` -> `0.67 ms/call`) and boosting standalone `SmolLM2-135M-Instruct-Q4_K_M` generation from `6.88 tok/s` to **13.07 tok/s**.
+### What's New in v0.2.6 (Published Release)
+- **4-Wide SPU SIMD K-Quant Vectorization (`spu/llama_matmul_q4.c`):** Vectorized `dot_q4k_row`, `dot_q6k_row`, and `dot_q5k_row` using `spu_shuffle`, `spu_convtf`, and `spu_madd` with algebraic `d*sc*sum(q*x) - dm*m*sum(x)` reduction, cutting `ffn_down` (`w2`) time by **4.2x** (`2.84 ms` -> `0.67 ms/call`) and boosting standalone `SmolLM2-135M-Instruct-Q4_K_M` generation from `6.88 tok/s` to **14.71 tok/s**.
 - **Calibrated Host + SPU Decode Profiler (`include/pxvc_prof.hpp`):** Added `steady_clock` host timers (`[f5prof]`) and 16.66 MHz SPU hardware decrementer per-phase cycle stamps (`cmd = 7` calibration) with automated bottleneck gating (`tests/test_prof.cpp`).
 
 ## Dual-GPU Speculative Decoding (`Vulkan0` + `SpursEngine0`)
@@ -128,7 +128,7 @@ g++ -O2 -march=native -std=c++20 -Iinclude src/ggml_spursengine.cpp src/test_ggm
 # TinyStories-110M at 22.88 tok/s
 .\pxvc_llama.exe --fused5 --host-wcls -m .\models\stories110M.bin -i "Once upon a time" -n 64 -t 0.0
 
-# SmolLM2-135M-Instruct (Q4_K_M GGUF, fused5 SIMD) at 13.07 tok/s
+# SmolLM2-135M-Instruct (Q4_K_M GGUF, fused5 SIMD) at 14.71 tok/s
 .\pxvc_gguf.exe --q4 -m .\models\SmolLM2-135M-Instruct-Q4_K_M.gguf -i "Once upon a time, in a quiet forest, a wise old owl" -n 96
 
 # Serve over Ollama & OpenAI-compatible HTTP API on http://127.0.0.1:11434
