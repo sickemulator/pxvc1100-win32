@@ -180,11 +180,15 @@ static inline void get_scale_min_k4(unsigned int j, const unsigned char *q, unsi
     else { *d = (q[j + 4u] & 0x0Fu) | ((q[j - 4u] >> 6) << 4); *m = (q[j + 4u] >> 4) | ((q[j] >> 6) << 4); }
 }
 
+/* Alignment & tail contract: 256-elem K-quants require (n & 255u) == 0 and 16B-aligned row_bytes.
+ * Q4_K (144B = 9x16B, qs@+16) & Q5_K (176B = 11x16B, qh@+16, qs@+48) stay 16B-aligned on every block (direct vec_uchar16*).
+ * Q6_K (210B) & IQ4_XS (136B) are not multiples of 16B, so odd blocks require __builtin_memcpy to avoid SPU lqd truncation. */
 static inline float dot_q4k_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n) {
+    if ((n & 255u) != 0u || (((unsigned int)(unsigned long)row_bytes) & 15u) != 0u) return 0.0f;
     unsigned int nb = n >> 8; vec_float4 total = spu_splats(0.0f); vec_uchar16 nib = spu_splats((unsigned char)0x0Fu);
     for (unsigned int b = 0u; b < nb; ++b) {
         const unsigned char *blk = row_bytes + b * 144u; float d = spu_fp16_le_to_f32(blk[0], blk[1]), dm = spu_fp16_le_to_f32(blk[2], blk[3]);
-        const unsigned char *sc = blk + 4; vec_uchar16 qv[8]; __builtin_memcpy(qv, blk + 16, 128); const vec_float4 *xb = vx + (b << 6);
+        const unsigned char *sc = blk + 4; const vec_uchar16 *qv = (const vec_uchar16 *)(blk + 16); const vec_float4 *xb = vx + (b << 6);
         for (unsigned int g = 0u; g < 4u; ++g, xb += 16) {
             unsigned int is = g << 1; unsigned char sc1, m1, sc2, m2; get_scale_min_k4(is, sc, &sc1, &m1); get_scale_min_k4(is + 1u, sc, &sc2, &m2);
             vec_uchar16 p0 = qv[is], p1 = qv[is + 1u], q0a = spu_and(p0, nib), q0b = spu_and(p1, nib);
@@ -206,6 +210,7 @@ static inline float dot_q4k_row(const unsigned char *row_bytes, const vec_float4
     return spu_extract(total, 0) + spu_extract(total, 1) + spu_extract(total, 2) + spu_extract(total, 3);
 }
 static inline float dot_q6k_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n) {
+    if ((n & 255u) != 0u || (((unsigned int)(unsigned long)row_bytes) & 15u) != 0u) return 0.0f;
     unsigned int nb = n >> 8; vec_float4 total = spu_splats(0.0f); vec_uchar16 nib = spu_splats((unsigned char)0x0Fu), m2 = spu_splats((unsigned char)0x03u);
     for (unsigned int b = 0u; b < nb; ++b) {
         const unsigned char *blk = row_bytes + b * 210u; const signed char *sc = (const signed char *)(blk + 192);
@@ -231,6 +236,7 @@ static inline float dot_q6k_row(const unsigned char *row_bytes, const vec_float4
 }
 static inline float dot_iq4xs_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n)
 {
+    if ((n & 255u) != 0u || (((unsigned int)(unsigned long)row_bytes) & 15u) != 0u) return 0.0f;
     unsigned int nb = n >> 8;
     vec_float4 total = spu_splats(0.0f);
     vec_uchar16 nibMask = spu_splats((unsigned char)0x0Fu);
@@ -263,10 +269,11 @@ static inline float dot_iq4xs_row(const unsigned char *row_bytes, const vec_floa
 }
 
 static inline float dot_q5k_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n) {
+    if ((n & 255u) != 0u || (((unsigned int)(unsigned long)row_bytes) & 15u) != 0u) return 0.0f;
     unsigned int nb = n >> 8; vec_float4 total = spu_splats(0.0f); vec_uchar16 nib = spu_splats((unsigned char)0x0Fu), b16 = spu_splats((unsigned char)16u);
     for (unsigned int b = 0u; b < nb; ++b) {
         const unsigned char *blk = row_bytes + b * 176u; float d = spu_fp16_le_to_f32(blk[0], blk[1]), dm = spu_fp16_le_to_f32(blk[2], blk[3]);
-        const unsigned char *sc = blk + 4; vec_uchar16 qhv[2], qv[8]; __builtin_memcpy(qhv, blk + 16, 32); __builtin_memcpy(qv, blk + 48, 128); const vec_float4 *xb = vx + (b << 6); unsigned char u1 = 1u, u2 = 2u;
+        const unsigned char *sc = blk + 4; const vec_uchar16 *qhv = (const vec_uchar16 *)(blk + 16); const vec_uchar16 *qv = (const vec_uchar16 *)(blk + 48); const vec_float4 *xb = vx + (b << 6); unsigned char u1 = 1u, u2 = 2u;
         for (unsigned int g = 0u; g < 4u; ++g, xb += 16, u1 <<= 2, u2 <<= 2) {
             unsigned int is = g << 1; unsigned char sc1, m1, sc2, m2; get_scale_min_k4(is, sc, &sc1, &m1); get_scale_min_k4(is + 1u, sc, &sc2, &m2);
             vec_uchar16 p0 = qv[is], p1 = qv[is + 1u], m1a = spu_splats(u1), m1b = spu_splats(u2);

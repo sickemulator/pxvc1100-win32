@@ -41,5 +41,17 @@ int main() {
         std::printf("[golden] %-6s stride=%4u (128B-aligned) max_abs_err=%.6f %s\n", fmt.name, stride, maxErr, (maxErr < 1e-2f) ? "PASS" : "FAIL");
         ggml_backend_spurs_free_buffer(ctx, bid); if (maxErr >= 1e-2f) return 1;
     }
+    // Negative tail/alignment/bounds checks across all native formats
+    for (const auto& fmt : pxvc::kSpursQuantFormats) {
+        if (pxvc::find_spurs_quant(fmt.ggmlType, fmt.blockElems - 1u) != nullptr || pxvc::find_spurs_quant(fmt.ggmlType, fmt.blockElems + 32u) != nullptr && fmt.blockElems == 256u) { std::printf("FAIL: unaligned cols accepted for %s\n", fmt.name); return 1; }
+    }
+    {
+        uint32_t bid = ggml_backend_spurs_alloc_buffer(ctx, 4096u, "neg_guard");
+        std::vector<uint8_t> dummy(4096u, 0); std::vector<float> xv(576u, 0.0f), yv(16u, 0.0f);
+        if (ggml_backend_spurs_set_tensor_kquant(ctx, bid, 0, 12u, dummy.data(), 4u, 576u)) { std::printf("FAIL: Q4_K accepted cols=576\n"); return 1; }
+        if (ggml_backend_spurs_mul_mat(ctx, bid, 0, xv.data(), yv.data(), 575u, 4u, 1u) || ggml_backend_spurs_mul_mat(ctx, bid, 0, xv.data(), yv.data(), 256u, 5u, 1u) || ggml_backend_spurs_mul_mat(ctx, bid, 4096u, xv.data(), yv.data(), 256u, 4u, 1u)) { std::printf("FAIL: mul_mat accepted unaligned/OOB geometry\n"); return 1; }
+        ggml_backend_spurs_free_buffer(ctx, bid);
+        std::printf("[golden] negative tail/alignment/bounds guards PASS\n");
+    }
     ggml_backend_spurs_free(ctx); return 0;
 }
