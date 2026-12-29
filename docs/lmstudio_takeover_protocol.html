@@ -56,7 +56,7 @@
   <div class="card">
     <ul>
       <li><strong>Dynamic Firmware Resolution:</strong> <code>ggml-spursengine.dll</code> resolves <code>llama_matmul_q4.elf</code> next to itself via <code>GetModuleHandleExA</code> + <code>GetModuleFileNameA</code> (falling back to <code>C:\SpursEngine\Projects\pxvc1100-win32\spu\llama_matmul_q4.elf</code>).</li>
-      <li><strong>Host-Backed KV Cache + XDR Weight Partitioning:</strong> Model weight tensors (native <code>Q4_0</code>, <code>IQ4_NL</code>, <code>IQ4_XS</code>, <code>Q4_K</code>, <code>Q6_K</code>, and <code>F32</code>) reside inside the <code>94.00 MB</code> XDR DRAM aperture (<code>ea = 0x10000000</code>), while KV cache tensors (<code>cache_k_l*</code>, <code>cache_v_l*</code>) use aligned host RAM (<code>hostPtr != nullptr</code>). Returning <code>true</code> from <code>spurs_buft_is_host()</code> and for <code>GGML_OP_NONE</code> allows CPU <code>SET_ROWS</code> and attention to operate directly on host KV cache while routing offloaded <code>GGML_OP_MUL_MAT</code> ops to the 4 SPEs.</li>
+      <li><strong>Host-Backed KV Cache + XDR Weight Partitioning:</strong> Model weight tensors (native <code>Q4_0</code>, <code>IQ4_NL</code>, <code>IQ4_XS</code>, <code>Q4_K</code>, <code>Q5_K</code>, <code>Q6_K</code>, and <code>F32</code>) reside inside the <code>94.00 MB</code> XDR DRAM aperture (<code>ea = 0x10000000</code>), while KV cache tensors (<code>cache_k_l*</code>, <code>cache_v_l*</code>) use aligned host RAM (<code>hostPtr != nullptr</code>). Returning <code>true</code> from <code>spurs_buft_is_host()</code> and for <code>GGML_OP_NONE</code> allows CPU <code>SET_ROWS</code> and attention to operate directly on host KV cache while routing offloaded <code>GGML_OP_MUL_MAT</code> ops to the 4 SPEs.</li>
       <li><strong>Cross-ABI Linking:</strong> Built with MSYS2 UCRT64 <code>g++ -O2 -march=native -shared -std=c++20 -static-libgcc -static-libstdc++</code> directly against LM Studio's MSVC <code>ggml-base.dll</code> via <code>GGML_BACKEND_API_VERSION 3</code>.</li>
     </ul>
   </div>
@@ -78,12 +78,65 @@
   <div class="card">
     <ul>
       <li><strong>Unified Live Telemetry &amp; Tray HUD:</strong> All runtimes (LM Studio, <code>llama.cpp</code>, <code>pxvc_server.exe</code>, <code>pxvc_gguf.exe</code>) publish rolling SPE duty cycle, XDR usage, and GFLOP/s to <code>Local\PxvcSpursTelemetryV1</code> for <code>pxvc_tray.exe</code> (500 ms idle decay).</li>
-<li><strong>Device Survey:</strong> <code>SpursEngine0: Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000, 4x SPE) (94 MiB, 94 MiB free)</code></li>
-      <li><strong>SmolLM2-360M-Instruct-Q4_K_M.gguf (<code>-ngl 10</code>):</strong> <strong>426.87 tok/s</strong> prompt eval (<code>74 tok</code>), <strong>103.38&ndash;113.26 tok/s</strong> token generation (<code>122 tok</code>, <code>0</code> graph reallocs).</li>
+      <li><strong>Device Survey:</strong> <code>SpursEngine0: Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000, 4x SPE) (94 MiB, 94 MiB free)</code></li>
+      <li><strong>Prefill Acceleration (<code>cmd = 6</code> Micro-Tile):</strong> Batched prompt eval on <code>SpursEngine0</code> achieves <strong>218.93 tok/s</strong> (<code>3.81x</code> vs. Host CPU <code>57.53 tok/s</code>) on <code>SmolLM2-135M-Instruct-Q4_K_M</code> and <strong>225.94 tok/s</strong> (<code>4.43x</code> vs. Host CPU <code>51.05 tok/s</code>) on <code>SmolLM2-135M-Instruct-Q5_K_M</code>.</li>
     </ul>
     <pre>powershell -ExecutionPolicy Bypass -File .\llama.cpp-backend\ggml-spursengine\install_lmstudio.ps1</pre>
   </div>
 
+  <h2>5. Native K-Quant SIMD &amp; Cross-Layer Fusion (<code>cmd = 5</code> / <code>cmd = 6</code>)</h2>
+  <div class="card">
+    <ul>
+      <li><strong>4-Wide SPU SIMD K-Quants (<code>spu/llama_matmul_q4.c</code>):</strong> Vectorized <code>dot_q4k_row</code>, <code>dot_q6k_row</code>, and <code>dot_q5k_row</code> using <code>spu_shuffle</code>, <code>spu_convtf</code>, and <code>spu_madd</code> with algebraic <code>d&middot;sc&middot;&Sigma;(q&middot;x) &minus; dm&middot;m&middot;&Sigma;x</code> reduction plus branchless <code>u.f * 2^112</code> FP16 scale decode (cutting <code>ffn_down</code> <code>w2</code> by <strong>4.2x</strong> from <code>2.844 ms</code> to <code>0.586&ndash;0.626 ms/call</code>).</li>
+      <li><strong>Even/Odd Pipe-Balanced <code>Q4_0</code>:</strong> Pre-shifting packed nibbles once (<code>spu_sl(..., 4)</code>) to offload Pipe 0 (Even) onto Pipe 1 (Odd) <code>spu_shuffle</code> with <code>2x</code> unrolling cut <code>wo</code>, <code>w13</code>, and <code>next</code> by ~28% (<code>1.072 ms</code> &rarr; <code>0.757 ms/call</code>).</li>
+      <li><strong>Explicit Alignment &amp; Tail Guards:</strong> All 256-element K-quant kernels enforce <code>(n &amp; 255u) == 0u</code> and 16-byte <code>row_bytes</code> alignment at entry; naturally 16B-aligned <code>Q4_K</code> (<code>144 B</code>) and <code>Q5_K</code> (<code>176 B</code>) blocks read directly via <code>const vec_uchar16 *</code>, whereas <code>Q6_K</code> (<code>210 B</code>) and <code>IQ4_XS</code> (<code>136 B</code>) use <code>__builtin_memcpy</code> to avoid Cell SPU <code>lqd</code> low-4-bit truncation.</li>
+    </ul>
+  </div>
+
+  <h2>6. Calibrated SPU Hardware Telemetry &amp; DMA-vs-ALU Isolation</h2>
+  <div class="card">
+    <ul>
+      <li><strong>16.66 MHz Hardware Decrementer Stamps (<code>include/pxvc_prof.hpp</code>):</strong> Host <code>steady_clock</code> timers (<code>[f5prof]</code>) pair with calibrated SPU decrementer cycle stamps (<code>cmd = 7</code>) and <code>mfc_read_tag_status_all()</code> stall counters (<code>stat[13]</code>).</li>
+      <li><strong>Zero Exposed XDR DMA Stall:</strong> Triple-buffered XDR-to-LS prefetching (<code>chunks c + 2</code> across the 12.8 GB/s XDR bus) is 100% hidden behind compute (<code>dma_wait = 0.000 ms/call</code> across 64-token and 128-token runs), proving SPE runtime (<code>alu = 1.344&ndash;1.383 ms/call</code>, <code>bar_wait = 0.022&ndash;0.027 ms/call</code>) is purely ALU/issue-bound.</li>
+    </ul>
+  </div>
+
+  <h2>7. 256 KiB SPU Local Store Budget &amp; Build-Time Call-Graph Gate</h2>
+  <table>
+    <thead><tr><th>Component / Check</th><th>Measured Value</th><th>Enforcement Mechanism</th></tr></thead>
+    <tbody>
+      <tr><td><strong>ELF Footprint (<code>-DSPU_COMPACT_BSS=1</code>)</strong></td><td><code>_end = 0x31B90</code> (<code>203,664 B</code>)</td><td><code>__attribute__((noinline))</code> on 6 SIMD kernels + <code>x_tile[4][2048]</code> (<code>M &le; 4</code>) + <code>w_row</code> aliased to <code>wbuf</code> (reclaims <code>41.9 KiB</code>).</td></tr>
+      <tr><td><strong>Worst-Case Stack Depth</strong></td><td>Static: <code>2,336 B</code> | Hardware HWM: <code>2,272 B</code></td><td><code>Assert-SpuLocalStoreBudget</code> in <code>scripts/build_release.ps1</code> parses <code>spu-objdump -d</code> call graph + painted-stack sentinel.</td></tr>
+      <tr><td><strong>Total Local Store Budget</strong></td><td><code>210,096 / 262,144 B</code> (<code>50.8 KiB</code> free)</td><td>Hard build-time failure if <code>_end + maxStack + 4096 &gt; 0x40000</code> or any unresolved <code>bisl</code> appears in user code.</td></tr>
+    </tbody>
+  </table>
+  <h2>8. Verified Benchmarks &amp; Numerical Equivalence (v0.2.6)</h2>
+  <table>
+    <thead><tr><th>Benchmark / Test</th><th>Configuration</th><th>Measured Result</th></tr></thead>
+    <tbody>
+      <tr><td><strong>All 6 Quant Golden Vectors</strong></td><td><code>tests/test_quant_golden.cpp</code> (<code>512&times;1024</code>)</td><td><code>Q4_0</code> (<code>1e-6</code>), <code>IQ4_NL</code> (<code>3.8e-5</code>), <code>Q4_K</code> (<code>5.5e-4</code>), <code>Q6_K</code> (<code>1.1e-3</code>), <code>IQ4_XS</code> (<code>3.4e-4</code>), <code>Q5_K</code> (<code>1.2e-3</code>) + negative bounds guards <strong>PASS</strong>.</td></tr>
+      <tr><td><strong>Host Big-Endian SPU Fuzzer</strong></td><td><code>tests/test_q4k_vec.cpp</code> (160 trials, <code>n=256..1536</code>)</td><td><code>worst_rel_err = 5.39e-08</code> (relative to <code>&Sigma;|terms|</code>) <strong>PASS</strong>.</td></tr>
+      <tr><td><strong>30-Layer Log-Prob Equivalence</strong></td><td><code>SmolLM2-135M-Instruct-Q4_K_M</code> (<code>-ngl 0</code> vs. <code>-ngl 99</code>)</td><td>Exact greedy prefix match; top token log-probs track within <code>0.0001&ndash;0.039</code> across 30 SPE layers.</td></tr>
+      <tr><td><strong>Standalone <code>fused5</code> SIMD Decode</strong></td><td><code>pxvc_gguf.exe --q4</code> (<code>SmolLM2-135M</code>, 30/30 on SPE)</td><td><strong>14.71 tok/s</strong> (<code>Q4_K_M</code>, <code>68.34 MB</code>) &amp; <strong>14.69 tok/s</strong> (<code>Q5_K_M</code>, <code>70.59 MB</code>) &mdash; <code>2.14x</code> over <code>6.88 tok/s</code> baseline.</td></tr>
+    </tbody>
+  </table>
+
+  <h2>9. Engineering Lessons Learned &amp; Invariants</h2>
+  <div class="card">
+    <ul>
+      <li><strong>Zero MMU Protection on Cell SPU:</strong> Unchecked unrolling or inlining across dispatch sites can push <code>_end + stack</code> past <code>0x40000</code> and corrupt <code>.bss</code>; keep hot kernels <code>__attribute__((noinline))</code> and enforce <code>Assert-SpuLocalStoreBudget</code> at build time.</li>
+      <li><strong>Keep Hot SPU Paths Free of Diagnostic Scans:</strong> Scanning 55 KiB of painted stack inside <code>stamp_end()</code> added <code>~0.16 ms/call</code> (<code>-1.0 tok/s</code>); keep watermark scans strictly in <code>cmd = 7</code>.</li>
+      <li><strong>Fixed Pre-Poll Pacing Beats Naive EMA Sleep:</strong> Sleeping <code>85%</code> of <code>poll_wait</code> overshoots SPE finish because <code>poll_wait</code> includes <code>~0.28 ms</code> of <code>xdrStat</code> DMA readback latency.</li>
+    </ul>
+  </div>
+
+  <h2>10. Next Roadmap: Wiring <code>fused5</code> into <code>ggml-spursengine.dll</code></h2>
+  <div class="card">
+    <ul>
+      <li><strong>Why It Matters:</strong> Single-stream decode in <code>llama.cpp</code> / LM Studio currently dispatches <code>210</code> separate per-op <code>MUL_MAT</code> PCIe calls per token (<code>21.97 tok/s</code> on <code>SmolLM2-135M</code>). Collapsing consecutive transformer layers into <code>cmd = 5</code> (<code>fused5</code>) cuts PCIe round-trips from <code>210</code> down to <code>31/tok</code>, targeting <strong>30+ tok/s</strong> single-stream decode inside LM Studio.</li>
+      <li><strong>Implementation Plan:</strong> Detect contiguous <code>SpursEngine0</code> transformer layer subgraphs in <code>ggml_backend_spurs_graph_compute()</code>, verify uniform layer quantization and 128B-aligned XDR offsets via <code>include/pxvc_quant_layout.hpp</code>, execute <code>cmd = 5</code> across the 4 SPEs while routing host KV attention/RoPE between layers, and validate with <code>test_ggml_spurs.exe</code> + <code>llama-server.exe</code> log-prob parity.</li>
+    </ul>
+  </div>
   <footer>
     <span>Repository: <code>pxvc1100-win32</code> &mdash; LM Studio 0.4.32+ / llama.cpp Runtime 2.90.0</span>
     <a href="../README.md">&larr; Back to README.md</a>
