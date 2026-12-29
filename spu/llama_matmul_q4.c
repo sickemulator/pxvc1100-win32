@@ -547,12 +547,43 @@ static inline int stride_ok(unsigned int qt, unsigned int n, unsigned int stride
 static void run_matmul_slice_q(unsigned long long w_ea, unsigned int n, unsigned int row_start, unsigned int row_count, unsigned int stride, unsigned int qt) { if (qt == 0u) { run_matmul_slice(w_ea, n, row_start, row_count, stride); return; } stream_rows_q(w_ea + (unsigned long long)row_start * stride, 0ULL, 1u, n, row_count, stride, 0u, (int)qt); }
 static void run_w13_slice_q(unsigned long long w13_ea, unsigned int h_start, unsigned int h_per_spe, unsigned int hidden_dim, unsigned int n, unsigned int stride, unsigned int qt) { if (qt == 0u) { run_w13_slice(w13_ea, h_start, h_per_spe, hidden_dim, n, stride); return; } stream_rows_q(w13_ea + (unsigned long long)h_start * stride, w13_ea + (unsigned long long)(hidden_dim + h_start) * stride, 2u, n, h_per_spe, stride, 1u, (int)qt); }
 
+/* ---- decrementer stamps -------------------------------------------------------------------
+ * SPU_RdDec is a free-running 32-bit DOWN counter, started once by SPU_WrDec in main().
+ * interval = prev - now (mod 2^32) is correct across one wrap; an interval >= 2^31 ticks means the
+ * counter was reloaded under us (or garbage) -> clamp to 0 and raise flag bit0.
+ * Stat words: [4..10] per-phase ticks, [11] total, [12] flags (bit0 bad interval, bit1 barrier timeout). */
+static unsigned int st_prev, st_t0, st_flags;
+static inline void stamp_begin(void)
+{
+    unsigned int k;
+    for (k = 4u; k < 13u; ++k) stat[k] = 0u;
+    st_flags = 0u;
+    st_t0 = st_prev = spu_readch(SPU_RdDec);
+}
+static inline void stamp_lap(unsigned int k)
+{
+    unsigned int now = spu_readch(SPU_RdDec), d = st_prev - now;
+    if (d >= 0x80000000u) { d = 0u; st_flags |= 1u; }
+    stat[4u + k] += d;
+    st_prev = now;
+}
+static inline void stamp_end(int ok)
+{
+    unsigned int now = spu_readch(SPU_RdDec), d = st_t0 - now;
+    if (d >= 0x80000000u) { d = 0u; st_flags |= 1u; }
+    if (!ok) st_flags |= 2u;
+    stat[11] = d;
+    stat[12] = st_flags;
+}
+
 int main(vector unsigned int arg)
 {
     unsigned long long ea_hi   = (unsigned long long)spu_extract(arg, 0) << 32;
     unsigned long long ctrl_ea = ea_hi | (unsigned long long)spu_extract(arg, 1);
     unsigned long long stat_ea = ea_hi | (unsigned long long)spu_extract(arg, 2);
     unsigned int last_seq = 0;
+
+    spu_writech(SPU_WrDec, 0xFFFFFFFFu);   /* start the decrementer (down counter) */
 
     while (1) {
         do {
@@ -568,6 +599,21 @@ int main(vector unsigned int arg)
             mfc_write_tag_mask(1u << 0);
             mfc_read_tag_status_all();
             break;
+        }
+
+        if (ctrl[1] == 7u) {
+            /* cmd 7: decrementer calibration probe. Spins re-reading ctrl until the host sets ctrl[31],
+             * then reports elapsed decrementer ticks in stat[4]. Host divides by its own wall time. */
+            unsigned int t0 = spu_readch(SPU_RdDec), spins = 0u;
+            do {
+                mfc_get(ctrl, ctrl_ea, 128, 0, 0, 0);
+                mfc_write_tag_mask(1u << 0);
+                mfc_read_tag_status_all();
+            } while (ctrl[31] == 0u && ++spins < 4000000u);
+            unsigned int d = t0 - spu_readch(SPU_RdDec);
+            stat[4] = d; stat[2] = (ctrl[31] != 0u) ? 0u : 0xDEAD0007u; stat[0] = last_seq;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
+            continue;
         }
 
         if (ctrl[1] == 4u) {
@@ -766,6 +812,7 @@ int main(vector unsigned int arg)
             unsigned int h_per_spe = hidden_dim >> 2;
             unsigned int h_start   = spe_id * h_per_spe;
             int ok = 1;
+            stamp_begin();
 
             if (mode & 1u) {                                   /* Step 1: Wo * x_attn -> scratch */
                 mfc_get(x_ls, x_attn_ea, dim * sizeof(float), 0, 0, 0);
@@ -773,7 +820,7 @@ int main(vector unsigned int arg)
                 mfc_read_tag_status_all();
                 run_matmul_slice_q(wo_ea, dim, d_start, d_per_spe, dim_stride, qWo);
                 put_y_slice(scratch_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
-                ok = barrier_sync(last_seq, 1u, spe_id, scratch_ea + 24576ULL);
+                stamp_lap(0u); ok = barrier_sync(last_seq, 1u, spe_id, scratch_ea + 24576ULL); stamp_lap(1u);
             }
             if (ok && (mode & 1u)) {                           /* Steps 2+3: residual, RMSNorm, W1/W3 */
                 mfc_get(res_buf, x_res_ea, dim * sizeof(float), 0, 0, 0);
@@ -791,7 +838,7 @@ int main(vector unsigned int arg)
                 for (unsigned int j = 0; j < dim; ++j) x_ls[j] = rms_buf[j] * (inv_rms * res_buf[j]);
                 run_w13_slice_q(w13_ea, h_start, h_per_spe, hidden_dim, dim, w13_stride, q13);
                 put_y_slice(scratch_ea + 16384ULL + (unsigned long long)h_start * sizeof(float), h_per_spe);
-                ok = barrier_sync(last_seq, 2u, spe_id, scratch_ea + 24576ULL);
+                stamp_lap(2u); ok = barrier_sync(last_seq, 2u, spe_id, scratch_ea + 24576ULL); stamp_lap(3u);
             }
             if (ok && (mode & 1u)) {                           /* Step 4: W2 + residual -> persistent residual */
                 mfc_get(x_ls, scratch_ea + 16384ULL, hidden_dim * sizeof(float), 0, 0, 0);
@@ -800,7 +847,7 @@ int main(vector unsigned int arg)
                 run_matmul_slice_q(w2_ea, hidden_dim, d_start, d_per_spe, hid_stride, q2);
                 for (unsigned int r = 0; r < d_per_spe; ++r) y_out[r] += res_buf[d_start + r];
                 put_y_slice(persist_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
-                ok = barrier_sync(last_seq, 3u, spe_id, scratch_ea + 24576ULL);   /* all slices visible */
+                stamp_lap(4u); ok = barrier_sync(last_seq, 3u, spe_id, scratch_ea + 24576ULL); stamp_lap(5u);   /* all slices visible */
             }
             if (ok && (mode & 2u)) {                           /* NEXT: RMSNorm + matmul on the full residual */
                 mfc_get(res_buf, x_res_ea, dim * sizeof(float), 0, 0, 0);
@@ -822,6 +869,8 @@ int main(vector unsigned int arg)
                 put_y_slice(y_ea + (unsigned long long)n_start * sizeof(float), n_per);
             }
 
+            stamp_lap(6u);
+            stamp_end(ok);
             if (ok) stat[2] = 0u;                              /* on barrier timeout stat[2] holds 0xDEAD.... */
             stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0);
@@ -1049,6 +1098,11 @@ int main(vector unsigned int arg)
         }
 
 
+        if (ctrl[1] != 1u) {      /* unknown command: fail loudly instead of running a matmul on garbage */
+            stat[2] = 0xBAD0FFFFu; stat[3] = ctrl[1]; stat[0] = last_seq;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
+            continue;
+        }
         unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[2];
         unsigned long long x_ea = ea_hi | (unsigned long long)ctrl[3];
         unsigned long long y_ea = ea_hi | (unsigned long long)ctrl[4];

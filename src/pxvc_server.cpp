@@ -7,6 +7,7 @@
 #include <ws2tcpip.h>
 #include "../include/pxvc_transport.hpp"
 #include "../include/pxvc_telemetry.hpp"
+#include "../include/pxvc_prof.hpp"
 #include "../include/pxvc_kquants.hpp"
 #include "../include/pxvc_quant_layout.hpp"
 #include <algorithm>
@@ -297,6 +298,7 @@ public:
 
     bool wedged = false;
     pxvc::TelemetryWriter telem;
+    pxvc::F5Prof prof;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> nativeMeta;
     uint64_t dispatches = 0;
     bool dispatch_only(uint32_t wByteOffset, uint32_t xOff, uint32_t yByteOffset, uint32_t n, uint32_t d, bool sendX, uint32_t xBytesAligned) {
@@ -366,6 +368,45 @@ public:
 
     static constexpr uint32_t F5_LAYER = 1u, F5_NEXT = 2u, F5_COPYRES = 4u;
 
+    // Decrementer calibration: cmd 7 spins on the SPEs until we release it; ticks / host wall time = Hz (about +/-0.5%).
+    bool calibrate_ticks() {
+        if (wedged) return false;
+        ++seq;
+        const uint32_t s0 = seq;
+        auto fill = [&](uint32_t release) {
+            for (int i = 0; i < NUM_SPE; ++i) {
+                uint8_t* slot = dmaJob + maxInBytes + i * 128; std::memset(slot, 0, 128);
+                put_be32(slot + 0, s0); put_be32(slot + 4, 7u); put_be32(slot + 124, release);
+            }
+        };
+        fill(0);
+        if (dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true) != 0) { wedged = true; return false; }
+        auto c0 = pxvc::prof_clock::now();
+        Sleep(200);
+        fill(1);
+        if (dev.xfer(xdrJob.mem, maxInBytes, dmaJob + maxInBytes, CTRL_BYTES, true) != 0) { wedged = true; return false; }
+        auto c1 = pxvc::prof_clock::now();
+        ULONGLONG d0 = GetTickCount64();
+        while (true) {
+            if (GetTickCount64() - d0 > 3000ULL) { wedged = true; return false; }
+            if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) { wedged = true; return false; }
+            bool done = true;
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != s0) { done = false; break; }
+            if (done) break;
+            for (int p = 0; p < 1500; ++p) _mm_pause();
+        }
+        double sec = pxvc::prof_ms(c0, c1) / 1e3, sum = 0.0;
+        for (int i = 0; i < NUM_SPE; ++i) {
+            if (be32(dmaStat + i * 128 + 8) != 0u) return false;   // ELF without cmd 7 (older build): not a wedge
+            sum += double(be32(dmaStat + i * 128 + 16)) / sec;
+        }
+        double hz = sum / NUM_SPE;
+        if (hz < 1e6 || hz > 1e9) { std::printf("[calib] implausible decrementer rate %.3f MHz; ignoring\n", hz / 1e6); return false; }
+        prof.tick_hz = hz;
+        std::printf("[calib] SPU decrementer = %.3f MHz (%.1f ms window, %d SPEs)\n", hz / 1e6, sec * 1e3, NUM_SPE);
+        return true;
+    }
+
     bool setup_fused5(const std::vector<float>& allNorms, uint32_t dim) {
         constexpr uint32_t rwAttr = SP3_SPE_MAPPED(SP3_R | SP3_W) | SP3_HOST(SP3_R | SP3_W | SP3_X);
         constexpr uint32_t rwMap  = SP3_MAP_READ | SP3_MAP_WRITE;
@@ -385,6 +426,7 @@ public:
                 uint32_t ffnNormByteOff, uint32_t nextNormByteOff, uint32_t nextWOff, uint32_t nextRows,
                 uint32_t dim, uint32_t hiddenDim, float* out) {
         if (wedged) return false;
+        auto pF0 = pxvc::prof_clock::now(); ++prof.calls;
         ++dispatches;
         uint32_t xOff = 0, xBytesAligned = 0;
         upload_x(x_in, dim, xOff, xBytesAligned);
@@ -410,27 +452,38 @@ public:
             put_be32(slot + 72, xdrW.ea + nextWOff); put_be32(slot + 76, nextRows); put_be32(slot + 80, xdrRes.ea);
             put_be32(slot + 84, mW13.second); put_be32(slot + 88, mNw.second);
         }
+        auto pU0 = pxvc::prof_clock::now();
         if (dev.xfer(xdrJob.mem, xOff, dmaJob + xOff, xBytesAligned + CTRL_BYTES, true) != 0) { wedged = true; return false; }
+        auto pU1 = pxvc::prof_clock::now();
+        prof.xfer_up_ms += pxvc::prof_ms(pU0, pU1); prof.bytes_up += uint64_t(xBytesAligned) + CTRL_BYTES; ++prof.ioctls;
         for (int p = 0; p < 3000; ++p) _mm_pause();
         uint64_t tUs0 = telem.now_us();
         ULONGLONG t0 = GetTickCount64();
+        uint64_t pollsThis = 0;
         while (true) {
             if (GetTickCount64() - t0 > 3000ULL) { wedged = true; return false; }
             if (dev.xfer(xdrStat.mem, 0, dmaStat, xdrStat.size, false) != 0) { wedged = true; return false; }
+            ++pollsThis;
             bool done = true;
             for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128) != seq) { done = false; break; }
             if (done) break;
             for (int p = 0; p < 1500; ++p) _mm_pause();
         }
+        prof.poll_wait_ms += pxvc::prof_ms(pU1, pxvc::prof_clock::now());
+        prof.polls += pollsThis; prof.ioctls += pollsThis; prof.bytes_dn += pollsThis * uint64_t(xdrStat.size);
+        prof.add_stamps(dmaStat, NUM_SPE);
         for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
         telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(dim) * double(dim + 2 * hiddenDim + nextRows));
         if (nextRows > 0) {
             uint32_t outBytes = (nextRows * 4u + 127u) & ~127u;
+            auto pD0 = pxvc::prof_clock::now();
             if (dev.xfer(xdrY.mem, 0, dmaY, outBytes, false) != 0) { wedged = true; return false; }
+            prof.xfer_dn_ms += pxvc::prof_ms(pD0, pxvc::prof_clock::now()); prof.bytes_dn += outBytes; ++prof.ioctls;
             const auto* src = reinterpret_cast<const uint32_t*>(dmaY);
             auto* dst = reinterpret_cast<uint32_t*>(out);
             for (uint32_t r = 0; r < nextRows; ++r) dst[r] = _byteswap_ulong(src[r]);
         }
+        prof.total_ms += pxvc::prof_ms(pF0, pxvc::prof_clock::now());
         return true;
     }
 
@@ -928,6 +981,7 @@ int main(int argc, char** argv) {
         for (int l = 0; l < mdl.n_layers; ++l) allNorms.insert(allNorms.end(), mdl.rms_att[l].begin(), mdl.rms_att[l].end());
         allNorms.insert(allNorms.end(), mdl.rms_final.begin(), mdl.rms_final.end());
         if (!pool.setup_fused5(allNorms, uint32_t(mdl.dim))) canFused5 = false;
+        else if (!pool.calibrate_ticks()) std::printf("[calib] decrementer calibration unavailable (ELF without cmd 7?); SPE stamps stay raw ticks\n");
     }
     std::printf("Loaded %s (%.2f MB XDR, tensors=%d SPE / %d Host, wcls=%s%s)\n", mdl.modelName.c_str(),
                 double(bigWBytes.size()) / (1024.0 * 1024.0), mdl.spuTensors, mdl.hostTensors,
@@ -939,7 +993,7 @@ int main(int argc, char** argv) {
 
     auto generate_text = [&](const std::string& promptStr, int maxTokens, float temp) -> std::string {
         if (pool.wedged) return "[error: SPU wedged on earlier barrier/fault; restart pxvc_server]";
-        pool.dispatches = 0;
+        pool.dispatches = 0; pool.prof.reset_counters();
         auto reqT0 = std::chrono::steady_clock::now(); auto genT0 = reqT0; bool genStarted = false; int genToks = 0;
         std::vector<int> prompt = mdl.tok.encode(promptStr, mdl.bos_id);
         if (prompt.empty()) prompt.push_back(std::max(0, mdl.bos_id)); if (int(prompt.size()) > mdl.seq_len) return "[error: prompt exceeds max context length]"; maxTokens = std::max(0, std::min(maxTokens, mdl.seq_len));
@@ -958,6 +1012,7 @@ int main(int argc, char** argv) {
                 if (!pool.fused5(SpuMatmulPool::F5_NEXT | SpuMatmulPool::F5_COPYRES, x.data(), 0, 0, 0, 0,
                                  L * D4, mdl.loff[0].wq, qkvRows, uint32_t(mdl.dim), uint32_t(mdl.hidden_dim), qkv_f5.data())) return "[error: SPU fused5 fault or timeout]";
                 for (int l = 0; l < mdl.n_layers; ++l) {
+                    auto pA0 = pxvc::prof_clock::now();
                     float* q_p = qkv_f5.data(), *k_p = qkv_f5.data() + mdl.dim, *v_p = qkv_f5.data() + mdl.dim + kv_dim;
                     for (int i = 0; i < mdl.dim; i += 2) {
                         int hd = i % head_size;
@@ -984,10 +1039,12 @@ int main(int argc, char** argv) {
                             for (int i = 0; i < head_size; ++i) xbh[i] += atth[t] * vh[i];
                         }
                     }
+                    pool.prof.host_attn_ms += pxvc::prof_ms(pA0, pxvc::prof_clock::now());
                     const bool last = (l + 1 == mdl.n_layers);
                     if (last && !mdl.wclsOnSpu) {
                         if (!pool.fused5(SpuMatmulPool::F5_LAYER, xb.data(), mdl.loff[l].wo, mdl.loff[l].w1, mdl.loff[l].w2,
                                          uint32_t(l) * D4, 0u, 0u, 0u, uint32_t(mdl.dim), uint32_t(mdl.hidden_dim), nullptr)) return "[error: SPU fused5 fault or timeout]";
+                        auto pW0 = pxvc::prof_clock::now();   // last-layer residual readback + host final norm + wcls
                         uint32_t resBytes = (uint32_t(mdl.dim) * sizeof(float) + 127u) & ~127u;
                         if (pool.dev.xfer(pool.xdrRes.mem, 0, pool.dmaY, resBytes, false) != 0) return "[error: SPU DMA read failed]";
                         const auto* rsrc = reinterpret_cast<const uint32_t*>(pool.dmaY);
@@ -996,6 +1053,7 @@ int main(int argc, char** argv) {
                         rmsnorm(x.data(), x.data(), mdl.rms_final.data(), mdl.dim, mdl.rms_eps);
                         const float* wptr = mdl.wcls_host.empty() ? mdl.tok_emb.data() : mdl.wcls_host.data();
                         host_matmul_f32_omp(logits.data(), wptr, x.data(), mdl.dim, mdl.vocab_size);
+                        pool.prof.host_wcls_ms += pxvc::prof_ms(pW0, pxvc::prof_clock::now());
                     } else {
                         if (!pool.fused5(SpuMatmulPool::F5_LAYER | SpuMatmulPool::F5_NEXT, xb.data(),
                                          mdl.loff[l].wo, mdl.loff[l].w1, mdl.loff[l].w2, uint32_t(l) * D4,
@@ -1081,6 +1139,7 @@ int main(int argc, char** argv) {
          token = next;
         }
         auto nowT = std::chrono::steady_clock::now(); double totMs = std::max(0.001, std::chrono::duration<double, std::milli>(nowT - reqT0).count()); double genMs = genStarted ? std::max(0.001, std::chrono::duration<double, std::milli>(nowT - genT0).count()) : totMs; std::printf("[profile] mode=%s prompt=%zu gen=%d elapsed=%.2fms gen_speed=%.2f tok/s (total=%.2f tok/s) dispatches=%llu (%.1f/tok)\n", canFused5 ? "fused5" : "per-op", prompt.size(), genToks, totMs, (genToks > 0) ? (double(genToks) * 1000.0 / genMs) : 0.0, (pos > 0) ? (double(pos) * 1000.0 / totMs) : 0.0, static_cast<unsigned long long>(pool.dispatches), (pos > 0) ? (double(pool.dispatches) / double(pos)) : 0.0);
+        if (canFused5) pool.prof.print(stdout, uint64_t(pos - int(keep)), uint32_t(mdl.n_layers), pxvc::kv_stream_bytes_per_tok(uint32_t(mdl.n_layers), uint32_t(kv_dim), uint32_t(pos)));
         std::fflush(stdout);
         return out;
     };
