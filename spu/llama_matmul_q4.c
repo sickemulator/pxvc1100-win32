@@ -5,7 +5,9 @@ static unsigned int  ctrl[32]       __attribute__((aligned(128)));
 static unsigned int  stat[32]       __attribute__((aligned(128)));
 static unsigned int  peer_stat[32]  __attribute__((aligned(128)));
 static float         x_ls[2048]     __attribute__((aligned(128)));
+#ifndef SPU_COMPACT_BSS
 static unsigned char w_row[2][2][2048] __attribute__((aligned(128)));
+#endif
 static float         y_out[16384]   __attribute__((aligned(128)));
 
 /* Chunked multi-row weight streaming (replaces one-row-per-DMA).
@@ -18,6 +20,10 @@ static float         y_out[16384]   __attribute__((aligned(128)));
 #define NBUF        3u
 #define CHUNK_BYTES 8192u
 static unsigned char wbuf[2][NBUF][CHUNK_BYTES] __attribute__((aligned(128)));
+#ifdef SPU_COMPACT_BSS
+typedef char wbuf_alias_ok[(sizeof(wbuf) >= 16384u) ? 1 : -1];
+#define w_row ((unsigned char (*)[2][2048])(void *)wbuf)
+#endif
 
 static const vec_uchar16 shuf_b0 = { 0,0x80,0x80,0x80, 0,0x80,0x80,0x80, 1,0x80,0x80,0x80, 1,0x80,0x80,0x80 };
 static const vec_uchar16 shuf_b1 = { 2,0x80,0x80,0x80, 2,0x80,0x80,0x80, 3,0x80,0x80,0x80, 3,0x80,0x80,0x80 };
@@ -355,7 +361,13 @@ static void stream_rows(unsigned long long ea0, unsigned long long ea1, unsigned
     stream_rows_q(ea0, ea1, nstreams, n, row_count, stride, swiglu, 0);
 }
 
+#ifdef SPU_COMPACT_BSS
+static float x_tile[4][2048] __attribute__((aligned(128)));
+#define MAX_TILE_M 4u
+#else
 static float x_tile[8][2048] __attribute__((aligned(128)));
+#define MAX_TILE_M 8u
+#endif
 
 static inline void dot_q4_row_m(const unsigned char *row_bytes, unsigned int M, unsigned int n, float *out_m)
 {
@@ -582,6 +594,12 @@ int main(vector unsigned int arg)
     unsigned long long stat_ea = ea_hi | (unsigned long long)spu_extract(arg, 2);
     unsigned int last_seq = 0;
 
+    extern char _end[];
+    unsigned int *stk_lo = (unsigned int *)(((unsigned long)_end + 15UL) & ~15UL);
+    unsigned int *stk_hi;
+    __asm__ volatile ("ori %0, $sp, 0" : "=r"(stk_hi));
+    stk_hi -= 64;
+    for (unsigned int *p = stk_lo; p < stk_hi; ++p) *p = 0xA5A5A5A5u;
     spu_writech(SPU_WrDec, 0xFFFFFFFFu);   /* start the decrementer (down counter) */
 
     while (1) {
@@ -727,7 +745,7 @@ int main(vector unsigned int arg)
             unsigned int row_stride = ctrl[8];
             unsigned int M          = ctrl[9];
 
-                        if (M == 0u || M > 8u || n == 0u || n > 2048u || (n & 31u) != 0u ||
+                        if (M == 0u || M > MAX_TILE_M || n == 0u || n > 2048u || (n & 31u) != 0u ||
                 row_count > 2048u || (M * row_count) > 16384u ||
                 (row_count > 0u && (row_stride == 0u || row_stride > CHUNK_BYTES || row_stride < ((((n >> 5) * 4u + 15u) & ~15u) + ((n >> 5) * 16u)) || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xBAD00006u;
