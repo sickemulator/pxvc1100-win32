@@ -156,16 +156,13 @@ static inline void issue_chunk(unsigned int c, unsigned int b, unsigned long lon
 /* Streams row_count contiguous rows of one matrix (nstreams == 1, plain dot) or of two matrices
  * (nstreams == 2, gate/up with SwiGLU) through triple-buffered multi-row DMA chunks.
  * Same arithmetic and row order as the row-wise path, so results are bit-identical. */
+/* Branchless fp16 -> fp32 (normal numbers and +-0 exact; fp16 subnormals flush to 0 on Cell SPU FPU) */
 static inline float spu_fp16_le_to_f32(unsigned char lo, unsigned char hi)
 {
     unsigned int h = (unsigned int)lo | ((unsigned int)hi << 8);
-    unsigned int sign = (h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu, mant = h & 0x03FFu, bits = 0u;
-    if (exp == 0u) {
-        if (mant != 0u) { exp = 1u; while ((mant & 0x0400u) == 0u) { mant <<= 1; --exp; } mant &= 0x03FFu; bits = sign | ((exp + 112u) << 23) | (mant << 13); }
-        else bits = sign;
-    } else if (exp == 31u) bits = sign | 0x7F800000u | (mant << 13);
-    else bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    union { unsigned int u; float f; } u; u.u = bits; return u.f;
+    union { unsigned int u; float f; } u;
+    u.u = ((h & 0x8000u) << 16) | ((h & 0x7FFFu) << 13);
+    return u.f * 5.192296858534828e33f;
 }
 
 static inline void get_scale_min_k4(unsigned int j, const unsigned char *q, unsigned char *d, unsigned char *m)
