@@ -8,30 +8,40 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 
 ---
 
-## Verified Benchmark Results (v0.2.51 — Native K-Quants on 4 Cell SPEs @ 1.5 GHz)
+## Verified Benchmark Results (4 Cell SPEs @ 1.5 GHz + 94 MiB XDR Budget)
 
-| Model | Format & Precision | XDR DRAM Used | Placement | Throughput |
-| :--- | :--- | :--- | :--- | :--- |
-| **SmolLM2-135M-Instruct** (`v0.2.0` OpenMP + Fused SwiGLU) | GGUF `Q4_0` (`-ngl 99 -nkvo`) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **348.61 tok/s** (`1,469.52 tok/s` prefill) |
-| **SmolLM2-135M-Instruct** (`v0.2.0` OpenMP + Fused SwiGLU) | GGUF `Q4_K_M` (`-ngl 99 -nkvo`) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **303.17 tok/s** (`1,068.39 tok/s` prefill) |
-| **SmolLM2-360M-Instruct** (`v0.2.0` OpenMP + Fused SwiGLU) | GGUF `Q4_K_M` (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 layers + SwiGLU on SPE, 22 + KV on Host | **119.48 tok/s** (`507.68 tok/s` prefill) |
-| **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers on SPE, `wcls` on Host OpenMP | **88.83 tok/s** (`63 tok in 709.2 ms`) |
-| **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers on SPE, `wcls` on Host OpenMP | **22.88 tok/s** (`63 tok in 2753.0 ms`) |
-| **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
-| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot "ffn_.*=CPU"`) | GGUF `Q8_0` (`--q8`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
-| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 70MB Cap) | GGUF `Q8_0` (`--q8`) | **69.75 MB** | 16/30 layers on SPE, 14/30 + `wcls` on Host | **8.28 tok/s** (`95 tok in 11470.1 ms`) |
-| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 96MB Cap) | GGUF `Q8_0` (`--q8`) | **95.91 MB** | 22/30 layers on SPE, 8/30 + `wcls` on Host | **6.45 tok/s** (`95 tok in 14725.4 ms`) |
-| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`, `fused5` SIMD) | GGUF `Q4_K` / `Q6_K` (`--q4`) | **68.34 MB** | 30/30 layers cross-layer fused on SPE, `wcls` on Host | **13.07 tok/s** (`60 tok in 4603.3 ms`) |
-| **SmolLM-135M** (`SmolLM-135M-Q4_0.gguf`) | GGUF `Q4_0` (`--q4`) | **67.50 MB** | 30/30 layers on SPE, `wcls` on Host OpenMP | **4.81 tok/s** (`63 tok in 13102.9 ms`) |
+### 1. `llama.cpp` / LM Studio GGML Backend (`ggml-spursengine.dll`, Host KV Cache `-nkvo`)
 
+All rows below use the `GGML_BACKEND_API_VERSION 3` plugin in LM Studio / `llama-server.exe` with KV cache kept in system RAM (`-nkvo`, Flash Attention off) and `MUL_MAT` / fused SwiGLU ops offloaded to `SpursEngine0`:
+
+| Model | Quant & Flags | XDR DRAM Used | Layer / Op Placement | Decode Speed | Prefill Speed |
+| :--- | :--- | :---: | :--- | :---: | :---: |
+| **SmolLM2-135M-Instruct** | GGUF `Q4_0` (`-ngl 99 -nkvo`) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **348.61 tok/s** | **1,469.52 tok/s** |
+| **SmolLM2-135M-Instruct** | GGUF `Q4_K_M` (`-ngl 99 -nkvo`) | **67.50 MB** | 30/30 layers + SwiGLU on SPE, KV on Host | **303.17 tok/s** | **1,068.39 tok/s** |
+| **SmolLM2-360M-Instruct** | GGUF `Q4_K_M` (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 layers + SwiGLU on SPE, 22 + KV on Host | **119.48 tok/s** | **507.68 tok/s** |
+
+### 2. Standalone Native Runner & Server (`pxvc_gguf.exe` / `pxvc_llama.exe` / `pxvc_server.exe`)
+
+Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCTL_SPURS_*`) with KV cache in host RAM:
+
+| Model | Format & Path | XDR DRAM Used | Offload & Fusion Strategy | Generation Speed |
+| :--- | :--- | :---: | :--- | :---: |
+| **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers `fused5` on SPE, `wcls` on Host OpenMP | **88.83 tok/s** (`63 tok in 709.2 ms`) |
+| **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers `fused5` on SPE, `wcls` on Host OpenMP | **22.88 tok/s** (`63 tok in 2753.0 ms`) |
+| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`) | GGUF `Q4_K` / `Q6_K` (`--q4`, `fused5` SIMD) | **68.34 MB** | 30/30 layers `fused5` SIMD on SPE, `wcls` on Host | **13.07 tok/s** (`60 tok in 4603.3 ms`) |
+| **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`, per-op) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
+| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot`) | GGUF `Q8_0` (`--q8`, `-ot "ffn_.*=CPU"`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
+| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 70MB Cap) | GGUF `Q8_0` (`--q8`, partial layers) | **69.75 MB** | 16/30 layers on SPE, 14/30 + `wcls` on Host | **8.28 tok/s** (`95 tok in 11470.1 ms`) |
+| **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 96MB Cap) | GGUF `Q8_0` (`--q8`, partial layers) | **95.91 MB** | 22/30 layers on SPE, 8/30 + `wcls` on Host | **6.45 tok/s** (`95 tok in 14725.4 ms`) |
+| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`, baseline) | GGUF `Q4_K` / `Q6_K` (`--q4`, per-op) | **67.50 MB** | 30/30 layers on SPE (pre-SIMD `Q4_K`/`Q6_K`), `wcls` on Host | **5.60 tok/s** (`95 tok in 16957.0 ms`) |
+| **SmolLM-135M** (`SmolLM-135M-Q4_0.gguf`) | GGUF `Q4_0` (`--q4`, per-op) | **67.50 MB** | 30/30 layers on SPE (pre-`fused5`), `wcls` on Host OpenMP | **4.81 tok/s** (`63 tok in 13102.9 ms`) |
 
 ---
 
-
 ### What's New in v0.2.51
-- **Unified Quantization Layout (include/pxvc_quant_layout.hpp):** Single kSpursQuantFormats descriptor table shared across ggml-spursengine.dll, pxvc_server.exe, and pxvc_gguf.exe with 128-byte aligned row strides and explicit [quant] path logging.
-- **Native Q5_K & K-Quant used5 (cmd = 5):** Added native Cell SPE Q5_K (176 B / 256 weights) microcode, enabled native K-quant/IQ4 matrices inside cmd = 5 cross-layer fusion with uniform layer qtype verification and native wclsOff registration, and fixed Q4_0 nibble repacking and IQ4_XS 16-byte SPU vector alignment.
-- **Hardware & Transport Hardening:** Checked all PCIe DMA dev.xfer calls, added 32-bit XDR offset/allocation overflow guards, skipped ree_xdr on wedged SPEs, and verified all 6 native formats via 	ests/test_quant_golden.cpp.
+- **Unified Quantization Layout (`include/pxvc_quant_layout.hpp`):** Single `kSpursQuantFormats` descriptor table shared across `ggml-spursengine.dll`, `pxvc_server.exe`, and `pxvc_gguf.exe` with 128-byte aligned row strides and explicit `[quant]` path logging.
+- **Native `Q5_K` & K-Quant `fused5` (`cmd = 5`):** Added native Cell SPE `Q5_K` (176 B / 256 weights) microcode, enabled native K-quant/IQ4 matrices inside `cmd = 5` cross-layer fusion with uniform layer qtype verification and native `wclsOff` registration, and vectorized `Q4_K`/`Q6_K`/`Q5_K` dot products with 4-wide SPU SIMD intrinsics (`4.2x` faster `ffn_down`).
+- **Hardware & Transport Hardening + Telemetry (`include/pxvc_prof.hpp`):** Checked all PCIe DMA `dev.xfer` calls, added 32-bit XDR offset/allocation overflow guards, skipped `free_xdr` on wedged SPEs, added calibrated SPU decrementer + host `steady_clock` `[f5prof]` breakdown, and verified all 6 native formats via `tests/test_quant_golden.cpp`.
 
 ## Dual-GPU Speculative Decoding (`Vulkan0` + `SpursEngine0`)
 
