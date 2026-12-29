@@ -20,6 +20,8 @@ All rows below use the `GGML_BACKEND_API_VERSION 3` plugin in LM Studio / `llama
 | :--- | :--- | :---: | :--- | :---: | :---: |
 | **SmolLM2-135M-Instruct** (`Q4_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 30/30 layers + KV on Host CPU | 57.53 tok/s | **293.00 tok/s** |
 | **SmolLM2-135M-Instruct** (`Q4_K_M`) | **SpursEngine0** (`-ngl 99 -nkvo`) | **68.34 MB** | 30/30 projection weights + SwiGLU on SPE, KV + Attn on Host | **218.93 tok/s** (**3.81x**) | 21.97 tok/s (per-op PCIe) |
+| **SmolLM2-135M-Instruct** (`Q5_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 30/30 layers + KV on Host CPU | 51.05 tok/s | **278.82 tok/s** |
+| **SmolLM2-135M-Instruct** (`Q5_K_M`) | **SpursEngine0** (`-ngl 99 -nkvo`) | **70.59 MB** | 30/30 projection weights + SwiGLU on SPE, KV + Attn on Host | **225.94 tok/s** (**4.43x**) | 21.48 tok/s (per-op PCIe) |
 | **SmolLM2-360M-Instruct** (`Q4_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 32/32 layers + KV on Host CPU | 52.67 tok/s | **124.86 tok/s** |
 | **SmolLM2-360M-Instruct** (`Q4_K_M`) | **SpursEngine0** (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 projection weights + SwiGLU on SPE, 22 + KV on Host | **154.51 tok/s** (**2.93x**) | 48.49 tok/s (per-op PCIe) |
 
@@ -31,7 +33,8 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 | :--- | :--- | :---: | :--- | :---: |
 | **TinyStories-15M** (`stories15M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **4.78 MB** | 6/6 layers `fused5` on SPE, `wcls` on Host OpenMP | **88.83 tok/s** (`63 tok in 709.2 ms`) |
 | **TinyStories-110M** (`stories110M.bin`) | `Q4_0` (`--fused5 --host-wcls`) | **53.25 MB** | 12/12 layers `fused5` on SPE, `wcls` on Host OpenMP | **22.88 tok/s** (`63 tok in 2753.0 ms`) |
-| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`) | GGUF `Q4_K` / `Q6_K` (`--q4`, `fused5` SIMD) | **68.34 MB** | 30/30 layers `fused5` SIMD on SPE, `wcls` on Host | **14.71 tok/s** (`60 tok in 4603.3 ms`) |
+| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`) | GGUF `Q4_K` / `Q6_K` (`--q4`, `fused5` SIMD) | **68.34 MB** | 30/30 layers `fused5` SIMD on SPE, `wcls` on Host | **14.71 tok/s** (`60 tok in 4079.4 ms`) |
+| **SmolLM2-135M-Instruct** (`Q5_K_M.gguf`) | GGUF `Q5_K` / `Q6_K` (`--q4`, `fused5` SIMD) | **70.59 MB** | 30/30 layers `fused5` SIMD on SPE, `wcls` on Host | **14.69 tok/s** (`60 tok in 4084.9 ms`) |
 | **Nejtron-1-50M-Instruct** (`nejtron50M.gguf`) | GGUF `Q8_0` (`--q8`, per-op) | **61.00 MB** | 14/14 layers + `wcls` on SPE | **11.58 tok/s** (`95 tok in 8205.8 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot`) | GGUF `Q8_0` (`--q8`, `-ot "ffn_.*=CPU"`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 70MB Cap) | GGUF `Q8_0` (`--q8`, partial layers) | **69.75 MB** | 16/30 layers on SPE, 14/30 + `wcls` on Host | **8.28 tok/s** (`95 tok in 11470.1 ms`) |
