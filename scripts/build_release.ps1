@@ -6,8 +6,37 @@ $relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
 $zipPath  = "$relDir.zip"
 
 Write-Host "1. Compiling hardened SPU kernels (q4 & q8) via Cell SDK spu-gcc..."
-wsl -d Debian bash -lc '/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.c -o /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.elf'
+function Assert-SpuLocalStoreBudget {
+    param([string]$WslElfPath, [int]$LimitBytes = 262144, [int]$MarginBytes = 4096)
+    $nmOut = wsl -d Debian bash -lc "/opt/cell/toolchain/bin/spu-nm -n $WslElfPath"
+    $endLine = $nmOut | Select-String '\s[BAb]\s+_end$' | Select-Object -First 1
+    if (-not $endLine) { throw "Could not find _end symbol in $WslElfPath" }
+    $endAddr = [Convert]::ToInt64(($endLine.ToString().Trim() -split '\s+')[0], 16)
+    $dis = wsl -d Debian bash -lc "/opt/cell/toolchain/bin/spu-objdump -d $WslElfPath"
+    $frames = @{}; $edges = @{}; $cur = ""
+    foreach ($ln in $dis) {
+        if ($ln -match '^[0-9a-f]+\s+<([^>]+)>:') { $cur = $Matches[1]; if (-not $frames.ContainsKey($cur)) { $frames[$cur] = 0; $edges[$cur] = [System.Collections.Generic.HashSet[string]]::new() }; continue }
+        if ($cur -eq "") { continue }
+        if ($ln -match '\bai\s+\$(?:sp|1),\s*\$(?:sp|1),\s*(-?\d+)') { $imm = [int]$Matches[1]; if ($imm -lt 0) { $frames[$cur] += (-$imm) } }
+        if ($ln -match '\b(?:brsl|brasl)\s+\$[^,]+,\s*[0-9a-f]+\s+<([^>+]+)') { [void]$edges[$cur].Add($Matches[1]) }
+        if ($ln -match '\bbisl?\s+') { if ($cur -match '^(__do_global|frame_dummy|__call_exitprocs|exit$|__libc_fini)') { $frames[$cur] += 512 } else { throw "Unresolved indirect call inside SPU function '$cur' in $WslElfPath" } }
+    }
+    $vis = [System.Collections.Generic.HashSet[string]]::new()
+    function Get-Depth([string]$fn) {
+        if (-not $frames.ContainsKey($fn) -or $vis.Contains($fn)) { return 0 }
+        [void]$vis.Add($fn); $mx = 0
+        foreach ($cal in $edges[$fn]) { $d = Get-Depth $cal; if ($d -gt $mx) { $mx = $d } }
+        [void]$vis.Remove($fn); return $frames[$fn] + $mx
+    }
+    $maxStack = 0
+    foreach ($fn in $frames.Keys) { $d = Get-Depth $fn; if ($d -gt $maxStack) { $maxStack = $d } }
+    $req = $endAddr + $maxStack + $MarginBytes
+    Write-Host ("   SPU LS check ({0}): _end=0x{1:X} ({2} B) + maxStack={3} B + margin={4} B = {5} / {6} B" -f (Split-Path $WslElfPath -Leaf), $endAddr, $endAddr, $maxStack, $MarginBytes, $req, $LimitBytes)
+    if ($req -gt $LimitBytes) { throw "SPU Local Store overflow: $req > $LimitBytes" }
+}
+wsl -d Debian bash -lc '/opt/cell/toolchain/bin/spu-gcc -O2 -Wall -Werror -std=gnu99 -DSPU_COMPACT_BSS=1 /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.c -o /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.elf'
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q4 failed" }
+Assert-SpuLocalStoreBudget -WslElfPath "/mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.elf"
 wsl -d Debian bash -lc '/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q8.c -o /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q8.elf'
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q8 failed" }
 

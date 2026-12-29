@@ -29,7 +29,7 @@ inline bool     dec_delta_sane(uint32_t d)             { return d < 0x80000000u;
 // Phases: 0 Wo compute | 1 barrier1 wait | 2 norm+W1/W3 compute | 3 barrier2 wait |
 //         4 W2 compute | 5 barrier3 wait | 6 NEXT (norm + next matmul + store)
 constexpr int kStampPhases = 7;
-constexpr int kStampWord0 = 4, kStampTotalWord = 11, kStampFlagsWord = 12;
+constexpr int kStampWord0 = 4, kStampTotalWord = 11, kStampFlagsWord = 12, kStampDmaWord = 13, kStampStkWord = 14;
 inline const char* stamp_phase_name(int k) {
     static const char* n[kStampPhases] = {"wo", "bar1", "w13", "bar2", "w2", "bar3", "next"};
     return n[k];
@@ -47,14 +47,14 @@ struct ProfPolicy {                 // adjustable thresholds
 struct F5Prof {
     uint64_t calls = 0, polls = 0, ioctls = 0, bytes_up = 0, bytes_dn = 0, tokens_hint = 0;
     double total_ms = 0, xfer_up_ms = 0, poll_wait_ms = 0, xfer_dn_ms = 0, host_attn_ms = 0, host_wcls_ms = 0;
-    uint64_t spe_ticks[kStampPhases] = {}, spe_total_ticks = 0, stamp_calls = 0, bad_stamps = 0, barrier_timeouts = 0;
+    uint64_t spe_ticks[kStampPhases] = {}, spe_total_ticks = 0, spe_dma_ticks = 0, stamp_calls = 0, bad_stamps = 0, barrier_timeouts = 0; uint32_t max_stk_bytes = 0;
     double tick_hz = 0.0;            // survives reset_counters(); set by calibration
 
     void reset_counters() { double hz = tick_hz; *this = F5Prof{}; tick_hz = hz; }
 
     // stat = the 4 x 128-byte stat slots just read back from XDR (big-endian words)
     void add_stamps(const uint8_t* stat, int nspe) {
-        uint64_t mx[kStampPhases] = {}, mxTot = 0; bool any = false;
+        uint64_t mx[kStampPhases] = {}, mxTot = 0, mxDma = 0; bool any = false;
         for (int i = 0; i < nspe; ++i) {
             const uint8_t* s = stat + size_t(i) * 128;
             uint32_t fl = prof_be32(s + 4 * kStampFlagsWord);
@@ -64,11 +64,11 @@ struct F5Prof {
             if (tot == 0u) continue;             // kernel without stamps, or phase never ran
             any = true;
             for (int k = 0; k < kStampPhases; ++k) mx[k] = std::max<uint64_t>(mx[k], prof_be32(s + 4 * (kStampWord0 + k)));
-            mxTot = std::max<uint64_t>(mxTot, tot);
+            mxTot = std::max<uint64_t>(mxTot, tot); mxDma = std::max<uint64_t>(mxDma, prof_be32(s + 4 * kStampDmaWord)); max_stk_bytes = std::max(max_stk_bytes, prof_be32(s + 4 * kStampStkWord));
         }
         if (!any) return;
         for (int k = 0; k < kStampPhases; ++k) spe_ticks[k] += mx[k];
-        spe_total_ticks += mxTot; ++stamp_calls;
+        spe_total_ticks += mxTot; spe_dma_ticks += mxDma; ++stamp_calls;
     }
 
     // ticks -> ms using the calibrated decrementer rate (0 if uncalibrated)
@@ -82,8 +82,9 @@ struct F5Prof {
         if (calls == 0) return v;
         double pollsPerCall = double(polls) / double(calls);
         if (stamp_calls > 0 && tick_hz > 0.0) {
-            double compute = 0; for (int k = 0; k < kStampPhases; ++k) if (!stamp_phase_is_wait(k)) compute += ticks_ms(spe_ticks[k]);
-            if (compute / double(stamp_calls) > pol.spe_compute_ms_layer) { v = {"ALU DIET FIRST", "SPE compute per call over threshold", false, true, false}; return v; }
+            double active = 0; for (int k = 0; k < kStampPhases; ++k) if (!stamp_phase_is_wait(k)) active += ticks_ms(spe_ticks[k]);
+            double alu = std::max(0.0, active - ticks_ms(spe_dma_ticks));
+            if (alu / double(stamp_calls) > pol.spe_compute_ms_layer) { v = {"ALU DIET FIRST", "SPE compute per call over threshold", false, true, false}; return v; }
             if (pollsPerCall >= pol.polls_per_call_tune) { v = {"TUNE POLLING FIRST", "polls/call >= threshold", true, false, false}; return v; }
             double wire = xfer_up_ms + poll_wait_ms + xfer_dn_ms, spe = ticks_ms(spe_total_ticks);
             double overhead = std::max(0.0, wire - spe) / std::max(1e-9, total_ms);
@@ -117,9 +118,10 @@ struct F5Prof {
             if (tick_hz > 0.0) {
                 std::fprintf(f, "[f5prof] SPE stamps (%.3f MHz, slowest SPE per phase, ms/call):", tick_hz / 1e6);
                 for (int k = 0; k < kStampPhases; ++k) std::fprintf(f, " %s=%.3f", stamp_phase_name(k), ticks_ms(spe_ticks[k]) / sc);
-                double compute = 0, wait = 0;
-                for (int k = 0; k < kStampPhases; ++k) (stamp_phase_is_wait(k) ? wait : compute) += ticks_ms(spe_ticks[k]);
-                std::fprintf(f, " | compute=%.3f wait=%.3f total=%.3f\n", compute / sc, wait / sc, ticks_ms(spe_total_ticks) / sc);
+                double active = 0, wait = 0, dma = ticks_ms(spe_dma_ticks);
+                for (int k = 0; k < kStampPhases; ++k) (stamp_phase_is_wait(k) ? wait : active) += ticks_ms(spe_ticks[k]);
+                double alu = std::max(0.0, active - dma);
+                std::fprintf(f, " | alu=%.3f dma_wait=%.3f bar_wait=%.3f total=%.3f (stk_hwm=%u B)\n", alu / sc, dma / sc, wait / sc, ticks_ms(spe_total_ticks) / sc, max_stk_bytes);
                 double wire = xfer_up_ms + poll_wait_ms + xfer_dn_ms, spe = ticks_ms(spe_total_ticks);
                 std::fprintf(f, "[f5prof] transport overhead = wire(up+poll+dn) - SPE total = %.2f ms (%.1f%% of fused5 total)\n",
                              wire - spe, 100.0 * std::max(0.0, wire - spe) / std::max(1e-9, total_ms));

@@ -563,7 +563,7 @@ static void run_w13_slice_q(unsigned long long w13_ea, unsigned int h_start, uns
  * interval = prev - now (mod 2^32) is correct across one wrap; an interval >= 2^31 ticks means the
  * counter was reloaded under us (or garbage) -> clamp to 0 and raise flag bit0.
  * Stat words: [4..10] per-phase ticks, [11] total, [12] flags (bit0 bad interval, bit1 barrier timeout). */
-static unsigned int st_prev, st_t0, st_flags;
+static unsigned int st_prev, st_t0, st_flags, *stk_lo, *stk_hi_g;
 static inline void stamp_begin(void)
 {
     unsigned int k;
@@ -594,11 +594,9 @@ int main(vector unsigned int arg)
     unsigned long long stat_ea = ea_hi | (unsigned long long)spu_extract(arg, 2);
     unsigned int last_seq = 0;
 
-    extern char _end[];
-    unsigned int *stk_lo = (unsigned int *)(((unsigned long)_end + 15UL) & ~15UL);
     unsigned int *stk_hi;
     __asm__ volatile ("ori %0, $sp, 0" : "=r"(stk_hi));
-    stk_hi -= 64;
+    extern char _end[]; stk_lo = (unsigned int *)(((unsigned long)_end + 15UL) & ~15UL); stk_hi -= 64; stk_hi_g = stk_hi;
     for (unsigned int *p = stk_lo; p < stk_hi; ++p) *p = 0xA5A5A5A5u;
     spu_writech(SPU_WrDec, 0xFFFFFFFFu);   /* start the decrementer (down counter) */
 
@@ -619,6 +617,7 @@ int main(vector unsigned int arg)
         }
 
         if (ctrl[1] == 7u) {
+    { unsigned int *p = stk_lo; while (p < stk_hi_g && *p == 0xA5A5A5A5u) ++p; stat[14] = 0x40000u - (unsigned int)(unsigned long)p; }
             /* cmd 7: decrementer calibration probe. Spins re-reading ctrl until the host sets ctrl[31],
              * then reports elapsed decrementer ticks in stat[4]. Host divides by its own wall time. */
             unsigned int t0 = spu_readch(SPU_RdDec), spins = 0u;
