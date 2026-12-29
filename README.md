@@ -21,7 +21,7 @@ Native C++20 / Cell SPE SIMD LLM inference engine, GGUF runner, and Ollama/OpenA
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, `-ot "ffn_.*=CPU"`) | GGUF `Q8_0` (`--q8`) | **33.75 MB** | 120 `attn_*` on SPE, 90 `ffn_*` + `wcls` on Host | **8.39 tok/s** (`95 tok in 11326.2 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 70MB Cap) | GGUF `Q8_0` (`--q8`) | **69.75 MB** | 16/30 layers on SPE, 14/30 + `wcls` on Host | **8.28 tok/s** (`95 tok in 11470.1 ms`) |
 | **SmolLM2-135M-Instruct** (`Q8_0.gguf`, 96MB Cap) | GGUF `Q8_0` (`--q8`) | **95.91 MB** | 22/30 layers on SPE, 8/30 + `wcls` on Host | **6.45 tok/s** (`95 tok in 14725.4 ms`) |
-| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`) | GGUF `Q4_K` / `Q6_K` (`--q4`) | **67.50 MB** | 30/30 layers on SPE, `wcls` on Host OpenMP | **5.60 tok/s** (`95 tok in 16957.0 ms`) |
+| **SmolLM2-135M-Instruct** (`Q4_K_M.gguf`, `fused5` SIMD) | GGUF `Q4_K` / `Q6_K` (`--q4`) | **68.34 MB** | 30/30 layers cross-layer fused on SPE, `wcls` on Host | **13.07 tok/s** (`60 tok in 4603.3 ms`) |
 | **SmolLM-135M** (`SmolLM-135M-Q4_0.gguf`) | GGUF `Q4_0` (`--q4`) | **67.50 MB** | 30/30 layers on SPE, `wcls` on Host OpenMP | **4.81 tok/s** (`63 tok in 13102.9 ms`) |
 
 
@@ -111,7 +111,7 @@ g++ -O2 -march=native -std=c++20 -Iinclude src/ggml_spursengine.cpp src/test_ggm
 # TinyStories-110M at 22.88 tok/s
 .\pxvc_llama.exe --fused5 --host-wcls -m .\(\models\stories110M.\)bin -i "Once upon a time" -n 64 -t 0.0
 
-# SmolLM2-135M-Instruct (Q4_K_M GGUF) at 4.83 tok/s
+# SmolLM2-135M-Instruct (Q4_K_M GGUF, fused5 SIMD) at 13.07 tok/s
 .\pxvc_gguf.exe --q4 -m .\(\models\SmolLM2-135M-\)Instruct-Q4_K_M.gguf -i "Once upon a time, in a quiet forest, a wise old owl" -n 96
 
 # Serve over Ollama & OpenAI-compatible HTTP API on http://127.0.0.1:11434
