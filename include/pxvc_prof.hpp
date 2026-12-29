@@ -81,10 +81,10 @@ struct F5Prof {
         Verdict v{"collect more data", "", false, false, false};
         if (calls == 0) return v;
         double pollsPerCall = double(polls) / double(calls);
-        if (pollsPerCall >= pol.polls_per_call_tune) { v = {"TUNE POLLING FIRST", "polls/call >= threshold", true, false, false}; return v; }
         if (stamp_calls > 0 && tick_hz > 0.0) {
             double compute = 0; for (int k = 0; k < kStampPhases; ++k) if (!stamp_phase_is_wait(k)) compute += ticks_ms(spe_ticks[k]);
             if (compute / double(stamp_calls) > pol.spe_compute_ms_layer) { v = {"ALU DIET FIRST", "SPE compute per call over threshold", false, true, false}; return v; }
+            if (pollsPerCall >= pol.polls_per_call_tune) { v = {"TUNE POLLING FIRST", "polls/call >= threshold", true, false, false}; return v; }
             double wire = xfer_up_ms + poll_wait_ms + xfer_dn_ms, spe = ticks_ms(spe_total_ticks);
             double overhead = std::max(0.0, wire - spe) / std::max(1e-9, total_ms);
             double attnPerTok = host_attn_ms / double(std::max<uint64_t>(1, tokens));
