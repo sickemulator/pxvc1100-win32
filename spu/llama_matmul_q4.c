@@ -28,6 +28,15 @@ static const vec_uchar16 shuf_b5 = { 10,0x80,0x80,0x80, 10,0x80,0x80,0x80, 11,0x
 static const vec_uchar16 shuf_b6 = { 12,0x80,0x80,0x80, 12,0x80,0x80,0x80, 13,0x80,0x80,0x80, 13,0x80,0x80,0x80 };
 static const vec_uchar16 shuf_b7 = { 14,0x80,0x80,0x80, 14,0x80,0x80,0x80, 15,0x80,0x80,0x80, 15,0x80,0x80,0x80 };
 
+static const vec_uchar16 shuf_n0 = { 16,0x80,0x80,0x80, 0,0x80,0x80,0x80, 17,0x80,0x80,0x80, 1,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_n1 = { 18,0x80,0x80,0x80, 2,0x80,0x80,0x80, 19,0x80,0x80,0x80, 3,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_n2 = { 20,0x80,0x80,0x80, 4,0x80,0x80,0x80, 21,0x80,0x80,0x80, 5,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_n3 = { 22,0x80,0x80,0x80, 6,0x80,0x80,0x80, 23,0x80,0x80,0x80, 7,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_n4 = { 24,0x80,0x80,0x80, 8,0x80,0x80,0x80, 25,0x80,0x80,0x80, 9,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_n5 = { 26,0x80,0x80,0x80, 10,0x80,0x80,0x80, 27,0x80,0x80,0x80, 11,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_n6 = { 28,0x80,0x80,0x80, 12,0x80,0x80,0x80, 29,0x80,0x80,0x80, 13,0x80,0x80,0x80 };
+static const vec_uchar16 shuf_n7 = { 30,0x80,0x80,0x80, 14,0x80,0x80,0x80, 31,0x80,0x80,0x80, 15,0x80,0x80,0x80 };
+
 static inline float fast_silu(float x)
 {
     // Schraudolph + 1-step Taylor exp(-x) approximation (zero libm dependency)
@@ -39,45 +48,24 @@ static inline float fast_silu(float x)
     return x / (1.0f + u.f);
 }
 
-static inline float dot_q4_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n)
-{
-    unsigned int num_blocks   = n >> 5;
-    unsigned int scales_bytes = (num_blocks * 4u + 15u) & ~15u;
-    const float *scales       = (const float *)row_bytes;
-    const vec_uchar16 *qvecs  = (const vec_uchar16 *)(row_bytes + scales_bytes);
-
-    vec_float4 total  = spu_splats(0.0f);
-    vec_uint4  vshift = { 4u, 0u, 4u, 0u };
-    vec_uint4  vmask  = spu_splats(0xF0000000u);
-
-    for (unsigned int b = 0; b < num_blocks; ++b) {
-        vec_float4  vscale = spu_splats(scales[b]);
-        vec_uchar16 packed = qvecs[b];
-
-        vec_int4 i0 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b0), vshift), vmask);
-        vec_int4 i1 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b1), vshift), vmask);
-        vec_int4 i2 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b2), vshift), vmask);
-        vec_int4 i3 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b3), vshift), vmask);
-        vec_int4 i4 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b4), vshift), vmask);
-        vec_int4 i5 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b5), vshift), vmask);
-        vec_int4 i6 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b6), vshift), vmask);
-        vec_int4 i7 = (vec_int4)spu_and(spu_sl((vec_uint4)spu_shuffle(packed, packed, shuf_b7), vshift), vmask);
-
-        const vec_float4 *xb = vx + (b << 3);
-        vec_float4 bsum0 = spu_mul(spu_convtf(i0, 28), xb[0]);
-        vec_float4 bsum1 = spu_mul(spu_convtf(i1, 28), xb[1]);
-        bsum0 = spu_madd(spu_convtf(i2, 28), xb[2], bsum0);
-        bsum1 = spu_madd(spu_convtf(i3, 28), xb[3], bsum1);
-        bsum0 = spu_madd(spu_convtf(i4, 28), xb[4], bsum0);
-        bsum1 = spu_madd(spu_convtf(i5, 28), xb[5], bsum1);
-        bsum0 = spu_madd(spu_convtf(i6, 28), xb[6], bsum0);
-        bsum1 = spu_madd(spu_convtf(i7, 28), xb[7], bsum1);
-
-        total = spu_madd(spu_add(bsum0, bsum1), vscale, total);
+static inline float dot_q4_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n) {
+    if ((n & 31u) != 0u || (((unsigned int)(unsigned long)row_bytes) & 15u) != 0u) return 0.0f;
+    unsigned int nb = n >> 5, sb = (nb * 4u + 15u) & ~15u; const float *scales = (const float *)row_bytes; const vec_uchar16 *qv = (const vec_uchar16 *)(row_bytes + sb);
+    vec_float4 t0 = spu_splats(0.0f), t1 = spu_splats(0.0f); vec_uint4 vm = spu_splats(0xF0000000u); unsigned int b = 0;
+    for (; b + 1u < nb; b += 2u) {
+        vec_float4 s0 = spu_splats(scales[b]), s1 = spu_splats(scales[b+1u]); vec_uchar16 p0 = qv[b], p1 = qv[b+1u], h0 = (vec_uchar16)spu_sl((vec_uint4)p0, 4), h1 = (vec_uchar16)spu_sl((vec_uint4)p1, 4); const vec_float4 *xa = vx + (b<<3), *xb = xa + 8;
+        vec_float4 a0 = spu_mul(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n0),vm),28),xa[0]), a1 = spu_mul(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n1),vm),28),xa[1]);
+        vec_float4 c0 = spu_mul(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p1,h1,shuf_n0),vm),28),xb[0]), c1 = spu_mul(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p1,h1,shuf_n1),vm),28),xb[1]);
+        a0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n2),vm),28),xa[2],a0); a1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n3),vm),28),xa[3],a1);
+        c0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p1,h1,shuf_n2),vm),28),xb[2],c0); c1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p1,h1,shuf_n3),vm),28),xb[3],c1);
+        a0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n4),vm),28),xa[4],a0); a1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n5),vm),28),xa[5],a1);
+        c0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p1,h1,shuf_n4),vm),28),xb[4],c0); c1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p1,h1,shuf_n5),vm),28),xb[5],c1);
+        a0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n6),vm),28),xa[6],a0); a1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n7),vm),28),xa[7],a1);
+        c0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p1,h1,shuf_n6),vm),28),xb[6],c0); c1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p1,h1,shuf_n7),vm),28),xb[7],c1);
+        t0 = spu_madd(spu_add(a0,a1),s0,t0); t1 = spu_madd(spu_add(c0,c1),s1,t1);
     }
-
-    return spu_extract(total, 0) + spu_extract(total, 1)
-         + spu_extract(total, 2) + spu_extract(total, 3);
+    if (b < nb) { vec_float4 s0 = spu_splats(scales[b]); vec_uchar16 p0 = qv[b], h0 = (vec_uchar16)spu_sl((vec_uint4)p0, 4); const vec_float4 *xa = vx + (b<<3); vec_float4 a0 = spu_mul(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n0),vm),28),xa[0]), a1 = spu_mul(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n1),vm),28),xa[1]); a0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n2),vm),28),xa[2],a0); a1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n3),vm),28),xa[3],a1); a0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n4),vm),28),xa[4],a0); a1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n5),vm),28),xa[5],a1); a0 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n6),vm),28),xa[6],a0); a1 = spu_madd(spu_convtf((vec_int4)spu_and((vec_uint4)spu_shuffle(p0,h0,shuf_n7),vm),28),xa[7],a1); t0 = spu_madd(spu_add(a0,a1),s0,t0); }
+    t0 = spu_add(t0, t1); return spu_extract(t0,0) + spu_extract(t0,1) + spu_extract(t0,2) + spu_extract(t0,3);
 }
 
 static const vec_uchar16 iq4nl_lut = {
@@ -185,29 +173,28 @@ static inline void get_scale_min_k4(unsigned int j, const unsigned char *q, unsi
  * Q6_K (210B) & IQ4_XS (136B) are not multiples of 16B, so odd blocks require __builtin_memcpy to avoid SPU lqd truncation. */
 static inline float dot_q4k_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n) {
     if ((n & 255u) != 0u || (((unsigned int)(unsigned long)row_bytes) & 15u) != 0u) return 0.0f;
-    unsigned int nb = n >> 8; vec_float4 total = spu_splats(0.0f); vec_uchar16 nib = spu_splats((unsigned char)0x0Fu);
+    unsigned int nb = n >> 8; vec_float4 total = spu_splats(0.0f); vec_uint4 vm = spu_splats(0xF0000000u);
     for (unsigned int b = 0u; b < nb; ++b) {
         const unsigned char *blk = row_bytes + b * 144u; float d = spu_fp16_le_to_f32(blk[0], blk[1]), dm = spu_fp16_le_to_f32(blk[2], blk[3]);
         const unsigned char *sc = blk + 4; const vec_uchar16 *qv = (const vec_uchar16 *)(blk + 16); const vec_float4 *xb = vx + (b << 6);
         for (unsigned int g = 0u; g < 4u; ++g, xb += 16) {
             unsigned int is = g << 1; unsigned char sc1, m1, sc2, m2; get_scale_min_k4(is, sc, &sc1, &m1); get_scale_min_k4(is + 1u, sc, &sc2, &m2);
-            vec_uchar16 p0 = qv[is], p1 = qv[is + 1u], q0a = spu_and(p0, nib), q0b = spu_and(p1, nib);
-            vec_uchar16 q1a = spu_and((vec_uchar16)spu_rlmask((vec_uint4)p0, -4), nib), q1b = spu_and((vec_uchar16)spu_rlmask((vec_uint4)p1, -4), nib);
-            vec_float4 qx0 = spu_mul(spu_convtf((vec_uint4)spu_shuffle(q0a, q0a, shuf_q8_0), 24), xb[0]), sx0 = spu_add(xb[0], xb[1]);
-            qx0 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q0a, q0a, shuf_q8_1), 24), xb[1], qx0); qx0 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q0a, q0a, shuf_q8_2), 24), xb[2], qx0); sx0 = spu_add(sx0, xb[2]);
-            qx0 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q0a, q0a, shuf_q8_3), 24), xb[3], qx0); sx0 = spu_add(sx0, xb[3]); qx0 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q0b, q0b, shuf_q8_0), 24), xb[4], qx0); sx0 = spu_add(sx0, xb[4]);
-            qx0 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q0b, q0b, shuf_q8_1), 24), xb[5], qx0); sx0 = spu_add(sx0, xb[5]); qx0 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q0b, q0b, shuf_q8_2), 24), xb[6], qx0); sx0 = spu_add(sx0, xb[6]);
-            qx0 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q0b, q0b, shuf_q8_3), 24), xb[7], qx0); sx0 = spu_add(sx0, xb[7]);
-            vec_float4 qx1 = spu_mul(spu_convtf((vec_uint4)spu_shuffle(q1a, q1a, shuf_q8_0), 24), xb[8]), sx1 = spu_add(xb[8], xb[9]);
-            qx1 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q1a, q1a, shuf_q8_1), 24), xb[9], qx1); qx1 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q1a, q1a, shuf_q8_2), 24), xb[10], qx1); sx1 = spu_add(sx1, xb[10]);
-            qx1 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q1a, q1a, shuf_q8_3), 24), xb[11], qx1); sx1 = spu_add(sx1, xb[11]); qx1 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q1b, q1b, shuf_q8_0), 24), xb[12], qx1); sx1 = spu_add(sx1, xb[12]);
-            qx1 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q1b, q1b, shuf_q8_1), 24), xb[13], qx1); sx1 = spu_add(sx1, xb[13]); qx1 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q1b, q1b, shuf_q8_2), 24), xb[14], qx1); sx1 = spu_add(sx1, xb[14]);
-            qx1 = spu_madd(spu_convtf((vec_uint4)spu_shuffle(q1b, q1b, shuf_q8_3), 24), xb[15], qx1); sx1 = spu_add(sx1, xb[15]);
-            total = spu_madd(qx0, spu_splats(d * (float)sc1), total); total = spu_nmsub(sx0, spu_splats(dm * (float)m1), total);
-            total = spu_madd(qx1, spu_splats(d * (float)sc2), total); total = spu_nmsub(sx1, spu_splats(dm * (float)m2), total);
+            vec_uchar16 p0 = qv[is], p1 = qv[is + 1u], h0 = (vec_uchar16)spu_sl((vec_uint4)p0, 4), h1 = (vec_uchar16)spu_sl((vec_uint4)p1, 4);
+            vec_float4 qx0 = spu_mul(spu_convtf(spu_and((vec_uint4)spu_shuffle(h0,h0,shuf_q8_0),vm),28),xb[0]), sx0 = spu_add(xb[0],xb[1]);
+            qx0 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(h0,h0,shuf_q8_1),vm),28),xb[1],qx0); qx0 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(h0,h0,shuf_q8_2),vm),28),xb[2],qx0); sx0 = spu_add(sx0,xb[2]);
+            qx0 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(h0,h0,shuf_q8_3),vm),28),xb[3],qx0); sx0 = spu_add(sx0,xb[3]); qx0 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(h1,h1,shuf_q8_0),vm),28),xb[4],qx0); sx0 = spu_add(sx0,xb[4]);
+            qx0 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(h1,h1,shuf_q8_1),vm),28),xb[5],qx0); sx0 = spu_add(sx0,xb[5]); qx0 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(h1,h1,shuf_q8_2),vm),28),xb[6],qx0); sx0 = spu_add(sx0,xb[6]);
+            qx0 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(h1,h1,shuf_q8_3),vm),28),xb[7],qx0); sx0 = spu_add(sx0,xb[7]);
+            vec_float4 qx1 = spu_mul(spu_convtf(spu_and((vec_uint4)spu_shuffle(p0,p0,shuf_q8_0),vm),28),xb[8]), sx1 = spu_add(xb[8],xb[9]);
+            qx1 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(p0,p0,shuf_q8_1),vm),28),xb[9],qx1); qx1 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(p0,p0,shuf_q8_2),vm),28),xb[10],qx1); sx1 = spu_add(sx1,xb[10]);
+            qx1 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(p0,p0,shuf_q8_3),vm),28),xb[11],qx1); sx1 = spu_add(sx1,xb[11]); qx1 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(p1,p1,shuf_q8_0),vm),28),xb[12],qx1); sx1 = spu_add(sx1,xb[12]);
+            qx1 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(p1,p1,shuf_q8_1),vm),28),xb[13],qx1); sx1 = spu_add(sx1,xb[13]); qx1 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(p1,p1,shuf_q8_2),vm),28),xb[14],qx1); sx1 = spu_add(sx1,xb[14]);
+            qx1 = spu_madd(spu_convtf(spu_and((vec_uint4)spu_shuffle(p1,p1,shuf_q8_3),vm),28),xb[15],qx1); sx1 = spu_add(sx1,xb[15]);
+            total = spu_madd(qx0, spu_splats(d*(float)sc1), total); total = spu_nmsub(sx0, spu_splats(dm*(float)m1), total);
+            total = spu_madd(qx1, spu_splats(d*(float)sc2), total); total = spu_nmsub(sx1, spu_splats(dm*(float)m2), total);
         }
     }
-    return spu_extract(total, 0) + spu_extract(total, 1) + spu_extract(total, 2) + spu_extract(total, 3);
+    return spu_extract(total,0) + spu_extract(total,1) + spu_extract(total,2) + spu_extract(total,3);
 }
 static inline float dot_q6k_row(const unsigned char *row_bytes, const vec_float4 *vx, unsigned int n) {
     if ((n & 255u) != 0u || (((unsigned int)(unsigned long)row_bytes) & 15u) != 0u) return 0.0f;
