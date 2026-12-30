@@ -88,7 +88,9 @@ For dense attention at position $p$, work scales roughly as $2 \cdot n_{\text{la
 | `SmolLM2-135M-Instruct-Q4_K_M`, `PXVC_SPURS_REQUANT=0` | 16.94 | 59.05 | valid output; Q5_0/Q8_0 on CPU |
 | CPU only (`-ngl 0`) | 308.81 | 3.24 | AVX2 host reference |
 | `GGML_VK_DISABLE=1`, no `-dev` | ~21.7–22 | | Q5_0/Q8_0 on CPU |
-| Vulkan0 (RX 480) `SmolLM2-1.7B-Instruct-Q4_K_M` solo | 44.08–44.10 | 22.67–22.69 | 2 runs after warmup, exact match |
+
+| Vulkan0 (RX 480) `SmolLM2-1.7B-Instruct-Q4_K_M` solo (`-c 2048 -n 128`) | 41.21 | 24.08 | v0.2.67 Gate 2 target baseline (`temp=0`) |
+| SpursEngine0 `SmolLM2-135M-Instruct-Q4_0` solo (`-c 2048 -n 128`, `F5_LAYER`) | 5.35 | 185.55 | v0.2.67 Gate 1/2 draft baseline (`c = 7.71`) |
 
 Break-even: $\text{speedup} \approx E / (1 + k \cdot c)$, $E = (1 - \alpha^{k+1}) / (1 - \alpha)$,
 $c = \text{draft ms/tok} \div \text{target ms/tok}$. Need $c < \sim 0.3$.
@@ -106,8 +108,7 @@ Gate: first-divergence position plus target logprob margin, not "100% identical"
 | **Stage 2** | Stabilized inner test loop & host/XDR buffer separation | **DONE** | Host-backed `9.00 MB` compute scratch (`alloc_buffer`), XDR weight buffer (`alloc_buffer_n`), `PXVC_SPURS_REQUANT=0` accuracy fallback |
 | **Stage 3** | Single-dispatch `cmd = 5` (`F5_RAWFFN`) & parity/hit-rate check | **DONE** | `100%` hit rate (`1412 / 1412` FFN blocks across 30 layers), `swiglu = 0`, `Greedy exact match: True` |
 | **Stage 4** | Steps 1–2 feasibility gate, `PXVC_SPURS_EXTRA_OPS` (`ADD`/`RMS_NORM`/`MUL` + `K/V` batching), & `-c 512` vs. `-c 2048` scaling | **DONE** | Graph splits cut **2×** (`120` → `60`/tok), `perop` cut **2×** (`120` → `60`/tok via `RESHAPE`-skipping `K+V` batching), 100% `fused5` & `K/V` hit rate at both `-c 512` (`4.40 tok/s`, `220.2 ms/tok`) and `-c 2048` (`4.37 tok/s`, `221.5 ms/tok`, `+1.3 ms` attention delta) |
-| **Stage 5** | Multi-prompt speculative decoding benchmark (`Vulkan0` + `SpursEngine0`) | **BLOCKED ON STAGE 4** | Deferred until Stage 4 cuts `SpursEngine0` decode latency below `< 50 ms/tok` ($c < 0.3$ required for speculative speedup) |
-
+| **Stage 5** | Speculative decoding gate & draft quality (`Vulkan0` 1.7B + `SpursEngine0` 135M) | **RULED OUT (GATE 2)** | Target `41.21 tok/s` (`24.08 ms/tok`), draft `5.35 tok/s` (`185.55 ms/tok`) -> $c = 7.71 > 1.0$ (infeasible at current draft speed; break-even needs `41 tok/s` at $\alpha = 1$, `138 tok/s` at $c < 0.3$). 10-prompt `--spec-draft-n-max 4` draft quality: $\alpha = 43.71\%$ (`278/636`, $E = 2.75$). Note: 135M runs faster on host CPU (`175–205+ tok/s`), so the card's value is VRAM/CPU offload rather than speed |
 | **Stage 6** | Full-layer `F5_LAYER` fusion (`wo` + residuals + `RMSNorm` + SwiGLU), `cmd == 6` / `step == 1` prefill stride fix, & asymmetric `d = mx / -8.0f` `Q4_0` quantizer | **DONE** | `test_layer_fused` `rel_l2 = 1.39e-05`; 4-token `Q4_K` prefill `token[3]` `max_err = 0.00e+00`; `SmolLM-135M-Q4_0` matches CPU top-1/logprobs (`5.34 tok/s`); `SmolLM2-135M-Instruct-Q4_K_M` 210/210 tensors coherent (`5.01 tok/s` fused vs. `3.62 tok/s` un-fused, `+38.4%`, exact fused-vs-unfused logprob `-0.9779`) |
 
 ### Key Technical Handover Notes for Next Session
