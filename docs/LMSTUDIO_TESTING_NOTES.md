@@ -50,3 +50,23 @@ Tested against LM Studio runtime `llama.cpp-win-x86_64-spursengine-gpu-avx2-2.90
    * **Symptom:** `llama-server.exe` pops up a Windows `STATUS_DLL_NOT_FOUND` dialog claiming `ggml-spursengine.dll` was not found, even after `ggml-spursengine.dll` later compiles cleanly.
    * **Cause:** In the two-DLL backend layout (`ggml_llamacpp.dll` linking directly against `ggml-spursengine.dll`), a failed `g++ -o ...` command deletes its target DLL on error. If `ggml_llamacpp.dll` is built while `ggml-spursengine.dll` is missing (or not re-linked after `ggml-spursengine.dll` is restored), `ggml_llamacpp.dll` either fails to emit (`ld.exe: cannot find ...\ggml-spursengine.dll`) or points to a broken/missing import table.
    * **Fix:** Always check `$LASTEXITCODE -ne 0` immediately after every `g++` invocation, verify both `ggml-spursengine.dll` and `ggml_llamacpp.dll` exist in the runtime directory (`Get-ChildItem "$lmDir\ggml*.dll"`), and rebuild `ggml_llamacpp.dll` whenever `ggml-spursengine.dll` is recreated.
+
+## Decode Cost Model & Prioritized Optimization Roadmap (`SpursEngine0`)
+
+$$T_{\text{token}} \approx T_{\text{dispatch}} + T_{\text{weight\_compute}} + T_{\text{attention}} + T_{\text{wcls}} + T_{\text{host}}$$
+
+For dense attention at position $p$, work scales roughly as $2 \cdot n_{\text{layers}} \cdot n_{\text{heads}} \cdot (p + 1) \cdot d_{\text{head}}$ multiply-accumulates (with GQA, KV-read bandwidth tracks $n_{\text{kv\_heads}}$). Weight projections stay large and fixed per token, so always profile **both short and long contexts** to see which term actually dominates.
+
+1. **Profile transport, polling, and `fused5` hit rate first.**
+   * Measure `fused5` upload/poll/download overhead, SPE phase splits, `perop_calls` vs. `fused5_calls`, and host attention/`wcls` share before touching SPU kernels.
+   * If polling or dispatch dominates, tune backoff/polling or fix `normEaCache` / tensor-setter gaps rather than rewriting math.
+2. **Coalesce existing PCIe/IOCTL dispatches before adding new fusion.**
+   * Keep Q/K/V and gate/up batching on their existing paths, verify `fused5` matches 7-node decode subgraphs without `xdrNorm` / buffer-pointer mismatches, and keep prompt prefill on a separate multi-row path rather than forcing single-token decode assumptions onto it.
+3. **Treat quantization and `fast_silu` as explicit quality/latency gates.**
+   * Quantized weights and SPU `fast_silu` shift numerical behavior; pair any `tok/s` check with **relative $L_2$ error, top-1 agreement, and log-prob parity** against CPU before swapping `exp`, `sqrt`, or `softmax` approximations.
+4. **Gate host `wcls` work on measured share.**
+   * Keep output rows contiguous and avoid OpenMP overhead on small $M$ (where decode is memory-bandwidth bound); only invest in batched GEMM/packing if prefill or `wcls` shows up as a real bottleneck.
+5. **Benchmark KV cache layout with exact outputs.**
+   * Compare token-major vs. head-major layouts at matching short and long contexts (write locality vs. read stride) only after confirming attention is not dwarfed by dispatch or weight streaming.
+6. **Defer RoPE and online softmax prototypes until active and profiled.**
+   * Online softmax $(m, \ell, a)$ is mathematically equivalent up to rounding, but sequential accumulation can lose to SIMD passes; likewise, precomputing $\omega_i = \theta^{-2i/d_{\text{head}}}$ and per-position $(c_i, s_i)$ only pays off once `GGML_OP_ROPE` is re-enabled on `SpursEngine0` and proven hot.
