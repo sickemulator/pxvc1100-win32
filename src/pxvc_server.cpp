@@ -548,15 +548,18 @@ struct UnifiedTokenizer {
     }
 
     bool load_bin(const char* path, int vocab_size) {
+        if (!path || vocab_size <= 0 || vocab_size > 2000000) return false;
         std::ifstream f(path, std::ios::binary);
         if (!f) return false;
-        int maxLen = 0; f.read(reinterpret_cast<char*>(&maxLen), 4);
-        vocab.resize(vocab_size); scores.resize(vocab_size);
+        int maxLen = 0;
+        if (!f.read(reinterpret_cast<char*>(&maxLen), 4) || maxLen <= 0 || maxLen > 65536) return false;
+        vocab.resize(size_t(vocab_size)); scores.resize(size_t(vocab_size));
         for (int i = 0; i < vocab_size; ++i) {
             int len = 0;
-            f.read(reinterpret_cast<char*>(&scores[i]), 4);
-            f.read(reinterpret_cast<char*>(&len), 4);
-            vocab[i].resize(len); f.read(&vocab[i][0], len);
+            if (!f.read(reinterpret_cast<char*>(&scores[i]), 4)) return false;
+            if (!f.read(reinterpret_cast<char*>(&len), 4) || len < 0 || len > maxLen) return false;
+            vocab[i].resize(size_t(len));
+            if (len > 0 && !f.read(&vocab[i][0], len)) return false;
         }
         isGguf = false; build_index(); return true;
     }
