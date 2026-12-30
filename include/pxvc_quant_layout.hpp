@@ -1,5 +1,7 @@
 #pragma once
 #include <cstddef>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -86,6 +88,22 @@ inline bool repack_quant_row(const SpursQuantFormat& fmt, const uint8_t* srcRow,
     }
     std::memcpy(dstRow, srcRow, fmt.raw_row_bytes(cols));
     return true;
+}
+
+inline void pack_q4_0_from_f32(const float* blk, uint8_t* scaleDst, uint8_t* qDst) {
+    float amax = 0.f, mx = 0.f;
+    for (int k = 0; k < 32; ++k) {
+        float a = std::fabs(blk[k]);
+        if (a > amax) { amax = a; mx = blk[k]; }
+    }
+    float d = amax / 8.0f, inv = (d > 0.f) ? 1.0f / d : 0.f;
+    uint32_t u; std::memcpy(&u, &d, 4); u = _byteswap_ulong(u);
+    std::memcpy(scaleDst, &u, 4);
+    for (int k = 0; k < 16; ++k) {
+        int lo = std::clamp(int(blk[2*k]     * inv + 8.5f), 0, 15);
+        int hi = std::clamp(int(blk[2*k + 1] * inv + 8.5f), 0, 15);
+        qDst[k] = uint8_t(((lo - 8) & 0xF) | (((hi - 8) & 0xF) << 4));
+    }
 }
 
 } // namespace pxvc

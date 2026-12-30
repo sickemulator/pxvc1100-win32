@@ -23,7 +23,7 @@ constexpr uint32_t MAX_DIM    = 2048;
 constexpr uint32_t MAX_OUT    = 16384;
 constexpr uint32_t MAX_M      = 32;
 
-inline uint32_t f2be(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+inline uint32_t f2be(float f) { uint32_t u; std::memcpy(&u, &f, 4); return _byteswap_ulong(u); }
 inline uint32_t kquant_row_stride(uint32_t n, uint32_t blkBytes) { return (((n >> 8) * blkBytes) + 15u) & ~15u; }
 inline uint32_t q4_row_stride(uint32_t n) {
     uint32_t sb = ((n >> 5) * 4u + 15u) & ~15u;
@@ -284,15 +284,7 @@ bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_
             uint8_t* qDst     = dstRow + scalesBytes;
             for (uint32_t b = 0; b < numBlocks; ++b) {
                 const float* blk = wRow + b * 32;
-                float amax = 0.0f;
-                for (int k = 0; k < 32; ++k) amax = std::max(amax, std::fabs(blk[k]));
-                float scale = amax / 7.0f, inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-                uint32_t beScale = f2be(scale); std::memcpy(dstRow + b * 4, &beScale, 4);
-                for (int k = 0; k < 16; ++k) {
-                    int lo = std::clamp(int(std::lrintf(blk[2 * k]     * inv)), -8, 7) & 0x0F;
-                    int hi = std::clamp(int(std::lrintf(blk[2 * k + 1] * inv)), -8, 7) & 0x0F;
-                    qDst[b * 16 + k] = uint8_t(lo | (hi << 4));
-                }
+                pxvc::pack_q4_0_from_f32(blk, dstRow + b * 4, qDst + b * 16);
             }
         }
         if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride),

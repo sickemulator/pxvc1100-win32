@@ -70,3 +70,24 @@ For dense attention at position $p$, work scales roughly as $2 \cdot n_{\text{la
    * Compare token-major vs. head-major layouts at matching short and long contexts (write locality vs. read stride) only after confirming attention is not dwarfed by dispatch or weight streaming.
 6. **Defer RoPE and online softmax prototypes until active and profiled.**
    * Online softmax $(m, \ell, a)$ is mathematically equivalent up to rounding, but sequential accumulation can lose to SIMD passes; likewise, precomputing $\omega_i = \theta^{-2i/d_{\text{head}}}$ and per-position $(c_i, s_i)$ only pays off once `GGML_OP_ROPE` is re-enabled on `SpursEngine0` and proven hot.
+
+## Draft-model feasibility (Steps 1–2), SmolLM2-135M Q4_K_M
+
+| Config | tok/s | ms/tok | Note |
+|---|---|---|---|
+| Standalone CLI, v0.2.6 (fused5, vector K-quants) | 14.71 | 68 | best case |
+| LM Studio `-dev SpursEngine0`, per-op | 3.66 | 273 | 30 tensors resident |
+| LM Studio `-dev SpursEngine0`, fused | 4.39 | 228 | 30 tensors resident |
+| Same, 210/210 tensors, `PXVC_SPURS_NO_FUSED5=1` (pre-f2be fix) | 3.50 | 286 | INVALID output (`f2be` LE bug) |
+| Same, fused (pre-f2be fix) | 4.04 | 247 | INVALID output (`f2be` LE bug) |
+| Pure `Q4_0` (`SmolLM2-135M-Instruct-Q4_0`), fused5, 210/210 | 4.22 | 236.76 | valid output; 250 graph splits/tok |
+| `SmolLM2-135M-Instruct-Q4_K_M`, `PXVC_SPURS_REQUANT=0` | 16.94 | 59.05 | valid output; Q5_0/Q8_0 on CPU |
+| CPU only (`-ngl 0`) | 308.81 | 3.24 | AVX2 host reference |
+| `GGML_VK_DISABLE=1`, no `-dev` | ~21.7–22 | | Q5_0/Q8_0 on CPU |
+| Vulkan0 (RX 480) `SmolLM2-1.7B-Instruct-Q4_K_M` solo | 44.08–44.10 | 22.67–22.69 | 2 runs after warmup, exact match |
+
+Break-even: $\text{speedup} \approx E / (1 + k \cdot c)$, $E = (1 - \alpha^{k+1}) / (1 - \alpha)$,
+$c = \text{draft ms/tok} \div \text{target ms/tok}$. Need $c < \sim 0.3$.
+With measured Vulkan0 target (`22.69 ms/tok`), $c \approx 3.0$ (CLI draft `68 ms`) and $c \approx 10.44$ (LM Studio draft `236.76 ms`) — slowdown at any $\alpha$ until `ggml` graph-split overhead (`250` splits/tok) is reduced.
+
+Gate: first-divergence position plus target logprob margin, not "100% identical" (batched verify changes FP order).
