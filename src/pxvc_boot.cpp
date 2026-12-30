@@ -36,9 +36,8 @@ void dump_ioctl(pxvc::Device& dev, DWORD code, DWORD expectedBytes) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* fwPath = (argc > 1)
-        ? argv[1]
-        : "C:\\SpursEngine\\libexec\\leadtek\\spurs_engine.img";
+    std::string fwStr = pxvc::resolve_firmware((argc > 1) ? argv[1] : "");
+    const char* fwPath = fwStr.c_str();
 
     pxvc::Device dev;
     if (!dev.open(0)) {

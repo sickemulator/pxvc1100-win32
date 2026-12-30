@@ -225,7 +225,7 @@ public:
         return x.cmd.status & 0xFF;
     }
 
-    bool boot_if_needed(const char* fw_path = "C:\\SpursEngine\\libexec\\leadtek\\spurs_engine.img") {
+    bool boot_if_needed(const char* fw_path = nullptr) {
         // Test if SP3 runtime is already alive before re-uploading firmware
         SpursCmd probe{};
         probe.op  = SP3_VERSION;
@@ -234,7 +234,8 @@ public:
             return true;
         }
 
-        std::ifstream fw(fw_path, std::ios::binary | std::ios::ate);
+        std::string resolvedFw = (fw_path && fw_path[0] != '\0') ? std::string(fw_path) : resolve_firmware();
+        std::ifstream fw(resolvedFw, std::ios::binary | std::ios::ate);
         if (!fw) return false;
         std::streamsize sz = fw.tellg();
         if (sz <= 0x40) return false;
@@ -333,4 +334,12 @@ inline std::string resolve_asset(const std::string& explicitPath, const char* en
     return fileName;
 }
 
+inline std::string resolve_firmware(const std::string& explicitPath = "") {
+    std::string found = resolve_asset(explicitPath, "SPURS_FW_PATH", "firmware", "spurs_engine.img");
+    std::ifstream f(found, std::ios::binary);
+    if (f.good()) return found;
+    const char* sysDrive = std::getenv("SystemDrive");
+    std::string root = (sysDrive && sysDrive[0] != '\0') ? std::string(sysDrive) : std::string("C:");
+    return root + "\\SpursEngine\\libexec\\leadtek\\spurs_engine.img";
+}
 } // namespace pxvc
