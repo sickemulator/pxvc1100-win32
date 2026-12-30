@@ -35,10 +35,14 @@ static std::string resolve_spurs_elf_path() {
                 if (GetFileAttributesA(localElf.c_str()) != INVALID_FILE_ATTRIBUTES) {
                     return localElf;
                 }
+                std::string subElf = dir.substr(0, pos + 1) + "spu\\llama_matmul_q4.elf";
+                if (GetFileAttributesA(subElf.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    return subElf;
+                }
             }
         }
     }
-    return "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
+    return "spu\\llama_matmul_q4.elf";
 }
 
 struct SpursDeviceContext { ggml_backend_spurs_t ctx = nullptr; };
