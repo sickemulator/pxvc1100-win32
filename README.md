@@ -44,6 +44,12 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 
 ---
 
+### What's New in v0.2.67
+
+- **Full-Layer `F5_LAYER` Fusion (`ggml_backend_spurs_layer_fused`):** Folded `wo` + residual1 + `RMSNorm` + `gate` + `up` + `SwiGLU` + `down` + residual2 into a single `cmd = 5` (`F5_LAYER = 1u`) PCIe dispatch per layer with unshared-consumer validation (`spurs_nodes_unshared`), 4-SPE barrier fault latching (`fused5_latched_off`), and single-layer hardware verification (`tests/test_layer_fused.cpp`, `rel_l2 = 1.39e-05`), boosting `SmolLM-135M-Q4_0` decode to **5.34 tok/s** (`+21.4%`) and `SmolLM2-135M-Instruct-Q4_K_M` (`210/210` XDR tensors) to **5.01 tok/s** (`+38.4%` vs. un-fused `3.62 tok/s`).
+- **Multi-Token Prefill & K-Quant Tile Addressing Fix (`cmd == 6` / `step == 1`):** Fixed dense per-tile activation/output addressing (`(t0 & ~3u) * xStrideBytes + (t0 & 3u) * cols * 4u`) across `mul_mat` and `mul_mat_batch` so multi-token prefill works identically for both 4-token tiled `Q4_0` (`cmd == 6`) and single-token-step K-quants (`Q4_K`, `Q6_K`, `Q5_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`), verified by `tests/test_quant_golden.cpp` (`Q4_K` 4-token prefill `token[3]` `max_err = 0.00e+00`).
+- **Asymmetric `Q4_0` Quantizer & Guarded Host Elementwise Ops (`PXVC_SPURS_EXTRA_OPS`):** Switched `pxvc::pack_q4_0_from_f32()` to GGML's signed `d = mx / -8.0f` scale with portable `__builtin_bswap32`, added `RESHAPE`/`VIEW`-skipping `K+V` batch coalescing, and verified host-accessible `ADD` / `RMS_NORM` / `MUL` / `ROPE` parity against `ggml-cpu.dll` (`tests/test_extra_ops.cpp`, `max_err = 1.19e-07`).
+
 ### What's New in v0.2.66 (Published Release)
 
 - **Single-Dispatch `cmd = 5` (`F5_RAWFFN`) & Native SPU `Q8_0` (`qtype = 6`):** Wired `ggml_backend_spurs_ffn_fused()` directly to the Cell SPE `cmd = 5` (`F5_LAYER | F5_SKIPWO | F5_RAWFFN`) kernel using `ctx->xdrJob + 16384u` as the 32 KiB XDR scratch/barrier window (`100%` FFN fusion hit rate across all 30 layers), and added native Cell SPE `Q8_0` (`dot_q8_row`, `qtype = 6`) support without double quantization.
