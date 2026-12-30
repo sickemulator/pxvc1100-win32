@@ -277,7 +277,7 @@ bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_
                 float amax = 0.0f;
                 for (int k = 0; k < 32; ++k) amax = std::max(amax, std::fabs(blk[k]));
                 float scale = amax / 7.0f, inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-                put_be32(dstRow + b * 4, f2be(scale));
+                uint32_t beScale = f2be(scale); std::memcpy(dstRow + b * 4, &beScale, 4);
                 for (int k = 0; k < 16; ++k) {
                     int lo = std::clamp(int(std::lrintf(blk[2 * k]     * inv)), -8, 7) & 0x0F;
                     int hi = std::clamp(int(std::lrintf(blk[2 * k + 1] * inv)), -8, 7) & 0x0F;
@@ -494,4 +494,19 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
     return true;
 }
 
+
 } // extern "C"
+
+bool ggml_backend_spurs_fused5_enabled(ggml_backend_spurs_t) {
+    const char* v = std::getenv("PXVC_SPURS_NO_FUSED5");
+    return !(v && v[0] == '1');
+}
+
+bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id, size_t gate_offset,
+                                  uint32_t up_buf_id, size_t up_offset, uint32_t down_buf_id, size_t down_offset,
+                                  const float*, float, const float* x, float* y, uint32_t cols, uint32_t inter) {
+    if (!ctx || !x || !y) return false;
+    std::vector<float> hidden(inter);
+    if (!ggml_backend_spurs_swiglu_q4(ctx, gate_buf_id, gate_offset, up_buf_id, up_offset, x, hidden.data(), cols, inter)) return false;
+    return ggml_backend_spurs_mul_mat(ctx, down_buf_id, down_offset, hidden.data(), y, inter, cols, 1u);
+}

@@ -1,0 +1,52 @@
+## 11. Testing `llama-server` and LM Studio on Windows: pitfalls
+
+Tested against LM Studio runtime `llama.cpp-win-x86_64-spursengine-gpu-avx2-2.90.0` (`SmolLM2-135M-Instruct-Q4_K_M.gguf`). Six mistakes cost time when testing the `SpursEngine0` backend from PowerShell. Each has a cause and a pattern that avoids it.
+
+1. **Stale processes hold the device or the DLL.**
+   * **Symptom:** `install_lmstudio.ps1` cannot overwrite `ggml-spursengine.dll`, or a new `llama-server.exe` exits at once or meets an old server on port `18080`.
+   * **Cause:** `pxvc_server`, `pxvc_tray`, or a child worker spawned by `llama-server.exe` still holds the PxVC1100 handle or the DLL.
+   * **Fix:** Stop gracefully first, then by name: `Stop-Process -Name pxvc_server,llama-server,pxvc_tray -Force -ErrorAction SilentlyContinue`. Note that a force-kill skips `ggml_backend_spurs_free()`, so SPE threads and XDR allocations are not torn down cleanly and shutdown profile output is lost (see 4).
+
+2. **The server may pick `Vulkan0` (or CPU) instead of `SpursEngine0`.**
+   * **Symptom:** `-ngl 99` runs at 190 to 670 tok/s with no `[ggml-spurs]` graph dispatches.
+   * **Cause:** With `Vulkan0` and `SpursEngine0` both present, `Vulkan0` wins unless excluded; in runtime `2.90.0`, `--device SpursEngine0` still fell back to CPU/Vulkan (`189–251 tok/s`).
+   * **Fix:** Set `$env:GGML_VK_DISABLE = "1"` (or isolate `ggml-vulkan.dll` in the test runtime directory) alongside `-fit off -ngl 99` (see 8), clear `Env:\GGML_VK_DISABLE` afterward, and confirm the startup log shows `[ggml-spurs] Initialized 4-SPE backend`, a ~1.0 s weight-upload load time, and decode in the `SpursEngine0` band (`~21–25 tok/s` target against the `14.71 tok/s` standalone / `21.97 tok/s` baseline reference points on SmolLM2-135M).
+
+3. **Poll `/health`, do not sleep a fixed time.**
+   * **Symptom:** A request right after `Start-Sleep -Seconds 3` returns `HTTP 503: Loading model`.
+   * **Cause:** Uploading quantized weights (`68 MiB` for SmolLM2-135M `Q4_K_M`, up to the `94 MiB` budget) over PCIe takes ~3–4 seconds.
+   * **Fix:** Use a bounded loop on `/health` until `status` is `"ok"`, leaving early if `$srv.HasExited`:
+     ```powershell
+     \$base = "http" + "://127.0.0.1" + ":18080"
+     for (w = 0; w -lt 40 -and -not srv.HasExited; w++) {
+         Start-Sleep -Milliseconds 500
+         try { if ((Invoke-RestMethod "\$base/health").status -eq "ok") { break } } catch {}
+     }
+     ```
+
+4. **Redirected output is buffered, and force-killing loses the counters.**
+   * **Symptom:** `-RedirectStandardOutput` files are empty after `Stop-Process -Force`.
+   * **Cause:** The C runtime fully buffers redirected `stdout` until exit, and a force-kill never flushes it. `[ggml-spurs prof]` is printed only inside `ggml_backend_spurs_free()`, so a killed server never shows it (`setvbuf(stdout, ...)` inside `ggml-spursengine.dll` only affects the DLL's own CRT instance).
+   * **Fix:** Run with `-NoNewWindow` so unbuffered `stderr` prints to the console, or write diagnostics via `fopen`/`fflush`/`fclose` using forward-slash paths. Better: add an environment variable (for example `PXVC_SPURS_PROF_EVERY=N`) that prints counters periodically or after each request.
+
+5. **`.NET` file APIs ignore `Set-Location`.**
+   * **Symptom:** `[IO.File]::WriteAllText("_test.cpp", ...)` writes to the user's home folder, and `g++` reports that the file does not exist.
+   * **Cause:** `.NET` resolves relative paths against `[Environment]::CurrentDirectory`, which `Set-Location` does not change.
+   * **Fix:** Wrap paths in `Join-Path (Get-Location).Path "file"`, or set `[Environment]::CurrentDirectory = (Get-Location).Path` once.
+
+6. **Log the real op sequence before writing a graph matcher.**
+   * **Symptom:** A multi-node matcher never fires although every op appears supported.
+   * **Cause:** The `llama.cpp` scheduler splits the graph wherever `supports_op` returns `false`, and the nodes a split contains (and their order) depend on the runtime version (`2.90.0`) and on whether it is a warm-up or a decode pass.
+   * **Fix:** Log `cgraph->n_nodes` and `ggml_op_name(node->op)` for each split on `SpursEngine0` first, then write the matcher against what actually appears. Also verify whether weights such as `ffn_norm` sit in a Spurs buffer (their `data` pointer is then XDR-backed rather than host memory, which must be validated alongside `xdrNorm` / `normEaCache` across multi-turn LM Studio sessions before enabling `fused5`) and whether matched intermediate nodes are read outside the match.
+7. **`llama-server.exe` detaches DLL `stdout`/`stderr` handles in its inference worker.**
+   * **Symptom:** `std::printf` and `std::fprintf(stderr, ...)` inside `ggml-spursengine.dll` appear during `--list-devices` (`[ggml-spurs] Initialized ...`), yet produce zero console or redirected lines once the HTTP server worker handles requests.
+   * **Cause:** `llama-server.exe` (`2.90.0`) rebinds its own logger/console handles in the server worker, leaving the DLL's separate UCRT `stdout`/`stderr` file descriptors detached (`fileno == -1`).
+   * **Fix:** For live diagnostics inside `ggml-spursengine.dll`, write directly via Win32 `CreateFileA(..., FILE_APPEND_DATA, ...)` + `WriteFile` + `CloseHandle` (or `OutputDebugStringA`) instead of `printf`/`fprintf(stderr)`, and delete the trace file after reading.
+8. **`common_fit_params` skips `94 MiB` `SpursEngine0` unless `-fit off` is passed.**
+   * **Symptom:** `llama-server.exe` logs `W common_fit_params: failed to fit params to free device memory` and offloads 0 weight layers (or only tiny activation ops like `RMS_NORM`), running at CPU speed (`~175–205 tok/s`) with a fast ~0.25 s load time instead of the ~1.0 s XDR weight upload.
+   * **Cause:** In `llama.cpp` `2.90.0`, `--fit` defaults to `on` with `--fit-target` = `1024 MiB` per device. Because `SpursEngine0` reports `94 MiB` total XDR budget (`94 MiB < 1024 MiB`), auto-fit leaves `0 MiB` usable unless disabled. Also note that in `2.90.0`, `-dev SpursEngine0` alone did not offload weight buffers, whereas `$env:GGML_VK_DISABLE = "1"` with `-fit off -ngl 99` offloaded all 30 layers to `SpursEngine0` (`~21–22 tok/s` decode).
+   * **Fix:** Pass `-fit off -ngl 99` alongside `$env:GGML_VK_DISABLE = "1"` (or isolated `ggml-vulkan.dll`) when benchmarking `SpursEngine0` in `llama-server.exe`. Confirm model load takes ~1.0 s (plus `[ggml-spurs] alloc` lines); a ~0.25 s load means weights stayed on CPU. *Unverified alternative:* setting `--fit-target` below `94` MiB (e.g., `--fit-target 16`) instead of `-fit off`.
+9. **A failed `g++` link removes the output DLL and breaks downstream `ggml_llamacpp.dll` silently.**
+   * **Symptom:** `llama-server.exe` pops up a Windows `STATUS_DLL_NOT_FOUND` dialog claiming `ggml-spursengine.dll` was not found, even after `ggml-spursengine.dll` later compiles cleanly.
+   * **Cause:** In the two-DLL backend layout (`ggml_llamacpp.dll` linking directly against `ggml-spursengine.dll`), a failed `g++ -o ...` command deletes its target DLL on error. If `ggml_llamacpp.dll` is built while `ggml-spursengine.dll` is missing (or not re-linked after `ggml-spursengine.dll` is restored), `ggml_llamacpp.dll` either fails to emit (`ld.exe: cannot find ...\ggml-spursengine.dll`) or points to a broken/missing import table.
+   * **Fix:** Always check `$LASTEXITCODE -ne 0` immediately after every `g++` invocation, verify both `ggml-spursengine.dll` and `ggml_llamacpp.dll` exist in the runtime directory (`Get-ChildItem "$lmDir\ggml*.dll"`), and rebuild `ggml_llamacpp.dll` whenever `ggml-spursengine.dll` is recreated.
