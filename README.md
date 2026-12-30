@@ -102,7 +102,7 @@ Compile with MSYS2 UCRT64 `g++` (`-O2 -march=native -fopenmp -std=c++20`) and th
 
 ```powershell
 # 1. Cell SPU Q4_0 / Q8_0 / FP32 kernels (WSL Debian /opt/cell/toolchain)
-wsl -d Debian /opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.c -o /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.elf
+wsl -d Debian bash -lc '/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 "$(wslpath -u "$PWD")/spu/llama_matmul_q4.c" -o "$(wslpath -u "$PWD")/spu/llama_matmul_q4.elf"'
 
 # 2. Llama2 .bin CLI runner (supports --fused5 --host-wcls --q8)
 g++ -O2 -march=native -fopenmp -std=c++20 -Iinclude src/pxvc_llama.cpp -o pxvc_llama.exe -lsetupapi
