@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $PSScriptRoot
-$version  = "0.2.6"
+$version  = "0.2.65"
 $baseVer  = "2.90.0"
 $relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
 $zipPath  = "$relDir.zip"
@@ -57,7 +57,7 @@ if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
 g++ -O2 -march=native -fopenmp -std=c++20 -static -I"$root\include" "$root\src\pxvc_server.cpp" -o "$root\pxvc_server.exe" -lsetupapi -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "pxvc_server.exe build failed" }
 
-Write-Host "3. Staging minimal 0.2.6 server + LM Studio runtime payload..."
+Write-Host "3. Staging minimal 0.2.65 server + LM Studio runtime payload..."
 if (Test-Path $relDir) { Remove-Item $relDir -Recurse -Force }
 $subDirs = @("spu", "docs", "src", "include", "llama.cpp-backend\ggml-spursengine", "lmstudio-extension")
 foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d" | Out-Null }
@@ -66,13 +66,13 @@ foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d
 Copy-Item "$root\pxvc_server.exe", "$root\pxvc_tray.exe" "$relDir\" -Force
 Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.elf", "$root\spu\llama_matmul_q8.elf" "$relDir\spu\" -Force
-Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c" "$relDir\spu\" -Force
+Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c", "$root\spu\f5_plan.h" "$relDir\spu\" -Force
 
 # LM Studio backend source & hardened installer
 $plugFiles = @("install_lmstudio.ps1", "CMakeLists.txt", "ggml-spursengine.cpp", "ggml-spursengine.h")
 foreach ($pf in $plugFiles) { Copy-Item "$root\llama.cpp-backend\ggml-spursengine\$pf" "$relDir\llama.cpp-backend\ggml-spursengine\" -Force }
 Copy-Item "$root\src\ggml_spursengine.cpp" "$relDir\src\" -Force
-$incFiles = @("ggml_spursengine.h", "pxvc_transport.hpp", "pxvc_kquants.hpp", "pxvc_telemetry.hpp")
+$incFiles = @("ggml_spursengine.h", "pxvc_transport.hpp", "pxvc_kquants.hpp", "pxvc_quant_layout.hpp", "pxvc_prof.hpp", "pxvc_telemetry.hpp")
 foreach ($if in $incFiles) { Copy-Item "$root\include\$if" "$relDir\include\" -Force }
 
 # Prebuilt LM Studio extension DLLs + hardened install_release.ps1

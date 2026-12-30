@@ -44,11 +44,16 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 
 ---
 
+### What's New in v0.2.65 (Published Release)
+
+* **GGML Backend Loader & K-Quant Stride Fixes (`ggml-spursengine.dll`):** Supported zero-size loader probe buffers in `spurs_buft_alloc_buffer()`, enforced 128-byte aligned K-quant row strides and chunked `offset != 0` XDR uploads, and added zero-copy `VIEW`/`RESHAPE` plus standalone `GGML_OP_GLU` fallback (`docs/LMSTUDIO_TESTING_NOTES.md`).
+* **`F5_RAWFFN` / `F5_SKIPWO` SPU Kernel Mode (`spu/llama_matmul_q4.c`, `spu/f5_plan.h`):** Added standalone 3-projection FFN mode (`cmd = 5` with `F5_RAWFFN`) and separate `w3_ea` addressing, verified via `tests/test_f5_skipwo.cpp` (`worst = 0 PASS`).
+* **Portability & Parser Security Hardening:** Replaced all hardcoded project/toolchain/firmware paths with `pxvc::resolve_asset()` / `pxvc::resolve_firmware()` and environment overrides (`SPURS_ELF_PATH`, `SPURS_FW_PATH`, `LLAMA_CPP_ROOT`, `MSYS2_ROOT`, `WSL_DISTRO`), switched CLI tools to `SetupDi` interface discovery, added strict GGUF & legacy tokenizer bounds checks, and looped Winsock `send()` in `pxvc_server.cpp`.
+
 ### What's New in v0.2.51 (Published Release)
 - **Unified Quantization Layout (`include/pxvc_quant_layout.hpp`):** Single `kSpursQuantFormats` descriptor table shared across `ggml-spursengine.dll`, `pxvc_server.exe`, and `pxvc_gguf.exe` with 128-byte aligned row strides and explicit `[quant]` path logging.
 - **Native `Q5_K` & K-Quant `fused5` (`cmd = 5`):** Added native Cell SPE `Q5_K` (176 B / 256 weights) microcode, enabled native K-quant/IQ4 matrices inside `cmd = 5` cross-layer fusion with uniform layer qtype verification and native `wclsOff` registration, and fixed `Q4_0` nibble repacking and `IQ4_XS` 16-byte SPU vector alignment.
 - **Hardware, Transport & HTTP Security Hardening:** Checked all PCIe DMA `dev.xfer` calls, added 32-bit XDR offset/allocation overflow guards, skipped `free_xdr` on wedged SPEs, rejected non-approved `Origin` headers on state-changing `POST` requests with HTTP `403`, added opt-in `--log-prompts` redaction, and verified all 6 native formats via `tests/test_quant_golden.cpp`.
-
 ### What's New in v0.2.6 (Published Release)
 - **4-Wide SPU SIMD K-Quant Vectorization (`spu/llama_matmul_q4.c`):** Vectorized `dot_q4k_row`, `dot_q6k_row`, and `dot_q5k_row` using `spu_shuffle`, `spu_convtf`, and `spu_madd` with algebraic `d*sc*sum(q*x) - dm*m*sum(x)` reduction, cutting `ffn_down` (`w2`) time by **4.2x** (`2.84 ms` -> `0.67 ms/call`) and boosting standalone `SmolLM2-135M-Instruct-Q4_K_M` generation from `6.88 tok/s` to **14.71 tok/s**.
 - **Calibrated Host + SPU Decode Profiler (`include/pxvc_prof.hpp`):** Added `steady_clock` host timers (`[f5prof]`) and 16.66 MHz SPU hardware decrementer per-phase cycle stamps (`cmd = 7` calibration) with automated bottleneck gating (`tests/test_prof.cpp`).
@@ -150,6 +155,7 @@ powershell -ExecutionPolicy Bypass -File .\llama.cpp-backend\ggml-spursengine\in
 ```
 
 * **Recommended LM Studio Settings:** Select **SpursEngine llama.cpp (Windows)** in **Developer -> Runtimes**, load `Q4_K_M` / `Q6_K` / `Q4_0` GGUF models, keep **Offload KV Cache to GPU Memory** and **Flash Attention** **OFF**, and cap **GPU Offload** so offloaded layers fit within the **94 MB XDR DRAM** budget (e.g., `10` layers for `SmolLM2-360M-Instruct-Q4_K_M`).
+* **CLI `llama-server.exe` Flags (`2.90.0`):** Pass `-fit off -ngl 99 -nkvo -fa off` (and `$env:GGML_VK_DISABLE = "1"` when isolating `SpursEngine0` from `Vulkan0`) so `common_fit_params` does not skip the `94 MiB` XDR budget. See [docs/LMSTUDIO_TESTING_NOTES.md](docs/LMSTUDIO_TESTING_NOTES.md) for verified diagnostics and pitfalls.
 * Full architectural walkthrough: [docs/lmstudio_takeover_protocol.html](docs/lmstudio_takeover_protocol.html).
 
 ## Acknowledgments & References
@@ -170,7 +176,7 @@ This project builds on open-source reverse engineering, compilers, and LLM runti
 | **Accelerator Unavailable** | `SPURS_ELF_PATH` set to missing firmware with `-ngl 99` | `spurs_reg_dev_count()` returns `0` with zero crash; `llama-server.exe` runs on CPU | **Pass** (`2 + 2 is 4.`) |
 | **Hybrid SPU + CPU Fallback** | `SmolLM2-360M-Instruct` with `--device SpursEngine0 -ngl 10` | Top 10 layers run on `SpursEngine0`; remaining 22 layers + KV execute on host CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
 
-## Release v0.2.51 Package & Prerequisites
+## Release v0.2.65 Package & Prerequisites
 
 > **Model Weights Not Included:** GGUF model files are **not** bundled in the release archive. Download a compatible model (such as `SmolLM2-135M-Instruct-Q4_0.gguf` or `SmolLM2-360M-Instruct-Q4_K_M.gguf`) from Hugging Face and pass it explicitly via `-m`.
 
@@ -178,4 +184,4 @@ This project builds on open-source reverse engineering, compilers, and LLM runti
 - **Hardware & Driver:** 64-bit Windows 10/11 PC with a **Leadtek WinFast PxVC1100** (Toshiba SpursEngine SE1000) PCIe card and working SpursEngine kernel driver.
 - **Standalone Server (`pxvc_server.exe`):** Self-contained static x64 binary; resolves `spu\llama_matmul_q4.elf` automatically relative to the executable (or via `--elf <path>` / `SPURS_ELF_PATH`) and binds strictly to loopback (`http://127.0.0.1:11434`, configurable with `-p <port>`).
 - **LM Studio Runtime (`install_release.ps1`):** Requires **LM Studio 0.4.32+** with the matching **Vulkan llama.cpp (Windows) v2.90.0** runtime already installed as the base template. Run via `powershell -ExecutionPolicy Bypass -File .\install_release.ps1`.
-- **Building from Source (`install_lmstudio.ps1`):** Requires MSYS2 UCRT64 `g++`, a matching `llama.cpp` source checkout (`-LlamaCppRoot`), and the IBM Cell `spu-gcc` toolchain (under WSL) if recompiling `.elf` kernels.
+- **Building from Source (`install_lmstudio.ps1`):** Requires MSYS2 UCRT64 `g++` (on `PATH` or via `MSYS2_ROOT`), a matching `llama.cpp` source checkout (`-LlamaCppRoot` or `LLAMA_CPP_ROOT`), and the IBM Cell `spu-gcc` toolchain (under WSL, configurable via `WSL_DISTRO` / `SPU_TOOLCHAIN_BIN`) if recompiling `.elf` kernels. SP3 firmware defaults to `SPURS_FW_PATH`, executable-relative `firmware\spurs_engine.img`, or `%SystemDrive%\SpursEngine\libexec\leadtek\spurs_engine.img`.

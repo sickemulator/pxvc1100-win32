@@ -110,7 +110,7 @@
       <tr><td><strong>Total Local Store Budget</strong></td><td><code>210,096 / 262,144 B</code> (<code>50.8 KiB</code> free)</td><td>Hard build-time failure if <code>_end + maxStack + 4096 &gt; 0x40000</code> or any unresolved <code>bisl</code> appears in user code.</td></tr>
     </tbody>
   </table>
-  <h2>8. Verified Benchmarks &amp; Numerical Equivalence (v0.2.6)</h2>
+  <h2>8. Verified Benchmarks &amp; Numerical Equivalence (v0.2.65)</h2>
   <table>
     <thead><tr><th>Benchmark / Test</th><th>Configuration</th><th>Measured Result</th></tr></thead>
     <tbody>
@@ -130,11 +130,13 @@
     </ul>
   </div>
 
-  <h2>10. Next Roadmap: Wiring <code>fused5</code> into <code>ggml-spursengine.dll</code></h2>
+  <h2>10. What&rsquo;s New in v0.2.65 &amp; Next Roadmap</h2>
   <div class="card">
     <ul>
-      <li><strong>Why It Matters:</strong> Single-stream decode in <code>llama.cpp</code> / LM Studio currently dispatches <code>210</code> separate per-op <code>MUL_MAT</code> PCIe calls per token (<code>21.97 tok/s</code> on <code>SmolLM2-135M</code>). Collapsing consecutive transformer layers into <code>cmd = 5</code> (<code>fused5</code>) cuts PCIe round-trips from <code>210</code> down to <code>31/tok</code>, targeting <strong>30+ tok/s</strong> single-stream decode inside LM Studio.</li>
-      <li><strong>Implementation Plan:</strong> Detect contiguous <code>SpursEngine0</code> transformer layer subgraphs in <code>ggml_backend_spurs_graph_compute()</code>, verify uniform layer quantization and 128B-aligned XDR offsets via <code>include/pxvc_quant_layout.hpp</code>, execute <code>cmd = 5</code> across the 4 SPEs while routing host KV attention/RoPE between layers, and validate with <code>test_ggml_spurs.exe</code> + <code>llama-server.exe</code> log-prob parity.</li>
+      <li><strong>GGML Backend Loader &amp; K-Quant Stride Hardening:</strong> Added zero-size probe buffer support in <code>spurs_buft_alloc_buffer()</code> so <code>llama.cpp 2.90.0</code> model-load dry runs succeed cleanly, enforced 128-byte aligned K-quant row strides and chunked <code>offset != 0</code> DMA uploads, and added zero-copy <code>GGML_OP_VIEW</code>/<code>RESHAPE</code> plus standalone <code>GGML_OP_GLU</code> host fallback.</li>
+      <li><strong><code>F5_RAWFFN</code> / <code>F5_SKIPWO</code> SPU Mode (<code>spu/llama_matmul_q4.c</code>):</strong> Added standalone 3-projection FFN mode (<code>cmd = 5</code> with <code>F5_RAWFFN</code>) and separate <code>w3_ea</code> addressing, verified with <code>tests/test_f5_skipwo.cpp</code> (<code>worst = 0 PASS</code>).</li>
+      <li><strong>Portable Path &amp; Parser Security Hardening:</strong> Replaced all hardcoded workspace, toolchain, and firmware paths with <code>pxvc::resolve_asset()</code> / <code>pxvc::resolve_firmware()</code> (honoring <code>SPURS_ELF_PATH</code>, <code>SPURS_FW_PATH</code>, <code>LLAMA_CPP_ROOT</code>, <code>MSYS2_ROOT</code>, and <code>WSL_DISTRO</code>), replaced hardcoded PCI instance paths with <code>SetupDi</code> enumeration, validated GGUF token IDs, tensor dimensions, and legacy tokenizer bounds, and looped Winsock <code>send()</code> in <code>pxvc_server.cpp</code>.</li>
+      <li><strong>Next Step &mdash; Single-Dispatch <code>F5_RAWFFN</code> Host Wiring &amp; Speculative Benchmarks:</strong> Wire <code>ggml_backend_spurs_ffn_fused()</code> directly to <code>cmd = 5</code> (<code>F5_RAWFFN</code>) in <code>src/ggml_spursengine.cpp</code> so all 3 FFN projections execute in a single SPU dispatch, and run the <code>Vulkan0</code> + <code>SpursEngine0</code> solo cost-ratio and speculative acceptance suite (see <code>docs/LMSTUDIO_TESTING_NOTES.md</code>).</li>
     </ul>
   </div>
   <footer>
