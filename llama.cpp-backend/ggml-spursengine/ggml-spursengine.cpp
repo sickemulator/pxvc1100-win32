@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <cmath>
 #include "ggml-spursengine.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -8,9 +7,11 @@ extern "C" bool ggml_backend_spurs_set_tensor_iq4nl_blocks(ggml_backend_spurs_t 
 bool ggml_backend_spurs_fused5_enabled(ggml_backend_spurs_t ctx);
 bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id, size_t gate_offset, uint32_t up_buf_id, size_t up_offset, uint32_t down_buf_id, size_t down_offset, const float* norm_w, float eps, const float* x, float* y, uint32_t cols, uint32_t inter);
 #include "pxvc_quant_layout.hpp"
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
-#include <cmath>
+#include <mutex>
+#include <unordered_set>
 #include <cstring>
 #include <malloc.h>
 #include <string>
@@ -45,6 +46,44 @@ static std::string resolve_spurs_elf_path() {
     return "spu\\llama_matmul_q4.elf";
 }
 
+static inline float spurs_fp16_to_fp32(uint16_t h) {
+    uint32_t s = uint32_t(h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x03FFu, f;
+    if (e == 0u) { if (m == 0u) f = s; else { e = 1u; while ((m & 0x0400u) == 0u) { m <<= 1; --e; } m &= 0x03FFu; f = s | ((e + 112u) << 23) | (m << 13); } }
+    else if (e == 31u) f = s | 0x7F800000u | (m << 13);
+    else f = s | ((e + 112u) << 23) | (m << 13);
+    float out; std::memcpy(&out, &f, 4); return out;
+}
+static void spurs_diag_write(const char* fmt, ...) {
+    const char* path = std::getenv("PXVC_SPURS_DIAG_LOG");
+    if (!path || !path[0]) return;
+    char buf[1024];
+    va_list ap; va_start(ap, fmt);
+    int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    DWORD len = DWORD(std::min<int>(n, int(sizeof(buf) - 1)));
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(h, buf, len, &wr, nullptr);
+        CloseHandle(h);
+    }
+}
+static void spurs_diag_once(uint32_t stage, int op, int type, uint32_t cols, uint32_t rows, const char* msg) {
+    static std::mutex mtx; static std::unordered_set<uint64_t> seen;
+    std::lock_guard<std::mutex> lk(mtx);
+    uint64_t key = (uint64_t(stage & 0xFu) << 60) | (uint64_t(uint32_t(op) & 0xFFu) << 52) |
+                   (uint64_t(uint32_t(type) & 0xFFu) << 44) | (uint64_t(cols & 0xFFFFFu) << 22) | uint64_t(rows & 0x3FFFFFu);
+    if (!seen.insert(key).second) return;
+    spurs_diag_write("[diag] %s op=%s type=%d (%ux%u)\n", msg, ggml_op_name(ggml_op(op)), type, cols, rows);
+}
+extern ggml_backend_buffer_type g_spursBuft;
+static inline size_t spurs_tensor_offset(const ggml_tensor* t) {
+    if (!t || !t->buffer || t->buffer->buft != &g_spursBuft) return 0u;
+    uintptr_t p = reinterpret_cast<uintptr_t>(t->data);
+    if (p >= uintptr_t(0x10000000u)) return size_t(p - uintptr_t(0x10000000u));
+    return t->extra ? size_t(t->extra) : 0u;
+}
 struct SpursDeviceContext { ggml_backend_spurs_t ctx = nullptr; };
 struct SpursBufferContext {
     ggml_backend_spurs_t ctx      = nullptr;
@@ -66,7 +105,7 @@ static ggml_backend_spurs_t ensure_spurs_ctx() {
 static bool spurs_is_supported_weight(ggml_type t, uint32_t cols, uint32_t rows) {
     if (cols < 32u || cols > 2048u || (cols & 31u) != 0u) return false;
     if (rows < 4u  || rows > 16384u || (rows & 3u) != 0u) return false;
-    if (t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_F32) return true;
+    if (t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_F32) return true;
     if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS) return (cols & 255u) == 0u;
     return false;
 }
@@ -95,7 +134,7 @@ static void spurs_buf_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     uint32_t cols = uint32_t(tensor->ne[0]), totalRows = uint32_t(ggml_nrows(tensor));
     size_t rowBytes = ggml_row_size(tensor->type, cols);
     if (rowBytes == 0 || (offset % rowBytes) != 0 || (size % rowBytes) != 0) {
-        std::fprintf(stderr, "[ggml-spurs] WARN unaligned set_tensor type=%d offset=%zu size=%zu rowBytes=%zu\n", int(tensor->type), offset, size, rowBytes);
+        spurs_diag_write("[diag] WARN unaligned set_tensor name=%s type=%d offset=%zu size=%zu rowBytes=%zu\n", tensor->name, int(tensor->type), offset, size, rowBytes);
         return;
     }
     uint32_t startRow = uint32_t(offset / rowBytes), rows = uint32_t(size / rowBytes);
@@ -105,19 +144,42 @@ static void spurs_buf_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
                          (tensor->type == GGML_TYPE_Q6_K) ? ((((cols >> 8) * 210u) + 127u) & ~127u) :
                          (tensor->type == GGML_TYPE_IQ4_XS) ? ((((cols >> 8) * 136u) + 127u) & ~127u) :
                          uint32_t(spurs_q4_stride(cols));
-    size_t dstOff = size_t(tensor->extra) + size_t(startRow) * size_t(dstStride);
+    if (bc->bufferId == 0u) { spurs_diag_write("[diag] WARN set_tensor bid=0 name=%s type=%d\n", tensor->name, int(tensor->type)); return; }
+    size_t dstOff = spurs_tensor_offset(tensor) + size_t(startRow) * size_t(dstStride);
     bool ok = false;
     if (tensor->type == GGML_TYPE_Q4_0) ok = ggml_backend_spurs_set_tensor_q4_blocks(bc->ctx, bc->bufferId, dstOff, data, rows, cols);
     else if (tensor->type == GGML_TYPE_IQ4_NL) ok = ggml_backend_spurs_set_tensor_iq4nl_blocks(bc->ctx, bc->bufferId, dstOff, data, rows, cols);
     else if (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K || tensor->type == GGML_TYPE_Q6_K || tensor->type == GGML_TYPE_IQ4_XS)
         ok = ggml_backend_spurs_set_tensor_kquant(bc->ctx, bc->bufferId, dstOff, uint32_t(tensor->type), data, rows, cols);
+    else if (tensor->type == GGML_TYPE_Q5_0 || tensor->type == GGML_TYPE_Q8_0) {
+        std::vector<float> tmp(size_t(rows) * size_t(cols));
+        const auto* raw = static_cast<const uint8_t*>(data);
+        const size_t nb = size_t(rows) * (size_t(cols) >> 5);
+        for (size_t b = 0; b < nb; ++b) {
+            if (tensor->type == GGML_TYPE_Q8_0) {
+                const uint8_t* blk = raw + b * 34u;
+                float d = spurs_fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+                for (int k = 0; k < 32; ++k) tmp[b * 32 + k] = d * float(int8_t(blk[2 + k]));
+            } else {
+                const uint8_t* blk = raw + b * 22u;
+                float d = spurs_fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8));
+                uint32_t qh = uint32_t(blk[2]) | (uint32_t(blk[3]) << 8) | (uint32_t(blk[4]) << 16) | (uint32_t(blk[5]) << 24);
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t xh0 = ((qh >> (j + 0)) << 4) & 0x10, xh1 = ((qh >> (j + 12))) & 0x10;
+                    tmp[b * 32 + j]      = float(int32_t((blk[6 + j] & 0x0F) | xh0) - 16) * d;
+                    tmp[b * 32 + 16 + j] = float(int32_t((blk[6 + j] >>   4) | xh1) - 16) * d;
+                }
+            }
+        }
+        ok = ggml_backend_spurs_set_tensor_q4(bc->ctx, bc->bufferId, dstOff, tmp.data(), rows, cols);
+    }
     else if (tensor->type == GGML_TYPE_F32) ok = ggml_backend_spurs_set_tensor_q4(bc->ctx, bc->bufferId, dstOff, static_cast<const float*>(data), rows, cols);
-    if (!ok) std::fprintf(stderr, "[ggml-spurs] WARN set_tensor failed type=%d rows=%u cols=%u\n", int(tensor->type), rows, cols);
+    if (!ok) spurs_diag_write("[diag] WARN set_tensor failed name=%s type=%d rows=%u cols=%u\n", tensor->name, int(tensor->type), rows, cols);
 }
 
 static void spurs_buf_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* tensor, void* data, size_t offset, size_t size) {
     auto* bc = static_cast<SpursBufferContext*>(buffer->context);
-    if (bc && bc->hostPtr && tensor && data) { std::memcpy(data, static_cast<const uint8_t*>(tensor->data) + offset, size); return; } if (bc && !bc->hostPtr && tensor) { char b[160]; std::snprintf(b, sizeof(b), "GET_TENSOR_DEV op=%s t=%d (%lldx%lld) off=%zu sz=%zu\n", ggml_op_name(tensor->op), int(tensor->type), (long long)tensor->ne[0], (long long)tensor->ne[1], offset, size); std::fprintf(stderr, "%s", b); }
+    if (bc && bc->hostPtr && tensor && data) { std::memcpy(data, static_cast<const uint8_t*>(tensor->data) + offset, size); return; } if (bc && !bc->hostPtr && tensor) { spurs_diag_once(1u, int(tensor->op), int(tensor->type), uint32_t(tensor->ne[0]), uint32_t(tensor->ne[1]), "GET_TENSOR_DEV"); }
 }
 
 static void spurs_buf_clear(ggml_backend_buffer_t buffer, uint8_t value) {
@@ -143,6 +205,7 @@ static size_t spurs_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_t
         if (tensor->type == GGML_TYPE_Q4_K) return size_t(rows) * ((((size_t(cols) >> 8) * 144u) + 127u) & ~size_t(127u)); if (tensor->type == GGML_TYPE_Q5_K) return size_t(rows) * ((((size_t(cols) >> 8) * 176u) + 127u) & ~size_t(127u)); if (tensor->type == GGML_TYPE_Q6_K) return size_t(rows) * ((((size_t(cols) >> 8) * 210u) + 127u) & ~size_t(127u)); if (tensor->type == GGML_TYPE_IQ4_XS) return size_t(rows) * ((((size_t(cols) >> 8) * 136u) + 127u) & ~size_t(127u));
         return size_t(rows) * spurs_q4_stride(cols);
     }
+    if (tensor->op == GGML_OP_NONE) spurs_diag_once(2u, int(tensor->op), int(tensor->type), cols, rows, "get_alloc_size fallback_nbytes");
     return ggml_nbytes(tensor);
 }
 
@@ -150,8 +213,9 @@ static ggml_backend_buffer_t spurs_buft_alloc_buffer(ggml_backend_buffer_type_t 
     auto* ctx = ensure_spurs_ctx();
     if (!ctx) return nullptr;
     size_t aligned = (size + 127u) & ~size_t(127u);
-    void* hp = _aligned_malloc(aligned, 128);
-    if (!hp) return nullptr;
+    void* hp = (aligned > 0) ? _aligned_malloc(aligned, 128) : nullptr;
+    if (aligned > 0 && !hp) return nullptr;
+    spurs_diag_write("[diag] alloc_buffer compute_scratch size=%zu aligned=%zu hostPtr=%p\n", size, aligned, hp);
     return ggml_backend_buffer_init(buft, g_spursBufIface, new SpursBufferContext{ctx, 0u, aligned, hp}, aligned);
 }
 
@@ -164,6 +228,7 @@ static ggml_backend_buffer_t spurs_buft_alloc_buffer_n(ggml_backend_buffer_type_
         total += (spurs_buft_get_alloc_size(buft, tensors[i]) + 127u) & ~size_t(127u);
     }
     uint32_t bid = ggml_backend_spurs_alloc_buffer(ctx, total, "llama_weights");
+    spurs_diag_write("[diag] alloc_buffer_n n=%d total=%zu -> bid=%u\n", n_tensors, total, bid);
     if (!bid) return nullptr;
     auto* bc = new SpursBufferContext{ctx, bid, total, nullptr};
     ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, g_spursBufIface, bc, total);
@@ -269,11 +334,34 @@ static void spurs_exec_rope_f32(ggml_tensor* dst) {
         }
     }
 }
+struct SpursBackendState {
+    ggml_backend_spurs_t ctx = nullptr;
+    uint64_t graphs = 0, fused5 = 0, swiglu = 0, batch = 0;
+};
 static const char* spurs_backend_get_name(ggml_backend_t) { return "SpursEngine"; }
-static void spurs_backend_free(ggml_backend_t backend) { delete backend; }
+static void spurs_backend_free(ggml_backend_t backend) {
+    auto* st = static_cast<SpursBackendState*>(backend->context);
+    if (st) {
+        spurs_diag_write("[prof final] graphs=%llu fused5=%llu swiglu=%llu batch=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch);
+        delete st;
+    }
+    delete backend;
+}
 
 static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
-    auto* ctx = static_cast<ggml_backend_spurs_t>(backend->context);
+    auto* st = static_cast<SpursBackendState*>(backend->context);
+    if (!st || !st->ctx) return GGML_STATUS_FAILED;
+    auto* ctx = st->ctx;
+    ++st->graphs;
+    if (st->graphs <= 3) {
+        spurs_diag_write("[diag] graph #%llu n_nodes=%d:", (unsigned long long)st->graphs, cgraph->n_nodes);
+        for (int k = 0; k < std::min(cgraph->n_nodes, 16); ++k) spurs_diag_write(" %s", ggml_op_name(cgraph->nodes[k]->op));
+        spurs_diag_write("\n");
+    }
+    if (const char* pe = std::getenv("PXVC_SPURS_PROF_EVERY")) {
+        uint64_t mod = std::strtoull(pe, nullptr, 10);
+        if (mod > 0 && (st->graphs % mod) == 0) spurs_diag_write("[prof] graphs=%llu fused5=%llu swiglu=%llu batch=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch);
+    }
     int i = 0;
     while (i < cgraph->n_nodes) {
         ggml_tensor* node = cgraph->nodes[i];
@@ -308,14 +396,24 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
         if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU) {
             const ggml_tensor* g_t = node->src[0];
             const ggml_tensor* u_t = node->src[1];
-            const float* gp = static_cast<const float*>(g_t ? g_t->data : nullptr);
-            const float* up = static_cast<const float*>(u_t ? u_t->data : nullptr);
-            float* dp       = static_cast<float*>(node->data);
-            if (!gp || !up || !dp) return GGML_STATUS_FAILED;
-            int64_t ne = ggml_nelements(node);
-            for (int64_t k = 0; k < ne; ++k) {
-                float gv = gp[k];
-                dp[k] = (gv / (1.0f + std::exp(-gv))) * up[k];
+            const int32_t swapped = static_cast<const int32_t*>(node->op_params)[1];
+            float* dp = static_cast<float*>(node->data);
+            if (!g_t || !g_t->data || !dp) return GGML_STATUS_FAILED;
+            if (u_t && u_t->data) {
+                const float* gp = static_cast<const float*>(swapped ? u_t->data : g_t->data);
+                const float* up = static_cast<const float*>(swapped ? g_t->data : u_t->data);
+                int64_t ne = ggml_nelements(node);
+                for (int64_t k = 0; k < ne; ++k) { float gv = gp[k]; dp[k] = (gv / (1.0f + std::exp(-gv))) * up[k]; }
+            } else {
+                const int64_t ne0 = node->ne[0], nrows = ggml_nrows(node);
+                const float* sp = static_cast<const float*>(g_t->data);
+                for (int64_t r = 0; r < nrows; ++r) {
+                    const float* row = sp + r * (2 * ne0);
+                    const float* gp = swapped ? (row + ne0) : row;
+                    const float* up = swapped ? row : (row + ne0);
+                    float* drow = dp + r * ne0;
+                    for (int64_t k = 0; k < ne0; ++k) { float gv = gp[k]; drow[k] = (gv / (1.0f + std::exp(-gv))) * up[k]; }
+                }
             }
             ++i;
             continue;
@@ -324,7 +422,9 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
 
         const ggml_tensor* src0 = node->src[0];
         const ggml_tensor* src1 = node->src[1];
+        if (!src0 || !src1 || !src0->buffer || src0->buffer->buft != &g_spursBuft) return GGML_STATUS_FAILED;
         auto* bc = static_cast<SpursBufferContext*>(src0->buffer->context);
+        if (!bc || bc->bufferId == 0u) return GGML_STATUS_FAILED;
         uint32_t cols     = uint32_t(src0->ne[0]);
         uint32_t n_tokens = uint32_t(src1->ne[1]);
 
@@ -339,12 +439,20 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
                     us0->ne[0] == cols && us0->ne[1] == src0->ne[1] && ds0->ne[0] == src0->ne[1] && ds0->ne[1] == cols && src1->data && dn_node->data) {
                     auto* ubc = static_cast<SpursBufferContext*>(us0->buffer->context);
                     auto* dbc = static_cast<SpursBufferContext*>(ds0->buffer->context);
+                    const float* norm_w = nullptr; float norm_eps = 1e-5f; const float* x_in = static_cast<const float*>(src1->data);
+                    if (src1->op == GGML_OP_MUL && src1->src[0] && src1->src[1]) {
+                        const ggml_tensor* rn = (src1->src[0]->op == GGML_OP_RMS_NORM) ? src1->src[0] : (src1->src[1]->op == GGML_OP_RMS_NORM ? src1->src[1] : nullptr);
+                        const ggml_tensor* nw = (rn == src1->src[0]) ? src1->src[1] : src1->src[0];
+                        if (rn && rn->src[0] && rn->src[0]->data && nw && nw->data && (!nw->buffer || nw->buffer->buft != &g_spursBuft) && nw->ne[0] == cols) {
+                            std::memcpy(&norm_eps, rn->op_params, sizeof(float)); norm_w = static_cast<const float*>(nw->data); x_in = static_cast<const float*>(rn->src[0]->data);
+                        }
+                    }
                     if (ubc && ubc->bufferId != 0u && dbc && dbc->bufferId != 0u &&
-                        ggml_backend_spurs_ffn_fused(ctx, bc->bufferId, size_t(src0->extra), ubc->bufferId, size_t(us0->extra),
-                                                     dbc->bufferId, size_t(ds0->extra), nullptr, 1e-5f,
-                                                     static_cast<const float*>(src1->data), static_cast<float*>(dn_node->data),
+                        ggml_backend_spurs_ffn_fused(ctx, bc->bufferId, spurs_tensor_offset(src0), ubc->bufferId, spurs_tensor_offset(us0),
+                                                     dbc->bufferId, spurs_tensor_offset(ds0), norm_w, norm_eps,
+                                                     x_in, static_cast<float*>(dn_node->data),
                                                      cols, uint32_t(src0->ne[1]))) {
-                        i += 4; continue;
+                        ++st->fused5; i += 4; continue;
                     }
                 }
             }
@@ -357,14 +465,15 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
                 glu_node->src[0] == node && glu_node->src[1] == up_node) {
                 const ggml_tensor* us0 = up_node->src[0];
                 uint32_t rows = uint32_t(src0->ne[1]);
-                if (uint32_t(us0->ne[0]) == cols && uint32_t(us0->ne[1]) == rows && rows <= 16384u) {
+                if (us0 && us0->buffer && us0->buffer->buft == &g_spursBuft && uint32_t(us0->ne[0]) == cols && uint32_t(us0->ne[1]) == rows && rows <= 16384u) {
                     auto* ubc = static_cast<SpursBufferContext*>(us0->buffer->context);
+                    if (!ubc || ubc->bufferId == 0u) return GGML_STATUS_FAILED;
                     const float* x = static_cast<const float*>(src1->data);
                     float* y       = static_cast<float*>(glu_node->data);
                     if (!x || !y) return GGML_STATUS_FAILED;
-                    if (ggml_backend_spurs_swiglu_q4(ctx, bc->bufferId, size_t(src0->extra),
-                                                     ubc->bufferId, size_t(us0->extra), x, y, cols, rows)) {
-                        i += 3;
+                    if (ggml_backend_spurs_swiglu_q4(ctx, bc->bufferId, spurs_tensor_offset(src0),
+                                                     ubc->bufferId, spurs_tensor_offset(us0), x, y, cols, rows)) {
+                        ++st->swiglu; i += 3;
                         continue;
                     }
                 }
@@ -373,22 +482,24 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
 
         // Coalesce up to 4 consecutive MUL_MAT nodes sharing identical src1 activations (e.g. Q/K/V or Gate/Up)
         spurs_batch_op batch[4]{};
-        batch[0] = { bc->bufferId, size_t(src0->extra), static_cast<float*>(node->data), uint32_t(src0->ne[1]) };
+        batch[0] = { bc->bufferId, spurs_tensor_offset(src0), static_cast<float*>(node->data), uint32_t(src0->ne[1]) };
         uint32_t n_ops = 1;
         while (n_ops < 4u && (i + int(n_ops)) < cgraph->n_nodes) {
             ggml_tensor* nxt = cgraph->nodes[i + int(n_ops)];
             if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1) break;
             const ggml_tensor* ns0 = nxt->src[0];
+            if (!ns0 || !ns0->buffer || ns0->buffer->buft != &g_spursBuft) break;
             if (uint32_t(ns0->ne[0]) != cols || nxt->data == src1->data) break;
             auto* nbc = static_cast<SpursBufferContext*>(ns0->buffer->context);
-            batch[n_ops] = { nbc->bufferId, size_t(ns0->extra), static_cast<float*>(nxt->data), uint32_t(ns0->ne[1]) };
+            if (!nbc || nbc->bufferId == 0u) break;
+            batch[n_ops] = { nbc->bufferId, spurs_tensor_offset(ns0), static_cast<float*>(nxt->data), uint32_t(ns0->ne[1]) };
             ++n_ops;
         }
 
         const float* x = static_cast<const float*>(src1->data); if (!x || !node->data) return GGML_STATUS_FAILED;
         if (n_ops >= 2u && n_tokens <= 32u) {
             if (ggml_backend_spurs_mul_mat_batch(ctx, x, cols, n_tokens, batch, n_ops)) {
-                i += int(n_ops);
+                ++st->batch; i += int(n_ops);
                 continue;
             }
         }
@@ -398,7 +509,7 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
         float*   y    = static_cast<float*>(node->data);
         for (uint32_t t0 = 0; t0 < n_tokens; t0 += 32u) {
             uint32_t chunk = (n_tokens - t0 > 32u) ? 32u : (n_tokens - t0);
-            if (!ggml_backend_spurs_mul_mat(ctx, bc->bufferId, size_t(src0->extra),
+            if (!ggml_backend_spurs_mul_mat(ctx, bc->bufferId, spurs_tensor_offset(src0),
                                             x + size_t(t0) * cols, y + size_t(t0) * rows, cols, rows, chunk)) {
                 return GGML_STATUS_FAILED;
             }
@@ -429,7 +540,7 @@ static void spurs_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* 
 }
 static ggml_backend_t spurs_dev_init_backend(ggml_backend_dev_t dev, const char*) {
     auto* ctx = ensure_spurs_ctx();
-    return ctx ? new ggml_backend{ {0}, g_spursBackendIface, dev, ctx } : nullptr;
+    return ctx ? new ggml_backend{ {0}, g_spursBackendIface, dev, new SpursBackendState{ctx} } : nullptr;
 }
 static ggml_backend_buffer_type_t spurs_dev_get_buft(ggml_backend_dev_t) { return &g_spursBuft; }
 static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
@@ -459,26 +570,31 @@ static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
         std::memcpy(&ext_factor, ip + 7, sizeof(float));
         return ext_factor == 0.0f && (mode == 0 || mode == GGML_ROPE_TYPE_NEOX);
     }
-    if (op->op == GGML_OP_GLU) { if (static_cast<const int32_t*>(op->op_params)[1] != 0) return false;
+    if (op->op == GGML_OP_GLU) {
         if (ggml_get_glu_op(op) != GGML_GLU_OP_SWIGLU) return false;
         const ggml_tensor* s0 = op->src[0];
         const ggml_tensor* s1 = op->src[1];
-        if (!s0 || !s1 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
+        if (!s0 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32) return false;
+        if (s1 && s1->type != GGML_TYPE_F32) return false;
         return op->ne[2] == 1 && op->ne[3] == 1 && op->ne[0] <= 16384;
     }
-    if (op->op != GGML_OP_MUL_MAT) return false;
+    if (op->op != GGML_OP_MUL_MAT) { spurs_diag_once(3u, int(op->op), int(op->type), uint32_t(op->ne[0]), uint32_t(op->ne[1]), "supports_op reject_op"); return false; }
     const ggml_tensor* src0 = op->src[0];
     const ggml_tensor* src1 = op->src[1];
-    if (!src0 || !src1 || !src0->buffer || src0->buffer->buft != &g_spursBuft) return false;
+    if (!src0 || !src1 || !src0->buffer || src0->buffer->buft != &g_spursBuft) { spurs_diag_once(5u, int(op->op), src0 ? int(src0->type) : -1, src0 ? uint32_t(src0->ne[0]) : 0u, src0 ? uint32_t(src0->ne[1]) : 0u, "supports_op reject_buft"); return false; }
     auto* bc = static_cast<SpursBufferContext*>(src0->buffer->context);
     if (!bc || bc->bufferId == 0u) {
         if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->type != GGML_TYPE_F32) return false;
-        return spurs_is_supported_weight(src0->type, uint32_t(src0->ne[0]), uint32_t(src0->ne[1]));
+        bool wok = spurs_is_supported_weight(src0->type, uint32_t(src0->ne[0]), uint32_t(src0->ne[1]));
+        if (!wok) spurs_diag_once(8u, int(op->op), int(src0->type), uint32_t(src0->ne[0]), uint32_t(src0->ne[1]), "supports_op probe_reject_weight");
+        return wok;
     }
-    if (src1->type != GGML_TYPE_F32) return false;
-    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
+    if (src1->type != GGML_TYPE_F32) { spurs_diag_once(6u, int(op->op), int(src1->type), uint32_t(src1->ne[0]), uint32_t(src1->ne[1]), "supports_op reject_src1_type"); return false; }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) { spurs_diag_once(7u, int(op->op), int(src0->type), uint32_t(src0->ne[0]), uint32_t(src0->ne[1]), "supports_op reject_3d4d"); return false; }
     uint32_t cols = uint32_t(src0->ne[0]), rows = uint32_t(src0->ne[1]);
-    return (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 262144u && (rows & 3u) == 0u);
+    bool ok = (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 262144u && (rows & 3u) == 0u);
+    if (!ok) spurs_diag_once(4u, int(op->op), int(src0->type), cols, rows, "supports_op reject_dim");
+    return ok;
 }
 static bool spurs_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
     return buft == &g_spursBuft || buft == ggml_backend_cpu_buffer_type();

@@ -31,6 +31,16 @@ inline uint32_t q4_row_stride(uint32_t n) {
 }
 } // namespace
 
+struct TensorKey {
+    uint32_t bufId = 0;
+    size_t   offset = 0;
+    bool operator==(const TensorKey& o) const { return bufId == o.bufId && offset == o.offset; }
+};
+struct TensorKeyHash {
+    size_t operator()(const TensorKey& k) const noexcept {
+        return std::hash<uint32_t>{}(k.bufId) ^ (std::hash<size_t>{}(k.offset) * 11400714819323198485ULL);
+    }
+};
 struct ManagedBuffer {
     uint32_t    id = 0;
     std::string tag;
@@ -56,7 +66,7 @@ struct ggml_backend_spurs_context {
     TelemetryWriter telem;
     uint32_t nextBufId       = 1;
     std::unordered_map<uint32_t, ManagedBuffer> buffers;
-    std::unordered_map<uint64_t, const pxvc::SpursQuantFormat*> tensorFormats;
+    std::unordered_map<TensorKey, const pxvc::SpursQuantFormat*, TensorKeyHash> tensorFormats;
 };
 
 extern "C" {
@@ -243,7 +253,7 @@ static bool upload_spurs_quant_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_
         }
         if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride), ctx->staging, chunkBytes, true) != 0) return false;
     }
-    ctx->tensorFormats[(uint64_t(buffer_id) << 32) | uint32_t(offset)] = fmt;
+    ctx->tensorFormats[TensorKey{buffer_id, offset}] = fmt;
     return true;
 }
 bool ggml_backend_spurs_set_tensor_q4_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, const void* src_q4_0, uint32_t rows, uint32_t cols) {
@@ -288,6 +298,7 @@ bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_
         if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride),
                           ctx->staging, chunkBytes, true) != 0) return false;
     }
+    ctx->tensorFormats.erase(TensorKey{buffer_id, offset});
     return true;
 }
 
@@ -296,9 +307,9 @@ bool ggml_backend_spurs_set_tensor_kquant(ggml_backend_spurs_t ctx, uint32_t buf
 }
 
 struct SpursQuantDesc { uint8_t qtype; uint16_t blockElems; uint16_t blockBytes; uint32_t stride; uint32_t geomWord; uint32_t matmulCmd; uint32_t swigluCmd; };
-static inline SpursQuantDesc resolve_quant_desc(const ggml_backend_spurs_context* ctx, uint64_t key, uint32_t cols) {
+static inline SpursQuantDesc resolve_quant_desc(const ggml_backend_spurs_context* ctx, TensorKey key, uint32_t cols) {
     auto it = ctx->tensorFormats.find(key);
-    const auto* fmt = (it != ctx->tensorFormats.end()) ? it->second : &pxvc::kSpursQuantFormats[0];
+    const auto* fmt = (it != ctx->tensorFormats.end() && it->second != nullptr) ? it->second : &pxvc::kSpursQuantFormats[0];
     return { fmt->qtype, fmt->blockElems, fmt->blockBytes, fmt->row_stride(cols), fmt->geom_word(), fmt->matmulCmd, fmt->swigluCmd };
 }
 
@@ -322,7 +333,7 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
 
         uint64_t tStartUs   = ctx->telem.now_us();
         if (ops[k].offset > it->second.requestedBytes) return false;
-        uint64_t kOp = (uint64_t(ops[k].buffer_id) << 32) | uint32_t(ops[k].offset);
+        TensorKey kOp{ops[k].buffer_id, ops[k].offset};
         SpursQuantDesc qd   = resolve_quant_desc(ctx, kOp, cols);
         uint32_t stride     = qd.stride;
         uint32_t rowsPerSpe = rows / NUM_SPE;
@@ -381,7 +392,7 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
 
     uint64_t tStartUs   = ctx->telem.now_us();
     if (gate_offset > itG->second.requestedBytes || up_offset > itU->second.requestedBytes) return false;
-    uint64_t kSwi = (uint64_t(gate_buf_id) << 32) | uint32_t(gate_offset);
+    TensorKey kSwi{gate_buf_id, gate_offset};
     SpursQuantDesc qd   = resolve_quant_desc(ctx, kSwi, cols);
     uint32_t stride     = qd.stride;
     uint32_t rowsPerSpe = rows / NUM_SPE;
@@ -434,7 +445,7 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
 
     uint64_t tStartUs = ctx->telem.now_us();
     if (offset > it->second.requestedBytes) return false;
-    uint64_t kMat = (uint64_t(buffer_id) << 32) | uint32_t(offset);
+    TensorKey kMat{buffer_id, offset};
     SpursQuantDesc qd = resolve_quant_desc(ctx, kMat, cols);
     uint32_t stride = qd.stride;
     uint32_t baseEa = 0u; if (!resolve_xdr_ea(it->second, offset, size_t(rows) * stride, baseEa)) return false;
@@ -504,9 +515,81 @@ bool ggml_backend_spurs_fused5_enabled(ggml_backend_spurs_t) {
 
 bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id, size_t gate_offset,
                                   uint32_t up_buf_id, size_t up_offset, uint32_t down_buf_id, size_t down_offset,
-                                  const float*, float, const float* x, float* y, uint32_t cols, uint32_t inter) {
+                                  const float* norm_w, float eps, const float* x, float* y, uint32_t cols, uint32_t inter) {
     if (!ctx || !x || !y) return false;
+    std::vector<float> normed(cols);
+    const float* x_in = x;
+    if (norm_w) {
+        double ss = 0.0; for (uint32_t j = 0; j < cols; ++j) ss += double(x[j]) * double(x[j]);
+        float inv = 1.0f / std::sqrt(float(ss / double(cols)) + eps);
+        for (uint32_t j = 0; j < cols; ++j) normed[j] = norm_w[j] * (inv * x[j]);
+        x_in = normed.data();
+    }
+
+    auto itG = ctx->buffers.find(gate_buf_id);
+    auto itU = ctx->buffers.find(up_buf_id);
+    auto itD = ctx->buffers.find(down_buf_id);
+    if (itG != ctx->buffers.end() && itU != ctx->buffers.end() && itD != ctx->buffers.end() &&
+        cols >= 32u && cols <= 2048u && (cols & 31u) == 0u &&
+        inter >= 32u && inter <= 2048u && (inter & 31u) == 0u &&
+        cols * sizeof(float) <= 16384u && inter * sizeof(float) <= 8192u && ctx->xdrJob.size >= 49152u + CTRL_BYTES && ctx->yStrideBytes >= cols * 4u) {
+        SpursQuantDesc qdG = resolve_quant_desc(ctx, TensorKey{gate_buf_id, gate_offset}, cols);
+        SpursQuantDesc qdU = resolve_quant_desc(ctx, TensorKey{up_buf_id, up_offset},   cols);
+        SpursQuantDesc qdD = resolve_quant_desc(ctx, TensorKey{down_buf_id, down_offset}, inter);
+        uint32_t wGateEa = 0u, wUpEa = 0u, wDownEa = 0u;
+        if (qdG.qtype == qdU.qtype && qdG.stride == qdU.stride &&
+            resolve_xdr_ea(itG->second, gate_offset, size_t(inter) * qdG.stride, wGateEa) &&
+            resolve_xdr_ea(itU->second, up_offset,   size_t(inter) * qdU.stride, wUpEa) &&
+            resolve_xdr_ea(itD->second, down_offset, size_t(cols)  * qdD.stride, wDownEa)) {
+            uint64_t tStartUs = ctx->telem.now_us();
+            auto* dstX = reinterpret_cast<uint32_t*>(ctx->dmaJob);
+            const auto* srcX = reinterpret_cast<const uint32_t*>(x_in);
+            for (uint32_t c = 0; c < cols; ++c) dstX[c] = _byteswap_ulong(srcX[c]);
+            std::memset(ctx->dmaJob + 16384u, 0, 32768u);
+            if (ctx->dev.xfer(ctx->xdrJob.mem, 0, ctx->dmaJob, 49152u, true) != 0) return false;
+
+            ++ctx->seq;
+            const uint32_t scratchEa = ctx->xdrJob.ea + 16384u;
+            const uint32_t pmode = 25u | (uint32_t(qdG.qtype & 15u) << 12) | (uint32_t(qdD.qtype & 15u) << 16);
+            for (int i = 0; i < NUM_SPE; ++i) {
+                uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
+                std::memset(slot, 0, 128);
+                put_be32(slot + 0,  ctx->seq);
+                put_be32(slot + 4,  5u);
+                put_be32(slot + 16, ctx->xdrJob.ea);
+                put_be32(slot + 24, cols);
+                put_be32(slot + 28, inter);
+                put_be32(slot + 32, wGateEa);
+                put_be32(slot + 36, wDownEa);
+                put_be32(slot + 48, qdD.stride);
+                put_be32(slot + 52, scratchEa);
+                put_be32(slot + 60, uint32_t(i));
+                put_be32(slot + 64, pmode);
+                put_be32(slot + 80, ctx->xdrY.ea);
+                put_be32(slot + 84, qdG.stride);
+                put_be32(slot + 92, wUpEa);
+            }
+            if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
+            for (int p = 0; p < 3000; ++p) _mm_pause();
+            while (true) {
+                if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
+                bool done = true;
+                for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
+                if (done) break;
+                for (int p = 0; p < 1500; ++p) _mm_pause();
+            }
+            for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128 + 8) != 0u) return false;
+            if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, cols * 4u, false) != 0) return false;
+            const auto* srcY = reinterpret_cast<const uint32_t*>(ctx->dmaY);
+            auto* dstY = reinterpret_cast<uint32_t*>(y);
+            for (uint32_t c = 0; c < cols; ++c) dstY[c] = _byteswap_ulong(srcY[c]);
+
+            ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, 6.0 * double(cols) * double(inter));
+            return true;
+        }
+    }
+
     std::vector<float> hidden(inter);
-    if (!ggml_backend_spurs_swiglu_q4(ctx, gate_buf_id, gate_offset, up_buf_id, up_offset, x, hidden.data(), cols, inter)) return false;
+    if (!ggml_backend_spurs_swiglu_q4(ctx, gate_buf_id, gate_offset, up_buf_id, up_offset, x_in, hidden.data(), cols, inter)) return false;
     return ggml_backend_spurs_mul_mat(ctx, down_buf_id, down_offset, hidden.data(), y, inter, cols, 1u);
 }
