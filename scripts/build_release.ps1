@@ -34,10 +34,11 @@ function Assert-SpuLocalStoreBudget {
     Write-Host ("   SPU LS check ({0}): _end=0x{1:X} ({2} B) + maxStack={3} B + margin={4} B = {5} / {6} B" -f (Split-Path $WslElfPath -Leaf), $endAddr, $endAddr, $maxStack, $MarginBytes, $req, $LimitBytes)
     if ($req -gt $LimitBytes) { throw "SPU Local Store overflow: $req > $LimitBytes" }
 }
-wsl -d Debian bash -lc '/opt/cell/toolchain/bin/spu-gcc -O2 -Wall -Werror -std=gnu99 -DSPU_COMPACT_BSS=1 /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.c -o /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.elf'
+$wslRoot = "/mnt/" + $root.Substring(0, 1).ToLowerInvariant() + ($root.Substring(2) -replace '\\', '/')
+wsl -d Debian bash -lc "/opt/cell/toolchain/bin/spu-gcc -O2 -Wall -Werror -std=gnu99 -DSPU_COMPACT_BSS=1 '$wslRoot/spu/llama_matmul_q4.c' -o '$wslRoot/spu/llama_matmul_q4.elf'"
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q4 failed" }
-Assert-SpuLocalStoreBudget -WslElfPath "/mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q4.elf"
-wsl -d Debian bash -lc '/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q8.c -o /mnt/c/SpursEngine/Projects/pxvc1100-win32/spu/llama_matmul_q8.elf'
+Assert-SpuLocalStoreBudget -WslElfPath "$wslRoot/spu/llama_matmul_q4.elf"
+wsl -d Debian bash -lc "/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 '$wslRoot/spu/llama_matmul_q8.c' -o '$wslRoot/spu/llama_matmul_q8.elf'"
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q8 failed" }
 
 Write-Host "2. Building static pxvc_server.exe (zero external MSYS2 DLLs)..."
