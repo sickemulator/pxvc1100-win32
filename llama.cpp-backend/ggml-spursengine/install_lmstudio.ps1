@@ -2,7 +2,7 @@ param(
     [string]$LmStudioBackends = "$env:USERPROFILE\.lmstudio\extensions\backends",
     [string]$LmStudioInternal = "$env:USERPROFILE\.lmstudio\.internal",
     [string]$BaseVersion      = "2.90.0",
-    [string]$LlamaCppRoot     = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path "llama.cpp"),
+    [string]$LlamaCppRoot     = $(if ($env:LLAMA_CPP_ROOT) { $env:LLAMA_CPP_ROOT } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path "llama.cpp" }),
     [switch]$Force
 )
 
@@ -16,8 +16,12 @@ $spuElf    = Join-Path $repoRoot "spu\llama_matmul_q4.elf"
 $ggmlInc   = Join-Path $LlamaCppRoot "ggml\include"
 $ggmlSrc   = Join-Path $LlamaCppRoot "ggml\src"
 
+if (-not (Get-Command g++ -ErrorAction SilentlyContinue) -and $env:MSYS2_ROOT) {
+    $msysBin = Join-Path $env:MSYS2_ROOT "ucrt64\bin"
+    if (Test-Path $msysBin) { $env:PATH = "$msysBin;$env:PATH" }
+}
 if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
-    throw "MSYS2 UCRT64 g++ not found in PATH. Add C:\msys64\ucrt64\bin to PATH first."
+    throw "MSYS2 UCRT64 g++ not found in PATH. Add your MSYS2 ucrt64\bin directory to PATH (or set MSYS2_ROOT) first."
 }
 if (-not (Test-Path $ggmlInc) -or -not (Test-Path $ggmlSrc)) {
     throw "Matching llama.cpp source tree not found at '$LlamaCppRoot'. Pass -LlamaCppRoot <path>."
