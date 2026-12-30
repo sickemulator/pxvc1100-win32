@@ -297,6 +297,7 @@ static const QuantFormatSpec kQuantSpecs[] = {
     { 256u, 210u, 255u }, /* 3: Q6_K   */
     { 256u, 136u, 255u }, /* 4: IQ4_XS */
     { 256u, 176u, 255u }, /* 5: Q5_K   */
+    {  32u,  34u,  31u }, /* 6: Q8_0   */
 };
 #define NUM_QUANT_SPECS (sizeof(kQuantSpecs) / sizeof(kQuantSpecs[0]))
 
@@ -307,6 +308,24 @@ static inline unsigned int spec_min_stride(unsigned int qtype, unsigned int n)
     return (((n / (unsigned int)sp->block_elems) * (unsigned int)sp->block_bytes) + 15u) & ~15u;
 }
 
+static inline float dot_q8_row(const unsigned char *row, const vec_float4 *vx, unsigned int n)
+{
+    unsigned int nb = n >> 5;
+    vec_float4 tot = spu_splats(0.0f);
+    for (unsigned int b = 0u; b < nb; ++b) {
+        const unsigned char *blk = row + b * 34u;
+        float d = spu_fp16_le_to_f32(blk[0], blk[1]);
+        const signed char *qs = (const signed char *)(blk + 2);
+        const vec_float4 *xb = vx + (b << 3);
+        vec_float4 bsum = spu_splats(0.0f);
+        for (unsigned int g = 0u; g < 8u; ++g) {
+            vec_float4 wv = (vec_float4){ (float)qs[g*4+0], (float)qs[g*4+1], (float)qs[g*4+2], (float)qs[g*4+3] };
+            bsum = spu_madd(wv, xb[g], bsum);
+        }
+        tot = spu_madd(bsum, spu_splats(d), tot);
+    }
+    return spu_extract(tot, 0) + spu_extract(tot, 1) + spu_extract(tot, 2) + spu_extract(tot, 3);
+}
 static inline float eval_row_qtype(const unsigned char *row, const vec_float4 *vx, unsigned int n, int qtype)
 {
     if (qtype == 1) return dot_iq4nl_row(row, vx, n);
@@ -314,6 +333,7 @@ static inline float eval_row_qtype(const unsigned char *row, const vec_float4 *v
     if (qtype == 3) return dot_q6k_row(row, vx, n);
     if (qtype == 4) return dot_iq4xs_row(row, vx, n);
     if (qtype == 5) return dot_q5k_row(row, vx, n);
+    if (qtype == 6) return dot_q8_row(row, vx, n);
     return dot_q4_row(row, vx, n);
 }
 

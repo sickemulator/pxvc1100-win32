@@ -40,6 +40,7 @@ inline constexpr SpursQuantFormat kSpursQuantFormats[] = {
     { 14u, 3u, 256u, 210u, 20u, 21u, 3u, "Q6_K"   },
     { 23u, 4u, 256u, 136u, 20u, 21u, 4u, "IQ4_XS" },
     { 13u, 5u, 256u, 176u, 20u, 21u, 5u, "Q5_K"   },
+    {  8u, 6u,  32u,  34u, 20u, 21u, 6u, "Q8_0"   },
 };
 
 inline constexpr const SpursQuantFormat* find_spurs_quant(uint32_t ggmlType, uint32_t cols) {

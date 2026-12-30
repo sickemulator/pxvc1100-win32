@@ -91,3 +91,21 @@ $c = \text{draft ms/tok} \div \text{target ms/tok}$. Need $c < \sim 0.3$.
 With measured Vulkan0 target (`22.69 ms/tok`), $c \approx 3.0$ (CLI draft `68 ms`) and $c \approx 10.44$ (LM Studio draft `236.76 ms`) — slowdown at any $\alpha$ until `ggml` graph-split overhead (`250` splits/tok) is reduced.
 
 Gate: first-divergence position plus target logprob margin, not "100% identical" (batched verify changes FP order).
+
+## LM Studio Handover & 5-Stage Plan Status (v0.2.66)
+
+### 5-Stage Execution Plan Status
+
+| Stage | Scope | Status | Verified Result |
+|---|---|---|---|
+| **Stage 1** | XDR weight residency & worker-safe `CreateFileA` diagnostics | **DONE** | `210/210` tensors resident in `SpursEngine_XDR` (`67.50 MB` on `Q4_0`); `PXVC_SPURS_DIAG_LOG` + `PXVC_SPURS_PROF_EVERY` active |
+| **Stage 2** | Stabilized inner test loop & host/XDR buffer separation | **DONE** | Host-backed `9.00 MB` compute scratch (`alloc_buffer`), XDR weight buffer (`alloc_buffer_n`), `PXVC_SPURS_REQUANT=0` accuracy fallback |
+| **Stage 3** | Single-dispatch `cmd = 5` (`F5_RAWFFN`) & parity/hit-rate check | **DONE** | `100%` hit rate (`1412 / 1412` FFN blocks across 30 layers), `swiglu = 0`, `Greedy exact match: True` |
+| **Stage 4** | Steps 1–2 feasibility gate & graph-split reduction (`250` splits/tok) | **IN PROGRESS** | Feasibility gate complete (`Vulkan0` `44.10 tok/s` = `22.67 ms/tok` vs. `SpursEngine0` `4.22 tok/s` = `236.76 ms/tok`, $c = 10.435$); next: re-enable `RMS_NORM` / `MUL` / `ROPE` / `ADD` in `spurs_dev_supports_op` and coalesce `Q/K/V` + `RMS_NORM+FFN` |
+| **Stage 5** | Multi-prompt speculative decoding benchmark (`Vulkan0` + `SpursEngine0`) | **BLOCKED ON STAGE 4** | Deferred until Stage 4 cuts `SpursEngine0` decode latency below `< 50 ms/tok` ($c < 0.3$ required for speculative speedup) |
+
+### Key Technical Handover Notes for Next Session
+
+1. **Root Cause of `236.76 ms/tok` in `llama-server.exe` (`2.90.0`):** `[prof]` counters proved `llama-server.exe` invokes `spurs_backend_graph_compute` **250 times per decode token** (`~8.3` graph splits/layer × 30 layers) because `GET_ROWS`, `RMS_NORM`, `MUL`, `ROPE`, `ADD`, `SET_ROWS`, and `PERMUTE` are rejected in `spurs_dev_supports_op`. Re-enabling `RMS_NORM`, `MUL`, `ROPE`, and `ADD` on `SpursEngine0` and coalescing `Q/K/V` + `RMS_NORM+FFN` is the primary lever to match standalone `pxvc_gguf.exe` (`14.71–22.88 tok/s`).
+2. **All K-Quant, `Q8_0`, and `Q4_0` Row Strides Are 128-Byte Aligned:** `pxvc::SpursQuantFormat::row_stride(cols)` aligns every row to 128 bytes (`+ 127u) & ~127u`). Both `spurs_buft_get_alloc_size()` and `spurs_buf_set_tensor()` must preserve this exact 128-byte stride.
+3. **`cmd = 2` Is SPE Shutdown:** Never dispatch `cmd = 2` for matrix math; `Q8_0` (`qtype = 6`) runs through the unified `kQuantSpecs` dispatcher (`cmd = 20u` matmul, `cmd = 21u` SwiGLU, `cmd = 5u` `fused5`).

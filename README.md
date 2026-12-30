@@ -44,6 +44,12 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 
 ---
 
+### What's New in v0.2.66 (Published Release)
+
+- **Single-Dispatch `cmd = 5` (`F5_RAWFFN`) & Native SPU `Q8_0` (`qtype = 6`):** Wired `ggml_backend_spurs_ffn_fused()` directly to the Cell SPE `cmd = 5` (`F5_LAYER | F5_SKIPWO | F5_RAWFFN`) kernel using `ctx->xdrJob + 16384u` as the 32 KiB XDR scratch/barrier window (`100%` FFN fusion hit rate across all 30 layers), and added native Cell SPE `Q8_0` (`dot_q8_row`, `qtype = 6`) support without double quantization.
+- **Big-Endian `Q4_0` Requantization & `PXVC_SPURS_REQUANT=0` Opt-Out:** Added `pxvc::pack_q4_0_from_f32()` with big-endian scale byte-swapping (`_byteswap_ulong`), card-free unit verification (`tests/test_requant_q4.cpp`), full-width `TensorKey{bufId, offset}` format map keys, and `PXVC_SPURS_REQUANT=0` opt-out for accuracy-safe CPU retention of `Q5_0` tensors.
+- **Worker-Safe Diagnostics & Speculative Feasibility Baseline (`docs/LMSTUDIO_TESTING_NOTES.md`):** Added Win32 `CreateFileA` diagnostic & profiler logging (`PXVC_SPURS_DIAG_LOG` / `PXVC_SPURS_PROF_EVERY`), host-backed compute scratch separation, and solo `Vulkan0` (`44.10 tok/s`, `22.67 ms/tok`) vs. `SpursEngine0` (`4.22 tok/s`, `236.76 ms/tok`) feasibility analysis.
+
 ### What's New in v0.2.65 (Published Release)
 
 * **GGML Backend Loader & K-Quant Stride Fixes (`ggml-spursengine.dll`):** Supported zero-size loader probe buffers in `spurs_buft_alloc_buffer()`, enforced 128-byte aligned K-quant row strides and chunked `offset != 0` XDR uploads, and added zero-copy `VIEW`/`RESHAPE` plus standalone `GGML_OP_GLU` fallback (`docs/LMSTUDIO_TESTING_NOTES.md`).
