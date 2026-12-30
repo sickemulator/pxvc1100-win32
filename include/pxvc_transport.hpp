@@ -96,6 +96,8 @@ struct XdrBuffer {
     uint32_t size = 0;
 };
 
+inline std::string resolve_firmware(const std::string& explicitPath = "");
+
 class Device {
 public:
     HANDLE h = INVALID_HANDLE_VALUE;
