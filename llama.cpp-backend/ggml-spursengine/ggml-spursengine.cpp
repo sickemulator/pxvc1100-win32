@@ -278,6 +278,30 @@ static void spurs_exec_rms_norm_f32(const ggml_tensor* src0, const ggml_tensor* 
     }
 }
 
+static inline bool spurs_extra_ops_enabled() {
+    const char* v = std::getenv("PXVC_SPURS_EXTRA_OPS");
+    return v && v[0] != '\0' && v[0] != '0';
+}
+static inline bool spurs_buffer_is_host_accessible(const ggml_tensor* t) {
+    if (!t) return false;
+    const ggml_tensor* base = t;
+    while (base->view_src) base = base->view_src;
+    if (!base->buffer || base->buffer->buft != &g_spursBuft) return true;
+    auto* bc = static_cast<const SpursBufferContext*>(base->buffer->context);
+    return bc && bc->hostPtr != nullptr;
+}
+static inline bool spurs_tensor_is_host_accessible(const ggml_tensor* t) {
+    if (!t || !t->data || !spurs_buffer_is_host_accessible(t)) return false;
+    uintptr_t ptr = reinterpret_cast<uintptr_t>(t->data);
+    return ptr >= uintptr_t(0x10000u) && (ptr < uintptr_t(0x10000000u) || ptr >= uintptr_t(0x20000000u));
+}
+static void spurs_exec_add_f32(const ggml_tensor* s0, const ggml_tensor* s1, ggml_tensor* dst) {
+    const int64_t ne = ggml_nelements(dst);
+    const float* p0 = static_cast<const float*>(s0->data);
+    const float* p1 = static_cast<const float*>(s1->data);
+    float* dp = static_cast<float*>(dst->data);
+    for (int64_t j = 0; j < ne; ++j) dp[j] = p0[j] + p1[j];
+}
 static void spurs_exec_mul_f32(const ggml_tensor* s0, const ggml_tensor* s1, ggml_tensor* dst) {
     const int64_t ne0 = dst->ne[0];
     const int64_t nrows = ggml_nrows(dst);
@@ -345,13 +369,13 @@ static void spurs_exec_rope_f32(ggml_tensor* dst) {
 }
 struct SpursBackendState {
     ggml_backend_spurs_t ctx = nullptr;
-    uint64_t graphs = 0, fused5 = 0, swiglu = 0, batch = 0;
+    uint64_t graphs = 0, fused5 = 0, swiglu = 0, batch = 0, perop = 0, extra = 0;
 };
 static const char* spurs_backend_get_name(ggml_backend_t) { return "SpursEngine"; }
 static void spurs_backend_free(ggml_backend_t backend) {
     auto* st = static_cast<SpursBackendState*>(backend->context);
     if (st) {
-        spurs_diag_write("[prof final] graphs=%llu fused5=%llu swiglu=%llu batch=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch);
+        spurs_diag_write("[prof final] graphs=%llu fused5=%llu swiglu=%llu batch=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->perop, (unsigned long long)st->extra);
         delete st;
     }
     delete backend;
@@ -369,19 +393,27 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
     }
     if (const char* pe = std::getenv("PXVC_SPURS_PROF_EVERY")) {
         uint64_t mod = std::strtoull(pe, nullptr, 10);
-        if (mod > 0 && (st->graphs % mod) == 0) spurs_diag_write("[prof] graphs=%llu fused5=%llu swiglu=%llu batch=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch);
+        if (mod > 0 && (st->graphs % mod) == 0) spurs_diag_write("[prof] graphs=%llu fused5=%llu swiglu=%llu batch=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->perop, (unsigned long long)st->extra);
     }
     int i = 0;
     while (i < cgraph->n_nodes) {
         ggml_tensor* node = cgraph->nodes[i];
         if (node->op == GGML_OP_RMS_NORM) {
+            if (!spurs_tensor_is_host_accessible(node->src[0]) || !spurs_tensor_is_host_accessible(node)) return GGML_STATUS_FAILED;
             float eps = 1e-5f;
             std::memcpy(&eps, node->op_params, sizeof(float));
             if ((i + 1) < cgraph->n_nodes) {
                 ggml_tensor* nxt = cgraph->nodes[i + 1];
                 if (nxt->op == GGML_OP_MUL && (nxt->src[0] == node || nxt->src[1] == node)) {
                     const ggml_tensor* w = (nxt->src[0] == node) ? nxt->src[1] : nxt->src[0];
-                    if (w && w->ne[0] == node->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1) {
+                    bool shared = false;
+                    for (int k = i + 2; k < cgraph->n_nodes && !shared; ++k) {
+                        const ggml_tensor* later = cgraph->nodes[k];
+                        if (later->view_src == node) shared = true;
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) if (later->src[s] == node) shared = true;
+                    }
+                    if (!shared && w && w->ne[0] == node->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                        spurs_tensor_is_host_accessible(w) && spurs_tensor_is_host_accessible(nxt)) {
                         spurs_exec_rms_norm_f32(node->src[0], w, nxt, eps);
                         i += 2;
                         continue;
@@ -393,12 +425,28 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
             continue;
         }
         if (node->op == GGML_OP_MUL) {
+            if (!spurs_tensor_is_host_accessible(node->src[0]) ||
+                !spurs_tensor_is_host_accessible(node->src[1]) ||
+                !spurs_tensor_is_host_accessible(node)) return GGML_STATUS_FAILED;
             spurs_exec_mul_f32(node->src[0], node->src[1], node);
             ++i;
             continue;
         }
         if (node->op == GGML_OP_ROPE) {
+            if (!spurs_tensor_is_host_accessible(node->src[0]) ||
+                !spurs_tensor_is_host_accessible(node->src[1]) ||
+                (node->src[2] && !spurs_tensor_is_host_accessible(node->src[2])) ||
+                !spurs_tensor_is_host_accessible(node)) return GGML_STATUS_FAILED;
             spurs_exec_rope_f32(node);
+            ++st->extra;
+            ++i;
+            continue;
+        }
+        if (node->op == GGML_OP_ADD) {
+            if (!spurs_tensor_is_host_accessible(node->src[0]) ||
+                !spurs_tensor_is_host_accessible(node->src[1]) ||
+                !spurs_tensor_is_host_accessible(node)) return GGML_STATUS_FAILED;
+            spurs_exec_add_f32(node->src[0], node->src[1], node); ++st->extra;
             ++i;
             continue;
         }
@@ -493,8 +541,10 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
         spurs_batch_op batch[4]{};
         batch[0] = { bc->bufferId, spurs_tensor_offset(src0), static_cast<float*>(node->data), uint32_t(src0->ne[1]) };
         uint32_t n_ops = 1;
-        while (n_ops < 4u && (i + int(n_ops)) < cgraph->n_nodes) {
-            ggml_tensor* nxt = cgraph->nodes[i + int(n_ops)];
+        int scan = i + 1;
+        while (n_ops < 4u && scan < cgraph->n_nodes) {
+            ggml_tensor* nxt = cgraph->nodes[scan];
+            if (nxt->op == GGML_OP_VIEW || nxt->op == GGML_OP_RESHAPE) { ++scan; continue; }
             if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1) break;
             const ggml_tensor* ns0 = nxt->src[0];
             if (!ns0 || !ns0->buffer || ns0->buffer->buft != &g_spursBuft) break;
@@ -503,12 +553,13 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
             if (!nbc || nbc->bufferId == 0u) break;
             batch[n_ops] = { nbc->bufferId, spurs_tensor_offset(ns0), static_cast<float*>(nxt->data), uint32_t(ns0->ne[1]) };
             ++n_ops;
+            ++scan;
         }
 
         const float* x = static_cast<const float*>(src1->data); if (!x || !node->data) return GGML_STATUS_FAILED;
         if (n_ops >= 2u && n_tokens <= 32u) {
             if (ggml_backend_spurs_mul_mat_batch(ctx, x, cols, n_tokens, batch, n_ops)) {
-                ++st->batch; i += int(n_ops);
+                ++st->batch; i = scan;
                 continue;
             }
         }
@@ -523,6 +574,7 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
                 return GGML_STATUS_FAILED;
             }
         }
+        ++st->perop;
         ++i;
     }
     return GGML_STATUS_SUCCESS;
@@ -554,30 +606,48 @@ static ggml_backend_t spurs_dev_init_backend(ggml_backend_dev_t dev, const char*
 static ggml_backend_buffer_type_t spurs_dev_get_buft(ggml_backend_dev_t) { return &g_spursBuft; }
 static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
     if (op->op == GGML_OP_NONE || op->op == GGML_OP_VIEW || op->op == GGML_OP_RESHAPE) { return true; }
-    if (false && op->op == GGML_OP_RMS_NORM) {
+    if (spurs_extra_ops_enabled() && op->op == GGML_OP_RMS_NORM) {
         const ggml_tensor* s0 = op->src[0];
-        return s0 && op->type == GGML_TYPE_F32 && s0->type == GGML_TYPE_F32 &&
-               ggml_is_contiguous(s0) && ggml_is_contiguous(op) &&
-               s0->ne[2] == 1 && s0->ne[3] == 1 && s0->ne[0] <= 2048;
+        if (!s0 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32) return false;
+        if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(op)) return false;
+        if (s0->ne[2] != 1 || s0->ne[3] != 1 || s0->ne[0] > 2048) return false;
+        return spurs_buffer_is_host_accessible(s0) && spurs_buffer_is_host_accessible(op);
     }
-    if (false && op->op == GGML_OP_MUL) {
+    if (spurs_extra_ops_enabled() && op->op == GGML_OP_MUL) {
         const ggml_tensor* s0 = op->src[0];
         const ggml_tensor* s1 = op->src[1];
         if (!s0 || !s1 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
         if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(s1) || !ggml_is_contiguous(op)) return false;
         if (s0->ne[2] != 1 || s0->ne[3] != 1 || s0->ne[0] > 2048) return false;
-        return ggml_are_same_shape(s0, op) && (s1->ne[0] == s0->ne[0] && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1);
+        if (!ggml_are_same_shape(s0, op) || !(s1->ne[0] == s0->ne[0] && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1)) return false;
+        return spurs_buffer_is_host_accessible(s0) && spurs_buffer_is_host_accessible(s1) && spurs_buffer_is_host_accessible(op);
     }
-    if (false && op->op == GGML_OP_ROPE) {
+    if (false && spurs_extra_ops_enabled() && op->op == GGML_OP_ROPE) {
         const ggml_tensor* s0 = op->src[0];
         const ggml_tensor* s1 = op->src[1];
+        const ggml_tensor* s2 = op->src[2];
         if (!s0 || !s1 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_I32) return false;
-        if (s0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
+        if (s2 && s2->type != GGML_TYPE_F32) return false;
+        if (s0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float) || s1->nb[0] != sizeof(int32_t)) return false;
+        if (s1->ne[0] < s0->ne[2] || s0->ne[3] != 1) return false;
         const int32_t* ip = static_cast<const int32_t*>(op->op_params);
-        const int mode = ip[2];
+        const int n_dims = ip[1], mode = ip[2];
+        if (n_dims <= 0 || (n_dims & 1) != 0 || n_dims > s0->ne[0]) return false;
+        if (s2 && (s2->ne[0] < n_dims / 2 || s2->nb[0] != sizeof(float))) return false;
         float ext_factor = 0.0f;
         std::memcpy(&ext_factor, ip + 7, sizeof(float));
-        return ext_factor == 0.0f && (mode == 0 || mode == GGML_ROPE_TYPE_NEOX);
+        if (ext_factor != 0.0f || (mode != 0 && mode != GGML_ROPE_TYPE_NEOX)) return false;
+        return spurs_buffer_is_host_accessible(s0) && spurs_buffer_is_host_accessible(s1) &&
+               (!s2 || spurs_buffer_is_host_accessible(s2)) && spurs_buffer_is_host_accessible(op);
+    }
+    if (spurs_extra_ops_enabled() && op->op == GGML_OP_ADD) {
+        const ggml_tensor* s0 = op->src[0];
+        const ggml_tensor* s1 = op->src[1];
+        if (!s0 || !s1 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
+        if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(s1) || !ggml_is_contiguous(op)) return false;
+        if (s0->ne[2] != 1 || s0->ne[3] != 1 || s0->ne[0] > 16384) return false;
+        if (!ggml_are_same_shape(s0, op) || !ggml_are_same_shape(s1, op)) return false;
+        return spurs_buffer_is_host_accessible(s0) && spurs_buffer_is_host_accessible(s1) && spurs_buffer_is_host_accessible(op);
     }
     if (op->op == GGML_OP_GLU) {
         if (ggml_get_glu_op(op) != GGML_GLU_OP_SWIGLU) return false;

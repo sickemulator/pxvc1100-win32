@@ -1,6 +1,6 @@
 ## 11. Testing `llama-server` and LM Studio on Windows: pitfalls
 
-Tested against LM Studio runtime `llama.cpp-win-x86_64-spursengine-gpu-avx2-2.90.0` (`SmolLM2-135M-Instruct-Q4_K_M.gguf`). Six mistakes cost time when testing the `SpursEngine0` backend from PowerShell. Each has a cause and a pattern that avoids it.
+Tested against LM Studio runtime `llama.cpp-win-x86_64-spursengine-gpu-avx2-2.90.0` (`SmolLM2-135M-Instruct-Q4_K_M.gguf`). Ten mistakes cost time when testing the `SpursEngine0` backend from PowerShell. Each has a cause and a pattern that avoids it.
 
 1. **Stale processes hold the device or the DLL.**
    * **Symptom:** `install_lmstudio.ps1` cannot overwrite `ggml-spursengine.dll`, or a new `llama-server.exe` exits at once or meets an old server on port `18080`.
@@ -50,6 +50,10 @@ Tested against LM Studio runtime `llama.cpp-win-x86_64-spursengine-gpu-avx2-2.90
    * **Symptom:** `llama-server.exe` pops up a Windows `STATUS_DLL_NOT_FOUND` dialog claiming `ggml-spursengine.dll` was not found, even after `ggml-spursengine.dll` later compiles cleanly.
    * **Cause:** In the two-DLL backend layout (`ggml_llamacpp.dll` linking directly against `ggml-spursengine.dll`), a failed `g++ -o ...` command deletes its target DLL on error. If `ggml_llamacpp.dll` is built while `ggml-spursengine.dll` is missing (or not re-linked after `ggml-spursengine.dll` is restored), `ggml_llamacpp.dll` either fails to emit (`ld.exe: cannot find ...\ggml-spursengine.dll`) or points to a broken/missing import table.
    * **Fix:** Always check `$LASTEXITCODE -ne 0` immediately after every `g++` invocation, verify both `ggml-spursengine.dll` and `ggml_llamacpp.dll` exist in the runtime directory (`Get-ChildItem "$lmDir\ggml*.dll"`), and rebuild `ggml_llamacpp.dll` whenever `ggml-spursengine.dll` is recreated.
+10. **Cell SPEs are big-endian while x86/x86-64 hosts are little-endian—do not byte-swap twice.**
+   * **Symptom:** Model outputs degenerate tokens (e.g., repeated `6666...` or `f2be` corruption) or produces garbage logits despite valid weight uploads and zero PCIe errors.
+   * **Cause:** Cell Broadband Engine SPEs operate in big-endian byte order while Windows x86/x86-64 hosts are little-endian. Byte-swapping 32-bit words or FP16 scales in both the host upload path (e.g., `pack_q4_0_from_f32` / `set_tensor_*`) and the SPU kernel (or across two intermediate conversion layers) cancels out the swap and leaves data in the wrong endianness.
+   * **Fix:** Keep a single, explicit endianness boundary: store XDR resident tensors in the exact word/byte layout expected by the target SPU kernel (`spu/llama_matmul_q4.c`), document per-format endianness in `include/pxvc_quant_layout.hpp`, and verify every new or requantized path with `tests/test_quant_golden.cpp` and `tests/test_requant_q4.cpp` before benchmarking.
 
 ## Decode Cost Model & Prioritized Optimization Roadmap (`SpursEngine0`)
 
@@ -101,7 +105,7 @@ Gate: first-divergence position plus target logprob margin, not "100% identical"
 | **Stage 1** | XDR weight residency & worker-safe `CreateFileA` diagnostics | **DONE** | `210/210` tensors resident in `SpursEngine_XDR` (`67.50 MB` on `Q4_0`); `PXVC_SPURS_DIAG_LOG` + `PXVC_SPURS_PROF_EVERY` active |
 | **Stage 2** | Stabilized inner test loop & host/XDR buffer separation | **DONE** | Host-backed `9.00 MB` compute scratch (`alloc_buffer`), XDR weight buffer (`alloc_buffer_n`), `PXVC_SPURS_REQUANT=0` accuracy fallback |
 | **Stage 3** | Single-dispatch `cmd = 5` (`F5_RAWFFN`) & parity/hit-rate check | **DONE** | `100%` hit rate (`1412 / 1412` FFN blocks across 30 layers), `swiglu = 0`, `Greedy exact match: True` |
-| **Stage 4** | Steps 1–2 feasibility gate & graph-split reduction (`250` splits/tok) | **IN PROGRESS** | Feasibility gate complete (`Vulkan0` `44.10 tok/s` = `22.67 ms/tok` vs. `SpursEngine0` `4.22 tok/s` = `236.76 ms/tok`, $c = 10.435$); next: re-enable `RMS_NORM` / `MUL` / `ROPE` / `ADD` in `spurs_dev_supports_op` and coalesce `Q/K/V` + `RMS_NORM+FFN` |
+| **Stage 4** | Steps 1–2 feasibility gate, `PXVC_SPURS_EXTRA_OPS` (`ADD`/`RMS_NORM`/`MUL` + `K/V` batching), & `-c 512` vs. `-c 2048` scaling | **DONE** | Graph splits cut **2×** (`120` → `60`/tok), `perop` cut **2×** (`120` → `60`/tok via `RESHAPE`-skipping `K+V` batching), 100% `fused5` & `K/V` hit rate at both `-c 512` (`4.40 tok/s`, `220.2 ms/tok`) and `-c 2048` (`4.37 tok/s`, `221.5 ms/tok`, `+1.3 ms` attention delta) |
 | **Stage 5** | Multi-prompt speculative decoding benchmark (`Vulkan0` + `SpursEngine0`) | **BLOCKED ON STAGE 4** | Deferred until Stage 4 cuts `SpursEngine0` decode latency below `< 50 ms/tok` ($c < 0.3$ required for speculative speedup) |
 
 ### Key Technical Handover Notes for Next Session

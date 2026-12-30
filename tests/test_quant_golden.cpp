@@ -1,4 +1,5 @@
 #include "ggml_spursengine.h"
+extern "C" bool ggml_backend_spurs_set_tensor_iq4nl_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, const void* src_iq4_nl, uint32_t rows, uint32_t cols);
 #include "pxvc_quant_layout.hpp"
 #include "pxvc_kquants.hpp"
 #include <cmath>
@@ -17,6 +18,7 @@ static void legacy_q4_repack_row(const uint8_t* srcRow, uint8_t* dstRow, uint32_
     }
 }
 static void ref_dequant_row(uint32_t ggmlType, const uint8_t* raw, float* out, uint32_t cols) {
+    if (ggmlType == 8u) { for (uint32_t b = 0; b < (cols >> 5); ++b) { float d = pxvc::kq_fp16_to_fp32(uint16_t(raw[b*34]) | (uint16_t(raw[b*34+1]) << 8)); for (int k = 0; k < 32; ++k) out[b*32+k] = d * float(int8_t(raw[b*34+2+k])); } return; }
     if (ggmlType == 2u) { for (uint32_t b = 0; b < (cols >> 5); ++b) { float d = pxvc::kq_fp16_to_fp32(uint16_t(raw[b*18]) | (uint16_t(raw[b*18+1]) << 8)); for (int k = 0; k < 16; ++k) { out[b*32+k] = d * float(int(raw[b*18+2+k] & 0xF) - 8); out[b*32+16+k] = d * float(int(raw[b*18+2+k] >> 4) - 8); } } return; }
     if (ggmlType == 20u) { static const int8_t lut[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}; for (uint32_t b = 0; b < (cols >> 5); ++b) { float d = pxvc::kq_fp16_to_fp32(uint16_t(raw[b*18]) | (uint16_t(raw[b*18+1]) << 8)); for (int k = 0; k < 16; ++k) { out[b*32+k] = d * float(lut[raw[b*18+2+k] & 0xF]); out[b*32+16+k] = d * float(lut[raw[b*18+2+k] >> 4]); } } return; }
     if (ggmlType == 23u) { static const int8_t lut[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}; for (uint32_t b = 0; b < (cols >> 8); ++b) { const uint8_t* blk = raw + b * 136u; float d = pxvc::kq_fp16_to_fp32(uint16_t(blk[0]) | (uint16_t(blk[1]) << 8)); uint16_t sh = uint16_t(blk[2]) | (uint16_t(blk[3]) << 8); const uint8_t* sl = blk + 4; const uint8_t* qs = blk + 8; for (int ib = 0; ib < 8; ++ib) { int ls = ((sl[ib>>1] >> (4*(ib&1))) & 0xF) | (((sh >> (2*ib)) & 3) << 4); float dl = d * float(ls - 32); for (int k = 0; k < 16; ++k) { out[b*256+ib*32+k] = dl * float(lut[qs[ib*16+k] & 0xF]); out[b*256+ib*32+16+k] = dl * float(lut[qs[ib*16+k] >> 4]); } } } return; }

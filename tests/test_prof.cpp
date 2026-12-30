@@ -42,7 +42,7 @@ int main() {
 
     // verdict chain
     ProfPolicy pol;
-    F5Prof v; v.calls = 100; v.polls = 450; v.tokens_hint = 3; v.total_ms = 100;
+    F5Prof v; v.calls = 100; v.polls = 450; v.tokens_hint = 3; v.total_ms = 100; v.tick_hz = 1e6; v.stamp_calls = 100;
     CHECK(v.decide(pol, 1e6, 3).tunePolling);                         // 4.5 polls/call
     v.polls = 200; v.tick_hz = 1e6; v.stamp_calls = 100; v.spe_ticks[0] = 100u * 1500u; v.spe_total_ticks = 100u * 1500u;  // 1.5 ms compute/call
     CHECK(v.decide(pol, 1e6, 3).aluDiet);
