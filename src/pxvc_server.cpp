@@ -741,6 +741,7 @@ UnifiedTokenizer tok;
             if (n_kv_heads == 0) n_kv_heads = n_heads;
             if (!f || align == 0 || (align & (align - 1u)) != 0u || align > 4096u || dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 || n_heads <= 0 || n_kv_heads <= 0 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 || seq_len <= 0) return false;
             if (bos_id < -1 || bos_id >= vocab_size || eos_id < -1 || eos_id >= vocab_size) return false;
+            if (bos_id < -1 || bos_id >= vocab_size || eos_id < -1 || eos_id >= vocab_size) return false;
             tok.isGguf = true; tok.build_index();
 
             std::unordered_map<std::string, GgufTensorInfo> tmap;
@@ -758,9 +759,9 @@ UnifiedTokenizer tok;
                 if (!dequant_gguf_stream(info.type, f, out.data(), static_cast<size_t>(cnt), fp16_to_fp32)) return std::vector<float>{};
                 return out;
             };
-            tok_emb = read_f32("token_embd.weight"); if (tok_emb.empty()) return false;
+            tok_emb = read_f32("token_embd.weight"); if (tok_emb.size() != size_t(vocab_size) * size_t(dim)) return false;
 	    std::printf("token_embd type=%u size=%zu sample=%f\n", tmap.at("token_embd.weight").type, tok_emb.size(), tok_emb.empty() ? 0.0f : tok_emb[0]);
-            rms_final = read_f32("output_norm.weight"); if (rms_final.empty()) return false;
+            rms_final = read_f32("output_norm.weight"); if (rms_final.size() != size_t(dim)) return false;
             rms_att.resize(n_layers); rms_ffn.resize(n_layers); loff.resize(n_layers); hlayers.resize(n_layers);
             spuTensors = 0; hostTensors = 0;
             uint32_t dimStride = (qmode == SpuMatmulPool::QuantMode::Q4) ? SpuMatmulPool::q4_row_stride(dim)
@@ -1007,6 +1008,7 @@ int main(int argc, char** argv) {
         std::vector<float> qkv_f5(mdl.dim + 2 * kv_dim);
         while (pos < steps) {
             if (token < 0 || token >= mdl.vocab_size || size_t(token + 1) * size_t(mdl.dim) > mdl.tok_emb.size()) return "[error: out-of-range token ID]";
+            if (token < 0 || token >= mdl.vocab_size || size_t(token + 1) * size_t(mdl.dim) > mdl.tok_emb.size()) return {};
             std::memcpy(x.data(), mdl.tok_emb.data() + size_t(token) * mdl.dim, mdl.dim * 4);
             if (canFused5) {
                 const uint32_t qkvRows = uint32_t(mdl.dim + 2 * kv_dim);
