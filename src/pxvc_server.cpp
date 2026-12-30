@@ -1350,7 +1350,13 @@ int main(int argc, char** argv) {
 
         std::string http = "HTTP/1.1 " + statusLine + "\r\nContent-Type: " + contentType + "\r\n" + corsHdr + "Content-Length: "
                          + std::to_string(resp.size()) + "\r\nConnection: close\r\n\r\n" + resp;
-        send(cli, http.data(), int(http.size()), 0);
+        size_t sentTotal = 0;
+        while (sentTotal < http.size()) {
+            int chunk = int(std::min<size_t>(http.size() - sentTotal, 65536u));
+            int n = send(cli, http.data() + sentTotal, chunk, 0);
+            if (n <= 0) break;
+            sentTotal += size_t(n);
+        }
         closesocket(cli);
     }
    WSACleanup();
