@@ -1,5 +1,6 @@
 #include <spu_intrinsics.h>
 #include <spu_mfcio.h>
+#include "f5_plan.h"
 
 static unsigned int  ctrl[32]       __attribute__((aligned(128)));
 static unsigned int  stat[32]       __attribute__((aligned(128)));
@@ -553,7 +554,7 @@ static int barrier_sync(unsigned int seq, unsigned int phase, unsigned int spe_i
 
 static inline int stride_ok(unsigned int qt, unsigned int n, unsigned int stride) { if (qt >= NUM_QUANT_SPECS || (n & (unsigned int)kQuantSpecs[qt].align_mask) != 0u) return 0; return stride != 0u && stride <= CHUNK_BYTES && (stride & 15u) == 0u && stride >= spec_min_stride(qt, n); }
 static void run_matmul_slice_q(unsigned long long w_ea, unsigned int n, unsigned int row_start, unsigned int row_count, unsigned int stride, unsigned int qt) { if (qt == 0u) { run_matmul_slice(w_ea, n, row_start, row_count, stride); return; } stream_rows_q(w_ea + (unsigned long long)row_start * stride, 0ULL, 1u, n, row_count, stride, 0u, (int)qt); }
-static void run_w13_slice_q(unsigned long long w13_ea, unsigned int h_start, unsigned int h_per_spe, unsigned int hidden_dim, unsigned int n, unsigned int stride, unsigned int qt) { if (qt == 0u) { run_w13_slice(w13_ea, h_start, h_per_spe, hidden_dim, n, stride); return; } stream_rows_q(w13_ea + (unsigned long long)h_start * stride, w13_ea + (unsigned long long)(hidden_dim + h_start) * stride, 2u, n, h_per_spe, stride, 1u, (int)qt); }
+static void run_w13_slice_q(unsigned long long w1_ea, unsigned long long w3_ea, unsigned int h_start, unsigned int h_per_spe, unsigned int n, unsigned int stride, unsigned int qt) { stream_rows_q(w1_ea + (unsigned long long)h_start * stride, w3_ea + (unsigned long long)h_start * stride, 2u, n, h_per_spe, stride, 1u, (int)qt); }
 
 /* ---- decrementer stamps -------------------------------------------------------------------
  * SPU_RdDec is a free-running 32-bit DOWN counter, started once by SPU_WrDec in main().
@@ -805,51 +806,39 @@ int main(vector unsigned int arg)
             unsigned long long nw_ea      = ea_hi | (unsigned long long)ctrl[18];
             unsigned int next_rows        = ctrl[19];
             unsigned long long persist_ea = ea_hi | (unsigned long long)ctrl[20];
-            unsigned int w13_stride = (ctrl[21] != 0u) ? ctrl[21] : dim_stride, nw_stride = (ctrl[22] != 0u) ? ctrl[22] : dim_stride;
+            unsigned int w13_stride = (ctrl[21] != 0u) ? ctrl[21] : dim_stride, nw_stride = (ctrl[22] != 0u) ? ctrl[22] : dim_stride; unsigned long long w3_ea = (ctrl[23] != 0u) ? (ea_hi | (unsigned long long)ctrl[23]) : (w13_ea + (unsigned long long)hidden_dim * (unsigned long long)w13_stride);
 
-            if (spe_id > 3u || dim == 0u || dim > 2048u || (dim & 31u) != 0u ||
-                hidden_dim == 0u || hidden_dim > 2048u || (hidden_dim & 31u) != 0u ||
-                (next_rows & 3u) != 0u || (next_rows >> 2) > 16384u ||
-                ((mode & 1u) != 0u && (!stride_ok(qWo, dim, dim_stride) || !stride_ok(q13, dim, w13_stride) || !stride_ok(q2, hidden_dim, hid_stride))) ||
-                ((mode & 2u) != 0u && !stride_ok(qNw, dim, nw_stride))) {
-                stat[2] = 0xBAD00005u;
-                stat[0] = last_seq;
-                mfc_put(stat, stat_ea, 128, 0, 0, 0);
-                mfc_write_tag_mask(1u << 0);
-                mfc_read_tag_status_all();
-                continue;
-            }
-
-            unsigned int d_per_spe = dim >> 2;
-            unsigned int d_start   = spe_id * d_per_spe;
-            unsigned int h_per_spe = hidden_dim >> 2;
-            unsigned int h_start   = spe_id * h_per_spe;
-            int ok = 1;
-            stamp_begin();
-
-            if (mode & 1u) {                                   /* Step 1: Wo * x_attn -> scratch */
-                mfc_get(x_ls, x_attn_ea, dim * sizeof(float), 0, 0, 0);
-                mfc_write_tag_mask(1u << 0);
-                mfc_read_tag_status_all();
-                run_matmul_slice_q(wo_ea, dim, d_start, d_per_spe, dim_stride, qWo);
-                put_y_slice(scratch_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
-                stamp_lap(0u); ok = barrier_sync(last_seq, 1u, spe_id, scratch_ea + 24576ULL); stamp_lap(1u);
-            }
-            if (ok && (mode & 1u)) {                           /* Steps 2+3: residual, RMSNorm, W1/W3 */
+            if (spe_id > 3u || !f5_mode_ok(mode) || dim == 0u || dim > 2048u || (dim & 31u) != 0u ||
+            hidden_dim == 0u || hidden_dim > 2048u || (hidden_dim & 31u) != 0u ||
+            (next_rows & 3u) != 0u || (next_rows >> 2) > 16384u ||
+            (f5_run_layer(mode) && ((f5_run_wo(mode) && !stride_ok(qWo, dim, dim_stride)) || !stride_ok(q13, dim, w13_stride) || !stride_ok(q2, hidden_dim, hid_stride))) ||
+            (f5_run_next(mode) && !stride_ok(qNw, dim, nw_stride))) {
+            stat[2] = 0xBAD00005u; stat[0] = last_seq;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
+        }
+        unsigned int d_per_spe = dim >> 2, d_start = spe_id * d_per_spe, h_per_spe = hidden_dim >> 2, h_start = spe_id * h_per_spe;
+        int ok = 1; stamp_begin();
+        if (f5_run_wo(mode)) {
+            mfc_get(x_ls, x_attn_ea, dim * sizeof(float), 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
+            run_matmul_slice_q(wo_ea, dim, d_start, d_per_spe, dim_stride, qWo);
+            put_y_slice(scratch_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
+            stamp_lap(0u); ok = barrier_sync(last_seq, 1u, spe_id, scratch_ea + 24576ULL); stamp_lap(1u);
+        } else if (f5_run_layer(mode)) { stamp_lap(0u); stamp_lap(1u); }
+        if (ok && f5_run_layer(mode)) {
+            if (mode & F5_RAWFFN) {
+                mfc_get(x_ls, x_res_ea, dim * sizeof(float), 0, 0, 0); mfc_write_tag_mask(1u); mfc_read_tag_status_all();
+            } else {
+                const int add_wo = f5_run_wo(mode);
                 mfc_get(res_buf, x_res_ea, dim * sizeof(float), 0, 0, 0);
-                mfc_get(x_ls, scratch_ea, dim * sizeof(float), 1, 0, 0);
+                if (add_wo) mfc_get(x_ls, scratch_ea, dim * sizeof(float), 1, 0, 0);
                 mfc_get(rms_buf, norm_ea, dim * sizeof(float), 2, 0, 0);
-                mfc_write_tag_mask(7u);
-                mfc_read_tag_status_all();
+                mfc_write_tag_mask(add_wo ? 7u : 5u); mfc_read_tag_status_all();
                 float ss = 0.0f;
-                for (unsigned int j = 0; j < dim; ++j) {
-                    float v = res_buf[j] + x_ls[j];
-                    res_buf[j] = v;
-                    ss += v * v;
-                }
+                for (unsigned int j = 0; j < dim; ++j) { float v = add_wo ? (res_buf[j] + x_ls[j]) : res_buf[j]; res_buf[j] = v; ss += v * v; }
                 float inv_rms = fast_rsqrt(ss / (float)dim + 1e-5f);
                 for (unsigned int j = 0; j < dim; ++j) x_ls[j] = rms_buf[j] * (inv_rms * res_buf[j]);
-                run_w13_slice_q(w13_ea, h_start, h_per_spe, hidden_dim, dim, w13_stride, q13);
+            }
+                run_w13_slice_q(w13_ea, w3_ea, h_start, h_per_spe, dim, w13_stride, q13);
                 put_y_slice(scratch_ea + 16384ULL + (unsigned long long)h_start * sizeof(float), h_per_spe);
                 stamp_lap(2u); ok = barrier_sync(last_seq, 2u, spe_id, scratch_ea + 24576ULL); stamp_lap(3u);
             }
@@ -858,7 +847,7 @@ int main(vector unsigned int arg)
                 mfc_write_tag_mask(1u << 0);
                 mfc_read_tag_status_all();
                 run_matmul_slice_q(w2_ea, hidden_dim, d_start, d_per_spe, hid_stride, q2);
-                for (unsigned int r = 0; r < d_per_spe; ++r) y_out[r] += res_buf[d_start + r];
+                if ((mode & F5_RAWFFN) == 0u) for (unsigned int r = 0; r < d_per_spe; ++r) y_out[r] += res_buf[d_start + r];
                 put_y_slice(persist_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
                 stamp_lap(4u); ok = barrier_sync(last_seq, 3u, spe_id, scratch_ea + 24576ULL); stamp_lap(5u);   /* all slices visible */
             }

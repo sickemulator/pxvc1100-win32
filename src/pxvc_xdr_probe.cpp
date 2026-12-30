@@ -56,6 +56,5 @@ int main() {
                 double(maxOkBytes) / (1024.0 * 1024.0), maxOkBytes);
     std::printf("Recommended safe weight arena cap (-0.50 MB pool overhead): %.2f MB\n",
                 double(maxOkBytes - 512u * 1024u) / (1024.0 * 1024.0));
-    SpursCmd disc{}; disc.op = SP3_SESSION_DISCONNECT; disc.len = 4; dev.cmd(disc);
     return 0;
 }
