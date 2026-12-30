@@ -336,7 +336,7 @@ inline std::string resolve_asset(const std::string& explicitPath, const char* en
     return fileName;
 }
 
-inline std::string resolve_firmware(const std::string& explicitPath = "") {
+inline std::string resolve_firmware(const std::string& explicitPath) {
     std::string found = resolve_asset(explicitPath, "SPURS_FW_PATH", "firmware", "spurs_engine.img");
     std::ifstream f(found, std::ios::binary);
     if (f.good()) return found;
