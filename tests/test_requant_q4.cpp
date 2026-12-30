@@ -11,7 +11,7 @@ int main() {
 
     for (int trial = 0; trial < 256; ++trial) {
         float blk[32];
-        for (int k = 0; k < 32; ++k) blk[k] = (trial == 0) ? 0.0f : dist(rng);
+        for (int k = 0; k < 32; ++k) blk[2 * k] = (trial == 0) ? 0.0f : dist(rng);
 
         uint8_t scaleBytes[4]{};
         uint8_t qBytes[16]{};

@@ -98,7 +98,7 @@ inline void pack_q4_0_from_f32(const float* blk, uint8_t* scaleDst, uint8_t* qDs
         if (a > amax) { amax = a; mx = blk[k]; }
     }
     float d = amax / 8.0f, inv = (d > 0.f) ? 1.0f / d : 0.f;
-    uint32_t u; std::memcpy(&u, &d, 4); u = _byteswap_ulong(u);
+    uint32_t u; std::memcpy(&u, &d, 4); u = __builtin_bswap32(u);
     std::memcpy(scaleDst, &u, 4);
     for (int k = 0; k < 16; ++k) {
         int lo = std::clamp(int(blk[2*k]     * inv + 8.5f), 0, 15);

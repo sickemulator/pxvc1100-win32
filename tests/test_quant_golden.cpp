@@ -55,5 +55,26 @@ int main() {
         ggml_backend_spurs_free_buffer(ctx, bid);
         std::printf("[golden] negative tail/alignment/bounds guards PASS\n");
     }
+    {
+        // Multi-token K-quant prefill regression: batched token 3 must match single-token result (cmd 6 vs step=1 addressing)
+        const auto* q4k = pxvc::find_spurs_quant(12u, cols);
+        uint32_t stride = q4k->row_stride(cols);
+        size_t rawRow = q4k->raw_row_bytes(cols);
+        std::vector<uint8_t> raw(size_t(rows) * rawRow);
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = uint8_t((i * 41u + 7u) & 0xFFu);
+        uint32_t bid = ggml_backend_spurs_alloc_buffer(ctx, size_t(rows) * stride, "q4k_prefill_reg");
+        ggml_backend_spurs_set_tensor_kquant(ctx, bid, 0, 12u, raw.data(), rows, cols);
+        std::vector<float> x4(4u * cols), y4(4u * rows), y1(rows);
+        for (size_t i = 0; i < x4.size(); ++i) x4[i] = std::cos(0.011f * float(i));
+        if (!ggml_backend_spurs_mul_mat(ctx, bid, 0, x4.data(), y4.data(), cols, rows, 4u) ||
+            !ggml_backend_spurs_mul_mat(ctx, bid, 0, x4.data() + 3u * cols, y1.data(), cols, rows, 1u)) {
+            std::printf("FAIL: Q4_K multi-token prefill call failed\n"); return 1;
+        }
+        float tok3Err = 0.0f;
+        for (uint32_t r = 0; r < rows; ++r) tok3Err = std::max(tok3Err, std::fabs(y4[3u * rows + r] - y1[r]));
+        ggml_backend_spurs_free_buffer(ctx, bid);
+        std::printf("[golden] Q4_K 4-token prefill token[3] parity max_err=%.6e %s\n", tok3Err, (tok3Err < 1e-5f) ? "PASS" : "FAIL");
+        if (tok3Err >= 1e-5f) return 1;
+    }
     ggml_backend_spurs_free(ctx); return 0;
 }

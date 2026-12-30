@@ -6,6 +6,8 @@
 extern "C" bool ggml_backend_spurs_set_tensor_iq4nl_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, const void* src_iq4_nl, uint32_t rows, uint32_t cols);
 bool ggml_backend_spurs_fused5_enabled(ggml_backend_spurs_t ctx);
 bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id, size_t gate_offset, uint32_t up_buf_id, size_t up_offset, uint32_t down_buf_id, size_t down_offset, const float* norm_w, float eps, const float* x, float* y, uint32_t cols, uint32_t inter);
+bool ggml_backend_spurs_layer_fused(ggml_backend_spurs_t ctx, uint32_t wo_buf_id, size_t wo_offset, uint32_t gate_buf_id, size_t gate_offset, uint32_t up_buf_id, size_t up_offset, uint32_t down_buf_id, size_t down_offset, const float* norm_w, const float* x_attn, const float* x_res, float* y_out, uint32_t cols, uint32_t inter);
+static inline bool spurs_nodes_unshared(const ggml_cgraph* cg, int lo, int hi, int after) { for (int k = after; k < cg->n_nodes; ++k) { const ggml_tensor* t = cg->nodes[k]; for (int j = lo; j <= hi; ++j) { const ggml_tensor* p = cg->nodes[j]; if (t->view_src == p) return false; for (int s = 0; s < GGML_MAX_SRC; ++s) if (t->src[s] == p) return false; } } return true; }
 #include "pxvc_quant_layout.hpp"
 #include <cstdarg>
 #include <cstdio>
@@ -180,6 +182,10 @@ static void spurs_buf_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
             }
         }
         ok = ggml_backend_spurs_set_tensor_q4(bc->ctx, bc->bufferId, dstOff, tmp.data(), rows, cols);
+        if (ok && startRow == 0u && std::strstr(tensor->name, "blk.0.attn_output.weight")) {
+            uint8_t sb[4]{}, qb[16]{}; pxvc::pack_q4_0_from_f32(tmp.data(), sb, qb);
+            spurs_diag_write("[diag] Q5_0->Q4_0 scale_bytes=%02X %02X %02X %02X q_bytes=%02X %02X %02X %02X\n", sb[0], sb[1], sb[2], sb[3], qb[0], qb[1], qb[2], qb[3]);
+        }
     }
     else if (tensor->type == GGML_TYPE_F32) ok = ggml_backend_spurs_set_tensor_q4(bc->ctx, bc->bufferId, dstOff, static_cast<const float*>(data), rows, cols);
     if (!ok) spurs_diag_write("[diag] WARN set_tensor failed name=%s type=%d rows=%u cols=%u\n", tensor->name, int(tensor->type), rows, cols);
@@ -237,6 +243,14 @@ static ggml_backend_buffer_t spurs_buft_alloc_buffer_n(ggml_backend_buffer_type_
         total += (spurs_buft_get_alloc_size(buft, tensors[i]) + 127u) & ~size_t(127u);
     }
     uint32_t bid = ggml_backend_spurs_alloc_buffer(ctx, total, "llama_weights");
+    {
+        uint32_t cnt[32]{}; size_t bytes[32]{};
+        for (int ti = 0; ti < n_tensors; ++ti) {
+            int tp = int(tensors[ti]->type);
+            if (tp >= 0 && tp < 32) { ++cnt[tp]; bytes[tp] += spurs_buft_get_alloc_size(buft, tensors[ti]); }
+        }
+        for (int tp = 0; tp < 32; ++tp) if (cnt[tp] > 0) spurs_diag_write("[diag] alloc_buffer_n type=%d count=%u bytes=%zu\n", tp, cnt[tp], bytes[tp]);
+    }
     spurs_diag_write("[diag] alloc_buffer_n n=%d total=%zu -> bid=%u\n", n_tensors, total, bid);
     if (!bid) return nullptr;
     auto* bc = new SpursBufferContext{ctx, bid, total, nullptr};
@@ -369,13 +383,13 @@ static void spurs_exec_rope_f32(ggml_tensor* dst) {
 }
 struct SpursBackendState {
     ggml_backend_spurs_t ctx = nullptr;
-    uint64_t graphs = 0, fused5 = 0, swiglu = 0, batch = 0, perop = 0, extra = 0;
+    uint64_t graphs = 0, layer5 = 0, fused5 = 0, swiglu = 0, batch = 0, perop = 0, extra = 0;
 };
 static const char* spurs_backend_get_name(ggml_backend_t) { return "SpursEngine"; }
 static void spurs_backend_free(ggml_backend_t backend) {
     auto* st = static_cast<SpursBackendState*>(backend->context);
     if (st) {
-        spurs_diag_write("[prof final] graphs=%llu fused5=%llu swiglu=%llu batch=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->perop, (unsigned long long)st->extra);
+        spurs_diag_write("[prof final] graphs=%llu layer5=%llu fused5=%llu swiglu=%llu batch=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->layer5, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->perop, (unsigned long long)st->extra);
         delete st;
     }
     delete backend;
@@ -393,7 +407,7 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
     }
     if (const char* pe = std::getenv("PXVC_SPURS_PROF_EVERY")) {
         uint64_t mod = std::strtoull(pe, nullptr, 10);
-        if (mod > 0 && (st->graphs % mod) == 0) spurs_diag_write("[prof] graphs=%llu fused5=%llu swiglu=%llu batch=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->perop, (unsigned long long)st->extra);
+        if (mod > 0 && (st->graphs % mod) == 0) spurs_diag_write("[prof] graphs=%llu layer5=%llu fused5=%llu swiglu=%llu batch=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->layer5, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->perop, (unsigned long long)st->extra);
     }
     int i = 0;
     while (i < cgraph->n_nodes) {
@@ -485,6 +499,51 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
         uint32_t cols     = uint32_t(src0->ne[0]);
         uint32_t n_tokens = uint32_t(src1->ne[1]);
 
+        if (n_tokens == 1u && uint32_t(src0->ne[1]) == cols && (i + 8) < cgraph->n_nodes && ggml_backend_spurs_fused5_enabled(ctx)) {
+            ggml_tensor* add1 = cgraph->nodes[i + 1]; ggml_tensor* rn = cgraph->nodes[i + 2]; ggml_tensor* mul = cgraph->nodes[i + 3];
+            ggml_tensor* gate = cgraph->nodes[i + 4]; ggml_tensor* up = cgraph->nodes[i + 5]; ggml_tensor* glu = cgraph->nodes[i + 6];
+            ggml_tensor* dn   = cgraph->nodes[i + 7]; ggml_tensor* add2 = cgraph->nodes[i + 8];
+            if (add1->op == GGML_OP_ADD && (add1->src[0] == node || add1->src[1] == node) &&
+                rn->op == GGML_OP_RMS_NORM && rn->src[0] == add1 &&
+                mul->op == GGML_OP_MUL && (mul->src[0] == rn || mul->src[1] == rn) &&
+                gate->op == GGML_OP_MUL_MAT && gate->src[1] == mul &&
+                up->op == GGML_OP_MUL_MAT && up->src[1] == mul &&
+                glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                static_cast<const int32_t*>(glu->op_params)[1] == 0 && glu->src[0] == gate && glu->src[1] == up &&
+                dn->op == GGML_OP_MUL_MAT && dn->src[1] == glu &&
+                add2->op == GGML_OP_ADD && ((add2->src[0] == dn && add2->src[1] == add1) || (add2->src[1] == dn && add2->src[0] == add1))) {
+                const ggml_tensor* x_res = (add1->src[0] == node) ? add1->src[1] : add1->src[0];
+                const ggml_tensor* nw    = (mul->src[0] == rn) ? mul->src[1] : mul->src[0];
+                const ggml_tensor* gs0 = gate->src[0]; const ggml_tensor* us0 = up->src[0]; const ggml_tensor* ds0 = dn->src[0];
+                float norm_eps = 1e-5f; std::memcpy(&norm_eps, rn->op_params, sizeof(float));
+                if (std::fabs(norm_eps - 1e-5f) <= 1e-7f && gs0 && us0 && ds0 &&
+                    gs0->buffer && gs0->buffer->buft == &g_spursBuft &&
+                    us0->buffer && us0->buffer->buft == &g_spursBuft &&
+                    ds0->buffer && ds0->buffer->buft == &g_spursBuft &&
+                    gs0->ne[0] == cols && us0->ne[0] == cols && us0->ne[1] == gs0->ne[1] &&
+                    ds0->ne[0] == gs0->ne[1] && ds0->ne[1] == cols &&
+                    nw && nw->ne[0] == cols && nw->ne[1] == 1 && nw->ne[2] == 1 && nw->ne[3] == 1 &&
+                    spurs_tensor_is_host_accessible(src1) && spurs_tensor_is_host_accessible(x_res) &&
+                    spurs_tensor_is_host_accessible(nw) && spurs_tensor_is_host_accessible(add2) &&
+                    spurs_nodes_unshared(cgraph, i, i + 7, i + 9)) {
+                    auto* gbc = static_cast<SpursBufferContext*>(gs0->buffer->context);
+                    auto* ubc = static_cast<SpursBufferContext*>(us0->buffer->context);
+                    auto* dbc = static_cast<SpursBufferContext*>(ds0->buffer->context);
+                    if (gbc && gbc->bufferId != 0u && ubc && ubc->bufferId != 0u && dbc && dbc->bufferId != 0u &&
+                        ggml_backend_spurs_layer_fused(ctx, bc->bufferId, spurs_tensor_offset(src0),
+                                                       gbc->bufferId, spurs_tensor_offset(gs0),
+                                                       ubc->bufferId, spurs_tensor_offset(us0),
+                                                       dbc->bufferId, spurs_tensor_offset(ds0),
+                                                       static_cast<const float*>(nw->data),
+                                                       static_cast<const float*>(src1->data),
+                                                       static_cast<const float*>(x_res->data),
+                                                       static_cast<float*>(add2->data),
+                                                       cols, uint32_t(gs0->ne[1]))) {
+                        ++st->layer5; i += 9; continue;
+                    }
+                }
+            }
+        }
         if (n_tokens == 1u && (i + 3) < cgraph->n_nodes && ggml_backend_spurs_fused5_enabled(ctx)) {
             ggml_tensor* up_node = cgraph->nodes[i + 1]; ggml_tensor* glu_node = cgraph->nodes[i + 2]; ggml_tensor* dn_node = cgraph->nodes[i + 3];
             if (up_node->op == GGML_OP_MUL_MAT && up_node->src[1] == src1 &&
