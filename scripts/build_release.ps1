@@ -1,3 +1,9 @@
+param(
+    [string]$WslDistro       = $(if ($env:WSL_DISTRO) { $env:WSL_DISTRO } else { "Debian" }),
+    [string]$SpuToolchainBin = $(if ($env:SPU_TOOLCHAIN_BIN) { $env:SPU_TOOLCHAIN_BIN } else { "/opt/cell/toolchain/bin" }),
+    [string]$Msys2Bin        = $(if ($env:MSYS2_ROOT) { Join-Path $env:MSYS2_ROOT "ucrt64\bin" } else { "" })
+)
+
 $ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $PSScriptRoot
 $version  = "0.2.6"
@@ -8,11 +14,11 @@ $zipPath  = "$relDir.zip"
 Write-Host "1. Compiling hardened SPU kernels (q4 & q8) via Cell SDK spu-gcc..."
 function Assert-SpuLocalStoreBudget {
     param([string]$WslElfPath, [int]$LimitBytes = 262144, [int]$MarginBytes = 4096)
-    $nmOut = wsl -d Debian bash -lc "/opt/cell/toolchain/bin/spu-nm -n $WslElfPath"
+    $nmOut = wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-nm' -n '$WslElfPath'"
     $endLine = $nmOut | Select-String '\s[BAb]\s+_end$' | Select-Object -First 1
     if (-not $endLine) { throw "Could not find _end symbol in $WslElfPath" }
     $endAddr = [Convert]::ToInt64(($endLine.ToString().Trim() -split '\s+')[0], 16)
-    $dis = wsl -d Debian bash -lc "/opt/cell/toolchain/bin/spu-objdump -d $WslElfPath"
+    $dis = wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-objdump' -d '$WslElfPath'"
     $frames = @{}; $edges = @{}; $cur = ""
     foreach ($ln in $dis) {
         if ($ln -match '^[0-9a-f]+\s+<([^>]+)>:') { $cur = $Matches[1]; if (-not $frames.ContainsKey($cur)) { $frames[$cur] = 0; $edges[$cur] = [System.Collections.Generic.HashSet[string]]::new() }; continue }
@@ -35,14 +41,19 @@ function Assert-SpuLocalStoreBudget {
     if ($req -gt $LimitBytes) { throw "SPU Local Store overflow: $req > $LimitBytes" }
 }
 $wslRoot = "/mnt/" + $root.Substring(0, 1).ToLowerInvariant() + ($root.Substring(2) -replace '\\', '/')
-wsl -d Debian bash -lc "/opt/cell/toolchain/bin/spu-gcc -O2 -Wall -Werror -std=gnu99 -DSPU_COMPACT_BSS=1 '$wslRoot/spu/llama_matmul_q4.c' -o '$wslRoot/spu/llama_matmul_q4.elf'"
+wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-gcc' -O2 -Wall -Werror -std=gnu99 -DSPU_COMPACT_BSS=1 '$wslRoot/spu/llama_matmul_q4.c' -o '$wslRoot/spu/llama_matmul_q4.elf'"
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q4 failed" }
 Assert-SpuLocalStoreBudget -WslElfPath "$wslRoot/spu/llama_matmul_q4.elf"
-wsl -d Debian bash -lc "/opt/cell/toolchain/bin/spu-gcc -O2 -std=gnu99 '$wslRoot/spu/llama_matmul_q8.c' -o '$wslRoot/spu/llama_matmul_q8.elf'"
+wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-gcc' -O2 -std=gnu99 '$wslRoot/spu/llama_matmul_q8.c' -o '$wslRoot/spu/llama_matmul_q8.elf'"
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q8 failed" }
 
 Write-Host "2. Building static pxvc_server.exe (zero external MSYS2 DLLs)..."
-$env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+if (-not (Get-Command g++ -ErrorAction SilentlyContinue) -and $Msys2Bin -and (Test-Path $Msys2Bin)) {
+    $env:PATH = "$Msys2Bin;$env:PATH"
+}
+if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
+    throw "MSYS2 UCRT64 g++ not found in PATH. Add your MSYS2 ucrt64\bin directory to PATH or pass -Msys2Bin / set MSYS2_ROOT."
+}
 g++ -O2 -march=native -fopenmp -std=c++20 -static -I"$root\include" "$root\src\pxvc_server.cpp" -o "$root\pxvc_server.exe" -lsetupapi -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "pxvc_server.exe build failed" }
 
