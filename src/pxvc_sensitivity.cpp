@@ -58,12 +58,15 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--top") == 0 && i + 1 < argc) topN = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--layer-only") == 0) layerOnly = true; else if (std::strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) calPrompt = argv[++i];
     }
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) { std::printf("Cannot open %s\n", path); return 1; }
+    const uint64_t fileSize = uint64_t(f.tellg());
+    f.seekg(0, std::ios::beg);
     uint32_t magic = 0, ver = 0; uint64_t tensorCount = 0, kvCount = 0;
     f.read(reinterpret_cast<char*>(&magic), 4);
     if (magic != 0x46554747u) { std::printf("Error: input must be a GGUF file\n"); return 1; }
     f.read(reinterpret_cast<char*>(&ver), 4); f.read(reinterpret_cast<char*>(&tensorCount), 8); f.read(reinterpret_cast<char*>(&kvCount), 8);
+    if (!f || ver < 2u || ver > 3u || tensorCount == 0 || tensorCount > 65536ULL || kvCount > 65536ULL) { std::printf("Error: invalid GGUF header counts\n"); return 1; }
     auto r_u32 = [&]() { uint32_t v = 0; f.read(reinterpret_cast<char*>(&v), 4); return v; };
     auto r_u64 = [&]() { uint64_t v = 0; f.read(reinterpret_cast<char*>(&v), 8); return v; };
     auto r_f32 = [&]() { float v = 0; f.read(reinterpret_cast<char*>(&v), 4); return v; };
@@ -90,37 +93,46 @@ int main(int argc, char** argv) {
         } else if (vt == GGUF_FLOAT32) {
             float v = r_f32(); if (ew(".rope.freq_base")) rope_freq_base = v; else if (ew(".attention.layer_norm_rms_epsilon")) rms_eps = v;
         } else if (k == "tokenizer.ggml.tokens" && vt == GGUF_ARRAY) {
-            r_u32(); uint64_t c = r_u64(); vocab_size = int(c); vocab.resize(size_t(c)); for (uint64_t j = 0; j < c; ++j) vocab[j] = r_str();
+            r_u32(); uint64_t c = r_u64(); if (!f || c == 0 || c > 2000000ULL) return 1; vocab_size = int(c); vocab.resize(size_t(c)); for (uint64_t j = 0; j < c; ++j) vocab[j] = r_str();
         } else skip(vt);
     }
     if (n_kv_heads == 0) n_kv_heads = n_heads;
+    if (!f || align == 0 || (align & (align - 1u)) != 0u || align > 4096u || dim <= 0 || dim > 16384 || hidden_dim <= 0 || hidden_dim > 65536 || n_layers <= 0 || n_layers > 256 || n_heads <= 0 || n_kv_heads <= 0 || n_kv_heads > n_heads || (n_heads % n_kv_heads) != 0 || (dim % n_heads) != 0 || vocab_size <= 0 || vocab_size > 2000000 || bos_id < -1 || bos_id >= vocab_size) return 1;
     std::unordered_map<std::string, TensorMeta> tmap;
     for (uint64_t i = 0; i < tensorCount; ++i) {
-        TensorMeta tm{}; tm.name = r_str(); uint32_t nd = r_u32(); tm.dims.resize(nd);
+        TensorMeta tm{}; tm.name = r_str(); uint32_t nd = r_u32(); if (!f || nd == 0 || nd > 8u) return 1; tm.dims.resize(nd);
         for (uint32_t d = 0; d < nd; ++d) tm.dims[d] = r_u64();
         tm.type = r_u32(); tm.offset = r_u64(); tmap[tm.name] = tm;
     }
     uint64_t dataStart = (uint64_t(f.tellg()) + align - 1) & ~uint64_t(align - 1);
-    auto load_f32 = [&](const std::string& name, std::vector<float>& out) -> bool {
+    if (!f || dataStart > fileSize) return 1;
+    auto load_f32 = [&](const std::string& name, std::vector<float>& out, size_t expectedElems) -> bool {
         auto it = tmap.find(name); if (it == tmap.end()) return false;
-        size_t cnt = 1; for (uint64_t d : it->second.dims) cnt *= size_t(d);
-        out.resize(cnt); f.seekg(std::streamoff(dataStart + it->second.offset), std::ios::beg);
-        return (it->second.type == 13u) ? dequant_q5k_stream(f, out.data(), cnt) : pxvc::dequant_gguf_stream(it->second.type, f, out.data(), cnt, pxvc::kq_fp16_to_fp32);
+        uint64_t cnt = 1; for (uint64_t d : it->second.dims) { if (d == 0 || cnt > (512ULL * 1024ULL * 1024ULL) / d) return false; cnt *= d; }
+        if (cnt != expectedElems || it->second.offset > fileSize - dataStart) return false;
+        out.resize(size_t(cnt)); f.seekg(std::streamoff(dataStart + it->second.offset), std::ios::beg);
+        return (it->second.type == 13u) ? dequant_q5k_stream(f, out.data(), size_t(cnt)) : pxvc::dequant_gguf_stream(it->second.type, f, out.data(), size_t(cnt), pxvc::kq_fp16_to_fp32);
     };
+    const size_t embElems = size_t(vocab_size) * size_t(dim);
     std::vector<float> tok_emb, rms_final, wcls;
-    if (!load_f32("token_embd.weight", tok_emb) || !load_f32("output_norm.weight", rms_final)) return 1;
-    if (tmap.count("output.weight")) { if (!load_f32("output.weight", wcls)) return 1; } else wcls = tok_emb;
+    if (!load_f32("token_embd.weight", tok_emb, embElems) || !load_f32("output_norm.weight", rms_final, size_t(dim))) return 1;
+    if (tmap.count("output.weight")) { if (!load_f32("output.weight", wcls, embElems)) return 1; } else wcls = tok_emb;
     struct Layer { std::vector<float> rms_att, rms_ffn; WeightTensor w[7]; };
     const char* suffixes[7] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight" };
+    const uint32_t kvDimU = uint32_t((dim * n_kv_heads) / n_heads);
+    const uint32_t expCols[7] = { uint32_t(dim), uint32_t(dim), uint32_t(dim), uint32_t(dim), uint32_t(dim), uint32_t(dim), uint32_t(hidden_dim) };
+    const uint32_t expRows[7] = { uint32_t(dim), kvDimU, kvDimU, uint32_t(dim), uint32_t(hidden_dim), uint32_t(hidden_dim), uint32_t(dim) };
     std::vector<Layer> layers(n_layers); size_t totalXdrBytes = 0;
     for (int l = 0; l < n_layers; ++l) {
         std::string p = "blk." + std::to_string(l) + ".";
-        if (!load_f32(p + "attn_norm.weight", layers[l].rms_att) || !load_f32(p + "ffn_norm.weight", layers[l].rms_ffn)) return 1;
+        if (!load_f32(p + "attn_norm.weight", layers[l].rms_att, size_t(dim)) || !load_f32(p + "ffn_norm.weight", layers[l].rms_ffn, size_t(dim))) return 1;
         for (int k = 0; k < 7; ++k) {
-            std::string tname = p + suffixes[k]; const auto& tm = tmap.at(tname); auto& wt = layers[l].w[k];
-            wt.name = tname; wt.type = tm.type; wt.cols = uint32_t(tm.dims[0]); wt.rows = uint32_t(tm.dims[1]);
+            std::string tname = p + suffixes[k]; auto it = tmap.find(tname);
+            if (it == tmap.end() || it->second.dims.size() != 2u || it->second.dims[0] != expCols[k] || it->second.dims[1] != expRows[k]) return 1;
+            const auto& tm = it->second; auto& wt = layers[l].w[k];
+            wt.name = tname; wt.type = tm.type; wt.cols = expCols[k]; wt.rows = expRows[k];
             wt.xdrBytes = size_t(wt.rows) * q4_row_stride(wt.cols); totalXdrBytes += wt.xdrBytes;
-            if (!load_f32(tname, wt.orig)) return 1;
+            if (!load_f32(tname, wt.orig, size_t(wt.cols) * size_t(wt.rows))) return 1;
             if (wt.type != 2u) simulate_q4_repack(wt.orig, wt.q4, wt.cols, wt.rows);
         }
     }
