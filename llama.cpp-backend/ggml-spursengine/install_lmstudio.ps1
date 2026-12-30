@@ -2,7 +2,7 @@ param(
     [string]$LmStudioBackends = "$env:USERPROFILE\.lmstudio\extensions\backends",
     [string]$LmStudioInternal = "$env:USERPROFILE\.lmstudio\.internal",
     [string]$BaseVersion      = "2.90.0",
-    [string]$LlamaCppRoot     = "C:\SpursEngine\Projects\llama.cpp",
+    [string]$LlamaCppRoot     = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path "llama.cpp"),
     [switch]$Force
 )
 
