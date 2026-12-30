@@ -32,7 +32,7 @@ int main() {
     constexpr int NUM_SPE = 4;
     constexpr uint32_t N = 768, D = 2048, MAX_M = 32;
 
-    std::ifstream ef("C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf", std::ios::binary);
+    std::ifstream ef(pxvc::resolve_asset((argc > 1) ? argv[1] : "", "SPURS_ELF_PATH", "spu", "llama_matmul_q4.elf"), std::ios::binary);
     std::vector<uint8_t> elf((std::istreambuf_iterator<char>(ef)), std::istreambuf_iterator<char>());
     XdrBuffer prog{}, xdrW{}, xdrJob{}, xdrY{}, xdrStat{};
     dev.alloc_xdr(uint32_t(elf.size()), SP3_SPE_MAPPED(SP3_R) | SP3_HOST(SP3_R | SP3_W | SP3_X), SP3_MAP_READ, prog);

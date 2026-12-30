@@ -1,9 +1,8 @@
 #include "../include/pxvc_transport.hpp"
 
 int main(int argc, char** argv) {
-    const char* elfPath = (argc > 1)
-        ? argv[1]
-        : "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\hello_spe.elf";
+    std::string elfStr = pxvc::resolve_asset((argc > 1) ? argv[1] : "", "SPURS_ELF_PATH", "spu", "hello_spe.elf");
+    const char* elfPath = elfStr.c_str();
 
     std::ifstream f(elfPath, std::ios::binary);
     if (!f) {

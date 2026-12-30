@@ -33,8 +33,10 @@ static inline float be32_to_float(const void* p) {
 
 int main() {
     constexpr int NUM_SPE = 4;
-    const char* elfPath   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
-    const char* modelPath = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\models\\stories15M.bin";
+    std::string elfStr   = pxvc::resolve_asset((argc > 1) ? argv[1] : "", "SPURS_ELF_PATH", "spu", "llama_matmul.elf");
+    std::string modelStr = pxvc::resolve_asset((argc > 2) ? argv[2] : "", nullptr, "models", "stories15M.bin");
+    const char* elfPath   = elfStr.c_str();
+    const char* modelPath = modelStr.c_str();
 
     // 1. Read stories15M.bin header and extract layer-0 w1 [hidden_dim x dim]
     std::ifstream mf(modelPath, std::ios::binary);

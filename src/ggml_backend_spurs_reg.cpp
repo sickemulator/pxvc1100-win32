@@ -174,7 +174,7 @@ static const struct ggml_backend_i g_spurs_backend_i = {
 
 extern "C" ggml_backend_t ggml_backend_spurs_create(const char* elf_path) {
     ggml_backend_spurs_t ctx = ggml_backend_spurs_init(
-        elf_path ? elf_path : "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf");
+        pxvc::resolve_asset(elf_path ? elf_path : "", "SPURS_ELF_PATH", "spu", "llama_matmul_q4.elf").c_str());
     if (!ctx) return nullptr;
     static ggml_guid guid = { 0x53,0x50,0x55,0x52,0x53,0x45,0x4e,0x47,0x31,0x30,0x30,0x30,0x00,0x00,0x00,0x01 };
     auto* backend = new ggml_backend{ guid, g_spurs_backend_i, nullptr, ctx };

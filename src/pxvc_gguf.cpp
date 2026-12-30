@@ -640,13 +640,40 @@ struct LayerOffsets {
     uint32_t wq = 0, wk = 0, wv = 0, wo = 0, w1 = 0, w2 = 0, w3 = 0;
 };
 
+static std::string resolve_repo_asset(const std::string& explicitPath, const char* envVar, const char* subDir, const char* fileName) {
+    auto exists = [](const std::string& p) -> bool {
+        if (p.empty()) return false;
+        std::ifstream f(p, std::ios::binary);
+        return f.good();
+    };
+    if (exists(explicitPath)) return explicitPath;
+    if (envVar) {
+        if (const char* ev = std::getenv(envVar)) {
+            if (exists(ev)) return ev;
+        }
+    }
+    char exeBuf[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameA(nullptr, exeBuf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::string exeDir(exeBuf, len);
+        size_t slash = exeDir.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            exeDir.resize(slash);
+            std::string candSub = exeDir + "\\" + subDir + "\\" + fileName;
+            if (exists(candSub)) return candSub;
+            std::string candFlat = exeDir + "\\" + fileName;
+            if (exists(candFlat)) return candFlat;
+        }
+    }
+    std::string relSub = std::string(subDir) + "\\" + fileName;
+    if (exists(relSub)) return relSub;
+    return relSub;
+}
 int main(int argc, char** argv) {
     bool forceHostWcls = false, noFused5 = false; float temp = 0.0f;
     std::vector<TensorOverride> overrides;
     const char* ggufPath  = nullptr;
-    const char* elfFp32   = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul.elf";
-    const char* elfQ8     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q8.elf";
-    const char* elfQ4     = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf";
+    std::string customElf;
     std::string promptStr = "Once upon a time";
     int steps = 64;
     SpuMatmulPool::QuantMode qmode = SpuMatmulPool::QuantMode::Q4;
@@ -667,6 +694,7 @@ int main(int argc, char** argv) {
         }
         else if (i + 1 < argc) {
             if      (flag == "-m") ggufPath  = argv[++i];
+            else if (flag == "--elf") customElf = argv[++i];
             else if (flag == "-i") promptStr = argv[++i];
             else if (flag == "-n") steps     = std::atoi(argv[++i]);
             else if (flag == "-t") temp      = float(std::atof(argv[++i]));
@@ -854,8 +882,10 @@ int main(int argc, char** argv) {
 
     SpuMatmulPool pool(dev);
     pool.qmode = qmode;
-    const char* elfPath = (qmode == SpuMatmulPool::QuantMode::Q4) ? elfQ4
-                        : (qmode == SpuMatmulPool::QuantMode::Q8) ? elfQ8 : elfFp32;
+    const char* defaultElf = (qmode == SpuMatmulPool::QuantMode::Q4) ? "llama_matmul_q4.elf"
+                           : (qmode == SpuMatmulPool::QuantMode::Q8) ? "llama_matmul_q8.elf" : "llama_matmul.elf";
+    std::string elfStr = resolve_repo_asset(customElf, "SPURS_ELF_PATH", "spu", defaultElf);
+    const char* elfPath = elfStr.c_str();
     int kv_dim = (cfg.dim * cfg.n_kv_heads) / cfg.n_heads;
     int head_size = cfg.dim / cfg.n_heads;
     uint32_t maxDim = uint32_t(std::max({cfg.dim, cfg.hidden_dim, wclsOnSpu ? cfg.vocab_size : 0}));

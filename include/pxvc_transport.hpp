@@ -298,4 +298,39 @@ public:
     }
 };
 
+inline std::string resolve_asset(const std::string& explicitPath, const char* envVar, const char* subDir, const char* fileName) {
+    auto exists = [](const std::string& p) -> bool {
+        if (p.empty()) return false;
+        std::ifstream f(p, std::ios::binary);
+        return f.good();
+    };
+    if (exists(explicitPath)) return explicitPath;
+    if (envVar) {
+        if (const char* ev = std::getenv(envVar)) {
+            if (exists(ev)) return ev;
+        }
+    }
+    char exeBuf[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameA(nullptr, exeBuf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::string exeDir(exeBuf, len);
+        size_t slash = exeDir.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            exeDir.resize(slash);
+            if (subDir && subDir[0] != '\0') {
+                std::string candSub = exeDir + "\\" + subDir + "\\" + fileName;
+                if (exists(candSub)) return candSub;
+            }
+            std::string candFlat = exeDir + "\\" + fileName;
+            if (exists(candFlat)) return candFlat;
+        }
+    }
+    if (subDir && subDir[0] != '\0') {
+        std::string relSub = std::string(subDir) + "\\" + fileName;
+        if (exists(relSub)) return relSub;
+        return relSub;
+    }
+    return fileName;
+}
+
 } // namespace pxvc

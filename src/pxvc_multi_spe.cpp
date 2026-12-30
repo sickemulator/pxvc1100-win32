@@ -21,7 +21,8 @@ static double now_ms() {
 int main() {
     constexpr int NUM_SPE = 4;
     constexpr uint32_t LOOPS = 50000000u; // 50M iterations per SPE
-    const char* elfPath = "C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\multi_spe.elf";
+    std::string elfStr = pxvc::resolve_asset((argc > 1) ? argv[1] : "", "SPURS_ELF_PATH", "spu", "multi_spe.elf");
+    const char* elfPath = elfStr.c_str();
 
     Device dev;
     if (!dev.open()) {

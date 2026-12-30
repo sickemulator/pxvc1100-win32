@@ -1,9 +1,11 @@
+#include "pxvc_transport.hpp"
 #include "../include/ggml_spursengine.h"
 #include <cstdio>
 #include <vector>
 
 int main() {
-    auto ctx = ggml_backend_spurs_init("C:\\SpursEngine\\Projects\\pxvc1100-win32\\spu\\llama_matmul_q4.elf");
+    std::string elfStr = pxvc::resolve_asset("", "SPURS_ELF_PATH", "spu", "llama_matmul_q4.elf");
+    auto ctx = ggml_backend_spurs_init(elfStr.c_str());
     if (!ctx) return 1;
 
     uint32_t b1 = ggml_backend_spurs_alloc_buffer(ctx, 64u * 1024u * 1024u, "blk.0..15.weights");
