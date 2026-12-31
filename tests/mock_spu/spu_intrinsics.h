@@ -31,3 +31,6 @@ inline vec_float4 spu_mul(vec_float4 a, vec_float4 b) { vec_float4 r; for (int i
 inline vec_float4 spu_madd(vec_float4 a, vec_float4 b, vec_float4 c) { vec_float4 r; for (int i = 0; i < 4; ++i) mk::pw(r, i, mk::u(mk::f(mk::gw(a, i)) * mk::f(mk::gw(b, i)) + mk::f(mk::gw(c, i)))); return r; }
 inline vec_float4 spu_nmsub(vec_float4 a, vec_float4 b, vec_float4 c) { vec_float4 r; for (int i = 0; i < 4; ++i) mk::pw(r, i, mk::u(mk::f(mk::gw(c, i)) - mk::f(mk::gw(a, i)) * mk::f(mk::gw(b, i)))); return r; }
 inline float spu_extract(vec_float4 a, int i) { return mk::f(mk::gw(a, i)); }
+inline vec_uchar16 spu_or(vec_uchar16 a, vec_uchar16 b) { return a | b; }
+inline vec_uchar16 spu_cmpeq(vec_uchar16 a, vec_uchar16 b) { vec_uchar16 r; for (int i = 0; i < 16; ++i) r[i] = (a[i] == b[i]) ? 0xFFu : 0x00u; return r; }
+inline vec_float4 spu_make_f4(float a, float b, float c, float d) { vec_float4 r; mk::pw(r,0,mk::u(a)); mk::pw(r,1,mk::u(b)); mk::pw(r,2,mk::u(c)); mk::pw(r,3,mk::u(d)); return r; }

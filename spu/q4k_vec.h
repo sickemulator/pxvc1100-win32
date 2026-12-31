@@ -2,6 +2,9 @@
 #define PXVC_SPU_Q4K_VEC_H
 #include <spu_intrinsics.h>
 #include <stdint.h>
+#ifdef __SPU__
+#define spu_make_f4(a,b,c,d) ((vec_float4){(a),(b),(c),(d)})
+#endif
 static inline float spu_fp16_le_to_f32(unsigned char lo, unsigned char hi) {
     unsigned int h = (unsigned int)lo | ((unsigned int)hi << 8);
     union { unsigned int u; float f; } u;
