@@ -609,7 +609,7 @@ bool ggml_backend_spurs_layer_fused(ggml_backend_spurs_t ctx, uint32_t wo_buf_id
     auto* dstY = reinterpret_cast<uint32_t*>(y_out);
     for (uint32_t c = 0; c < cols; ++c) dstY[c] = _byteswap_ulong(srcY[c]);
 
-    ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, 2.0 * double(cols) * double(cols) + 6.0 * double(cols) * double(inter));
+    ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, 2.0 * double(cols) * double(cols) + 6.0 * double(cols) * double(inter), 2u);
     return true;
 }
 
@@ -684,7 +684,7 @@ bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
             auto* dstY = reinterpret_cast<uint32_t*>(y);
             for (uint32_t c = 0; c < cols; ++c) dstY[c] = _byteswap_ulong(srcY[c]);
 
-            ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, 6.0 * double(cols) * double(inter));
+            ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, 6.0 * double(cols) * double(inter), 1u);
             return true;
         }
     }

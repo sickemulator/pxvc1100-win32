@@ -1,175 +1,368 @@
 #include "../include/pxvc_transport.hpp"
+#include "../include/pxvc_telemetry.hpp"
 #include <shellapi.h>
-#include <cstdio>
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <thread>
 
 using namespace pxvc;
 
 namespace {
 
-constexpr UINT WM_TRAYICON   = WM_APP + 1;
-constexpr UINT ID_TIMER_POLL = 1001;
-constexpr UINT IDM_WAKE      = 2001;
-constexpr UINT IDM_TELEMETRY = 2002;
-constexpr UINT IDM_EXIT      = 2003;
+constexpr UINT WM_TRAYICON     = WM_APP + 1;
+constexpr UINT WM_WAKE_DONE    = WM_APP + 2;
+constexpr UINT ID_TIMER_POLL   = 1001;
+constexpr UINT IDM_WAKE        = 2001;
+constexpr UINT IDM_TELEMETRY   = 2002;
+constexpr UINT IDM_COPY_SNAP   = 2003;
+constexpr UINT IDM_PAUSE_POLL  = 2004;
+constexpr UINT IDM_EXIT        = 2005;
+
+constexpr uint32_t kTelemetryMagic = 0x53505531u;
+constexpr uint64_t kStaleMs        = 500ull;
+constexpr uint64_t kNoticeTtlMs    = 3000ull;
 
 enum class CardState { Offline, Standby, Alive, Busy };
 
-NOTIFYICONDATAW g_nid{};
-HICON g_icoGreen = nullptr, g_icoCyan = nullptr, g_icoAmber = nullptr, g_icoRed = nullptr;
-CardState g_lastState = CardState::Offline;
+struct TelemetrySnapshot {
+    bool     mapped          = false;
+    bool     fresh           = false;
+    uint64_t ageMs           = 0;
+    uint32_t activeSpecs     = 0;
+    uint32_t speLoad[4]{};
+    uint32_t avgLoadPct      = 0;
+    double   xdrMb           = 0.0;
+    double   budgetMb        = double(XDR_BUDGET_BYTES) / (1024.0 * 1024.0);
+    uint64_t totalDispatches = 0;
+    uint64_t fused5Hits      = 0;
+    uint64_t layer5Hits      = 0;
+    uint64_t activeSpeUs     = 0;
+    double   gflops          = 0.0;
+};
 
-HICON make_spurs_chip_icon(COLORREF coreFill) {
+struct HudGdiCache {
+    UINT     dpi        = 96;
+    HFONT    hFontTitle = nullptr;
+    HFONT    hFontBody  = nullptr;
+    HFONT    hFontMono  = nullptr;
+    HBRUSH   hBg        = nullptr;
+    HBRUSH   hTrack     = nullptr;
+    HBRUSH   hBorder    = nullptr;
+    HBRUSH   hSpeFill   = nullptr;
+    HBRUSH   hXdrFill   = nullptr;
+
+    void destroy() {
+        if (hFontTitle) { DeleteObject(hFontTitle); hFontTitle = nullptr; }
+        if (hFontBody)  { DeleteObject(hFontBody);  hFontBody  = nullptr; }
+        if (hFontMono)  { DeleteObject(hFontMono);  hFontMono  = nullptr; }
+        if (hBg)        { DeleteObject(hBg);        hBg        = nullptr; }
+        if (hTrack)     { DeleteObject(hTrack);     hTrack     = nullptr; }
+        if (hBorder)    { DeleteObject(hBorder);    hBorder    = nullptr; }
+        if (hSpeFill)   { DeleteObject(hSpeFill);   hSpeFill   = nullptr; }
+        if (hXdrFill)   { DeleteObject(hXdrFill);   hXdrFill   = nullptr; }
+        dpi = 0;
+    }
+
+    void ensure(HWND hw) {
+        UINT curDpi = 96;
+        if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+            using GetDpiFn = UINT(WINAPI*)(HWND);
+            auto fn = reinterpret_cast<GetDpiFn>(GetProcAddress(user32, "GetDpiForWindow"));
+            if (fn) curDpi = fn(hw);
+        }
+        if (curDpi == 0) curDpi = 96;
+        if (dpi == curDpi && hFontTitle) return;
+        destroy();
+        dpi = curDpi;
+
+        auto scaled = [&](int px) { return MulDiv(px, int(dpi), 96); };
+        hFontTitle = CreateFontW(-scaled(14), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        hFontBody  = CreateFontW(-scaled(12), 0, 0, 0, FW_NORMAL,   0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        hFontMono  = CreateFontW(-scaled(12), 0, 0, 0, FW_MEDIUM,   0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+        hBg        = CreateSolidBrush(RGB(17, 21, 27));
+        hTrack     = CreateSolidBrush(RGB(38, 46, 58));
+        hBorder    = CreateSolidBrush(RGB(56, 68, 86));
+        hSpeFill   = CreateSolidBrush(RGB(40, 180, 240));
+        hXdrFill   = CreateSolidBrush(RGB(235, 175, 45));
+    }
+};
+
+NOTIFYICONDATAW    g_nid{};
+HICON              g_icoGreen = nullptr, g_icoCyan = nullptr, g_icoAmber = nullptr, g_icoRed = nullptr;
+UINT               g_wmTaskbarCreated = 0;
+CardState          g_lastState = CardState::Offline;
+TelemetrySnapshot  g_lastSnap{};
+HWND               g_hudWnd = nullptr;
+HudGdiCache        g_hudGdi{};
+bool               g_pollPaused = false;
+std::atomic<bool>  g_wakeInFlight{false};
+std::atomic<bool>  g_closing{false};
+std::wstring       g_wakeNotice;
+uint64_t           g_wakeNoticeUntilMs = 0;
+
+void set_notice(const wchar_t* msg) {
+    g_wakeNotice = msg;
+    g_wakeNoticeUntilMs = GetTickCount64() + kNoticeTtlMs;
+}
+COLORREF state_accent(CardState st) {
+    switch (st) {
+    case CardState::Alive:   return RGB(40, 210, 90);
+    case CardState::Busy:    return RGB(40, 180, 240);
+    case CardState::Standby: return RGB(240, 180, 30);
+    default:                 return RGB(220, 50, 50);
+    }
+}
+
+HICON state_icon(CardState st, bool freshTelemetry) {
+    switch (st) {
+    case CardState::Alive:   return g_icoGreen;
+    case CardState::Busy:    return freshTelemetry ? g_icoCyan : g_icoAmber;
+    case CardState::Standby: return g_icoAmber;
+    default:                 return g_icoRed;
+    }
+}
+
+HICON make_spurs_chip_icon(COLORREF coreFill, int sizePx = 16) {
+    sizePx = std::clamp(sizePx, 16, 32);
     HDC hdc = GetDC(nullptr);
     BITMAPV5HEADER bi{};
-    bi.bV5Size        = sizeof(bi);
-    bi.bV5Width       = 16;
-    bi.bV5Height      = -16;
-    bi.bV5Planes      = 1;
-    bi.bV5BitCount    = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask     = 0x00FF0000;
-    bi.bV5GreenMask   = 0x0000FF00;
-    bi.bV5BlueMask    = 0x000000FF;
-    bi.bV5AlphaMask   = 0xFF000000;
+    bi.bV5Size = sizeof(bi); bi.bV5Width = sizePx; bi.bV5Height = -sizePx; bi.bV5Planes = 1; bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS; bi.bV5RedMask = 0x00FF0000; bi.bV5GreenMask = 0x0000FF00; bi.bV5BlueMask = 0x000000FF; bi.bV5AlphaMask = 0xFF000000;
     uint32_t* px = nullptr;
     HBITMAP hColor = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, reinterpret_cast<void**>(&px), nullptr, 0);
-    HBITMAP hMask  = CreateBitmap(16, 16, 1, 1, nullptr);
+    HBITMAP hMask  = CreateBitmap(sizePx, sizePx, 1, 1, nullptr);
     ReleaseDC(nullptr, hdc);
+    if (!hColor || !hMask || !px) { if (hColor) DeleteObject(hColor); if (hMask) DeleteObject(hMask); return nullptr; }
 
-    uint32_t cr = GetRValue(coreFill), cg = GetGValue(coreFill), cb = GetBValue(coreFill);
-    uint32_t cCore   = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
-    uint32_t cBody   = 0xFF1C2026u;
-    uint32_t cBorder = 0xFF5A6577u;
-    uint32_t cPin    = 0xFFD4AF37u;
+    const uint32_t cCore = 0xFF000000u | (uint32_t(GetRValue(coreFill)) << 16) | (uint32_t(GetGValue(coreFill)) << 8) | uint32_t(GetBValue(coreFill));
+    const uint32_t cBody = 0xFF1C2026u, cBorder = 0xFF5A6577u, cPin = 0xFFD4AF37u;
+    const int margin = std::max(2, sizePx / 8), chipMin = margin, chipMax = sizePx - 1 - margin, span = std::max(1, chipMax - chipMin - 1);
+    const int coreA0 = chipMin + 1 + span / 5, coreA1 = chipMin + 1 + (span * 2) / 5, coreB0 = chipMin + 1 + (span * 3) / 5, coreB1 = chipMin + 1 + (span * 4) / 5;
 
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
+    for (int y = 0; y < sizePx; ++y) {
+        for (int x = 0; x < sizePx; ++x) {
             uint32_t col = 0x00000000u;
-            bool inChip = (x >= 2 && x <= 13 && y >= 2 && y <= 13);
+            bool inChip = (x >= chipMin && x <= chipMax && y >= chipMin && y <= chipMax);
             if (!inChip) {
-                if (((y == 1 || y == 14) && (x == 4 || x == 7 || x == 10)) ||
-                    ((x == 1 || x == 14) && (y == 4 || y == 7 || y == 10))) {
-                    col = cPin;
-                }
-            } else if (x == 2 || x == 13 || y == 2 || y == 13) {
+                bool pinX = (x == chipMin + span / 4 || x == chipMin + span / 2 || x == chipMax - span / 4);
+                bool pinY = (y == chipMin + span / 4 || y == chipMin + span / 2 || y == chipMax - span / 4);
+                if (((y == margin - 1 || y == chipMax + 1) && pinX) || ((x == margin - 1 || x == chipMax + 1) && pinY)) col = cPin;
+            } else if (x == chipMin || x == chipMax || y == chipMin || y == chipMax) {
                 col = cBorder;
             } else {
-                bool speX = (x >= 4 && x <= 6) || (x >= 9 && x <= 11);
-                bool speY = (y >= 4 && y <= 6) || (y >= 9 && y <= 11);
+                bool speX = (x >= coreA0 && x <= coreA1) || (x >= coreB0 && x <= coreB1);
+                bool speY = (y >= coreA0 && y <= coreA1) || (y >= coreB0 && y <= coreB1);
                 col = (speX && speY) ? cCore : cBody;
             }
-            px[y * 16 + x] = col;
+            px[y * sizePx + x] = col;
         }
     }
     ICONINFO ii{ TRUE, 0, 0, hMask, hColor };
     HICON ico = CreateIconIndirect(&ii);
-    DeleteObject(hColor);
-    DeleteObject(hMask);
+    DeleteObject(hColor); DeleteObject(hMask);
     return ico;
 }
 
-#include "../include/pxvc_telemetry.hpp"
-static bool read_live_telemetry(uint32_t& loadPct, double& xdrMb, double& budgetMb, double& gflops) {
-    loadPct = 0u; xdrMb = 0.0; budgetMb = 94.0; gflops = 0.0;
+TelemetrySnapshot read_live_telemetry() {
+    TelemetrySnapshot out{};
+    out.budgetMb = double(XDR_BUDGET_BYTES) / (1024.0 * 1024.0);
     HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\PxvcSpursTelemetryV1");
-    if (!h) return false;
-    const auto* v = static_cast<const pxvc::SpursTelemetry*>(MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(pxvc::SpursTelemetry)));
-    if (!v || v->magic != 0x53505531u) { if (v) UnmapViewOfFile(v); CloseHandle(h); return false; }
-    pxvc::SpursTelemetry s = *v; UnmapViewOfFile(v); CloseHandle(h);
-    xdrMb = double(s.xdrUsedBytes) / (1024.0 * 1024.0);
-    budgetMb = (s.xdrBudgetBytes > 0) ? (double(s.xdrBudgetBytes) / (1024.0 * 1024.0)) : 94.0;
-    uint64_t nowMs = GetTickCount64();
-    if (s.lastUpdateMs != 0 && nowMs >= s.lastUpdateMs && (nowMs - s.lastUpdateMs) <= 500ull) {
-        uint64_t sum = 0; for (int i = 0; i < 4; ++i) sum += (s.speLoadPct[i] > 100u ? 100u : s.speLoadPct[i]);
-        loadPct = uint32_t(sum / 4u); gflops = s.lastGflops;
+    if (!h) return out;
+
+    const auto* v = static_cast<const volatile SpursTelemetry*>(MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(SpursTelemetry)));
+    if (!v) { CloseHandle(h); return out; }
+
+    SpursTelemetry s{};
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        uint64_t seq0 = v->seq;
+        MemoryBarrier();
+        if (seq0 & 1ull) continue;
+        std::memcpy(&s, const_cast<const SpursTelemetry*>(v), sizeof(s));
+        MemoryBarrier();
+        if (seq0 == v->seq && s.magic == kTelemetryMagic) { out.mapped = true; break; }
     }
-    return true;
-}
-HWND g_hudWnd = nullptr;
-LRESULT CALLBACK HudProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_CLOSE) { ShowWindow(hw, SW_HIDE); return 0; }
-    if (msg == WM_LBUTTONDOWN) { int x = LOWORD(lp), y = HIWORD(lp); if (x >= 312 && x <= 334 && y >= 6 && y <= 26) { ShowWindow(hw, SW_HIDE); return 0; } SendMessageW(hw, WM_NCLBUTTONDOWN, HTCAPTION, 0); return 0; }
-    if (msg == WM_PAINT) {
-        PAINTSTRUCT ps; HDC hdc = BeginPaint(hw, &ps); RECT rc; GetClientRect(hw, &rc);
-        HBRUSH bg = CreateSolidBrush(RGB(22, 26, 32)), trk = CreateSolidBrush(RGB(38, 44, 54));
-        HBRUSH cSpe = CreateSolidBrush(RGB(40, 180, 240)), cXdr = CreateSolidBrush(RGB(235, 175, 45));
-        FillRect(hdc, &rc, bg); SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(230, 235, 242));
-        HFONT hf = CreateFontW(15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI"); HGDIOBJ oldF = SelectObject(hdc, hf);
-        uint32_t lpPct = 0; double xMb = 0, bMb = 94, gf = 0; read_live_telemetry(lpPct, xMb, bMb, gf);
-        wchar_t hdr[96]; swprintf_s(hdr, L"PxVC1100 Telemetry  |  %.1f GFLOP/s", gf); TextOutW(hdc, 12, 8, hdr, int(wcslen(hdr)));
-        SetTextColor(hdc, RGB(180, 190, 205)); TextOutW(hdc, 319, 7, L"X", 1); SetTextColor(hdc, RGB(230, 235, 242));
+    UnmapViewOfFile(const_cast<const SpursTelemetry*>(v));
+    CloseHandle(h);
+    if (!out.mapped) return out;
+
+    out.activeSpecs     = s.activeSpecs;
+    out.xdrMb           = double(s.xdrUsedBytes) / (1024.0 * 1024.0);
+    out.budgetMb        = (s.xdrBudgetBytes > 0) ? (double(s.xdrBudgetBytes) / (1024.0 * 1024.0)) : out.budgetMb;
+    out.totalDispatches = s.totalDispatches;
+    out.fused5Hits      = s.fused5Hits;
+    out.layer5Hits      = s.layer5Hits;
+    out.activeSpeUs     = s.activeSpeUs;
+
+    const uint64_t nowMs = GetTickCount64();
+    if (s.lastUpdateMs != 0 && nowMs >= s.lastUpdateMs) {
+        out.ageMs = nowMs - s.lastUpdateMs;
+        out.fresh = (out.ageMs <= kStaleMs);
+    }
+    if (out.fresh) {
+        uint64_t sum = 0;
         for (int i = 0; i < 4; ++i) {
-            int y = 38 + i * 24; wchar_t lbl[32]; swprintf_s(lbl, L"SPE %d: %3u%%", i, lpPct); TextOutW(hdc, 12, y, lbl, int(wcslen(lbl)));
-            RECT rT{102, y + 3, 326, y + 16}; FillRect(hdc, &rT, trk);
-            RECT rF{102, y + 3, 102 + int((224 * lpPct) / 100), y + 16}; if (lpPct > 0) FillRect(hdc, &rF, cSpe);
+            uint32_t p = std::min<uint32_t>(100u, s.speLoadPct[i]);
+            out.speLoad[i] = p; sum += p;
         }
-        int yx = 142; wchar_t xlbl[48]; swprintf_s(xlbl, L"XDR: %.1f/%.0fMB", xMb, bMb); TextOutW(hdc, 12, yx, xlbl, int(wcslen(xlbl)));
-        int xPct = (bMb > 0) ? int(std::min(100.0, (xMb * 100.0) / bMb)) : 0;
-        RECT rXT{128, yx + 3, 326, yx + 16}; FillRect(hdc, &rXT, trk);
-        RECT rXF{128, yx + 3, 128 + (198 * xPct) / 100, yx + 16}; if (xPct > 0) FillRect(hdc, &rXF, cXdr);
-        SelectObject(hdc, oldF); DeleteObject(hf); DeleteObject(bg); DeleteObject(trk); DeleteObject(cSpe); DeleteObject(cXdr); EndPaint(hw, &ps); return 0;
+        out.avgLoadPct = uint32_t(sum / 4u);
+        out.gflops     = s.lastGflops;
     }
-    return DefWindowProcW(hw, msg, wp, lp);
+    return out;
 }
+
 CardState probe_card() {
     Device dev;
     dev.claimSession = false;
-    if (!dev.open()) {
-        return (GetLastError() == ERROR_SHARING_VIOLATION) ? CardState::Busy : CardState::Offline;
-    }
-    SpursCmd probe{};
-    probe.op  = SP3_VERSION;
-    probe.len = 4;
-    if (dev.cmd(probe) == 0 && be32(probe.data) != 0) {
-        return CardState::Alive;
-    }
-    return CardState::Standby;
+    if (!dev.open()) return (GetLastError() == ERROR_SHARING_VIOLATION) ? CardState::Busy : CardState::Offline;
+    SpursCmd probe{}; probe.op = SP3_VERSION; probe.len = 4;
+    return (dev.cmd(probe) == 0 && be32(probe.data) != 0) ? CardState::Alive : CardState::Standby;
+}
+std::wstring format_snapshot_text(CardState st, const TelemetrySnapshot& snap) {
+    const wchar_t* stName = (st == CardState::Alive) ? L"Alive" : (st == CardState::Busy) ? L"Busy" : (st == CardState::Standby) ? L"Standby" : L"Offline";
+    wchar_t buf[420];
+    swprintf_s(buf, L"PxVC1100 state=%s spes=%u spe=[%u,%u,%u,%u] avg=%u%% xdr=%.1f/%.0fMB disp=%llu f5=%llu l5=%llu spe_us=%llu gflops=%.1f fresh=%s age_ms=%llu",
+               stName, snap.activeSpecs, snap.speLoad[0], snap.speLoad[1], snap.speLoad[2], snap.speLoad[3], snap.avgLoadPct,
+               snap.xdrMb, snap.budgetMb, static_cast<unsigned long long>(snap.totalDispatches),
+               static_cast<unsigned long long>(snap.fused5Hits), static_cast<unsigned long long>(snap.layer5Hits),
+               static_cast<unsigned long long>(snap.activeSpeUs), snap.gflops, snap.fresh ? L"yes" : L"stale", static_cast<unsigned long long>(snap.ageMs));
+    return buf;
 }
 
-void update_tray(HWND hwnd) {
+void copy_to_clipboard(HWND hwnd, const std::wstring& text) {
+    if (!OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    if (HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        if (void* dst = GlobalLock(hMem)) { std::memcpy(dst, text.c_str(), bytes); GlobalUnlock(hMem); SetClipboardData(CF_UNICODETEXT, hMem); }
+        else GlobalFree(hMem);
+    }
+    CloseClipboard();
+}
+
+void update_tray(HWND hwnd, bool reAdd = false) {
+    if (!g_wakeNotice.empty() && GetTickCount64() >= g_wakeNoticeUntilMs) g_wakeNotice.clear();
     CardState st = probe_card();
-    g_lastState = st;
-    g_nid.cbSize = sizeof(g_nid);
-    g_nid.hWnd   = hwnd;
-    g_nid.uID    = 1;
-    g_nid.uFlags = NIF_ICON | NIF_TIP;
+    TelemetrySnapshot snap = read_live_telemetry();
+    g_lastState = st; g_lastSnap = snap;
 
-    switch (st) {
-    case CardState::Alive:
-        g_nid.hIcon = g_icoGreen;
-        wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Alive (4 SPEs @ 1.5 GHz, Ready)");
-        break;
-    case CardState::Busy:
-        { uint32_t lp = 0; double xm = 0, bm = 94, gf = 0; if (read_live_telemetry(lp, xm, bm, gf)) swprintf_s(g_nid.szTip, L"PxVC1100: Active | SPE Load: %u%% | XDR: %.1f/%.0f MB | %.1f GFLOP/s", lp, xm, bm, gf); else wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Active (Inference Session Running)"); }
-        wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Active (Inference Session Running)");
-        break;
-    case CardState::Standby:
-        g_nid.hIcon = g_icoAmber;
+    g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = hwnd; g_nid.uID = 1;
+    g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; g_nid.uCallbackMessage = WM_TRAYICON;
+    g_nid.hIcon  = state_icon(st, snap.fresh);
+
+    if (st == CardState::Alive) {
+        if (snap.mapped) swprintf_s(g_nid.szTip, L"PxVC1100: Ready | XDR %.1f/%.0f MB | D:%llu%s", snap.xdrMb, snap.budgetMb, static_cast<unsigned long long>(snap.totalDispatches), snap.fresh ? L"" : L" (stale)");
+        else wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Alive (4 SPEs @ 1.5 GHz, Ready)");
+    } else if (st == CardState::Busy) {
+        if (snap.mapped && snap.fresh) swprintf_s(g_nid.szTip, L"PxVC1100: Active | SPE %u%% | XDR %.1f/%.0f MB | %.1f GF/s", snap.avgLoadPct, snap.xdrMb, snap.budgetMb, snap.gflops);
+        else if (snap.mapped) swprintf_s(g_nid.szTip, L"PxVC1100: Busy (stale %.1fs) | XDR %.1f/%.0f MB", double(snap.ageMs) / 1000.0, snap.xdrMb, snap.budgetMb);
+        else wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Active (Inference Session Running)");
+    } else if (st == CardState::Standby) {
         wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Standby (Firmware Unbooted)");
-        break;
-    default:
-        g_nid.hIcon = g_icoRed;
+    } else {
         wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Offline / Not Detected");
-        break;
     }
-    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    Shell_NotifyIconW(reAdd ? NIM_ADD : NIM_MODIFY, &g_nid);
 }
 
+void draw_bar(HDC hdc, const RECT& r, int pct, HBRUSH fillBrush, HBRUSH trackBrush, HBRUSH borderBrush) {
+    FillRect(hdc, &r, trackBrush);
+    pct = std::clamp(pct, 0, 100);
+    if (pct > 0) { RECT fill = r; fill.right = r.left + ((r.right - r.left) * pct) / 100; FillRect(hdc, &fill, fillBrush); }
+    FrameRect(hdc, &r, borderBrush);
+}
+
+LRESULT CALLBACK HudProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CLOSE: case WM_RBUTTONUP: ShowWindow(hw, SW_HIDE); return 0;
+    case WM_DPICHANGED: {
+        const RECT* nr = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hw, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hw, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        g_hudGdi.ensure(hw);
+        RECT rc{}; GetClientRect(hw, &rc);
+        const int x = LOWORD(lp), y = HIWORD(lp), closeW = MulDiv(24, int(g_hudGdi.dpi), 96);
+        if (x >= rc.right - closeW - MulDiv(6, int(g_hudGdi.dpi), 96) && y <= closeW + MulDiv(8, int(g_hudGdi.dpi), 96)) { ShowWindow(hw, SW_HIDE); return 0; }
+        SendMessageW(hw, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        return 0;
+    }
+    case WM_PAINT: {
+        g_hudGdi.ensure(hw);
+        const int dpi = int(g_hudGdi.dpi);
+        auto S = [&](int px) { return MulDiv(px, dpi, 96); };
+        PAINTSTRUCT ps{}; HDC screenDc = BeginPaint(hw, &ps);
+        RECT rc{}; GetClientRect(hw, &rc);
+        HDC hdc = CreateCompatibleDC(screenDc);
+        HBITMAP hBmp = CreateCompatibleBitmap(screenDc, std::max<LONG>(1, rc.right), std::max<LONG>(1, rc.bottom));
+        HGDIOBJ oldBmp = SelectObject(hdc, hBmp);
+
+        FillRect(hdc, &rc, g_hudGdi.hBg);
+        HBRUSH accent = CreateSolidBrush(state_accent(g_lastState));
+        RECT stripe{0, 0, rc.right, S(3)}; FillRect(hdc, &stripe, accent); DeleteObject(accent);
+        FrameRect(hdc, &rc, g_hudGdi.hBorder);
+
+        SetBkMode(hdc, TRANSPARENT);
+        HGDIOBJ oldFont = SelectObject(hdc, g_hudGdi.hFontTitle);
+        SetTextColor(hdc, RGB(235, 240, 248));
+        const TelemetrySnapshot& snap = g_lastSnap;
+        wchar_t hdr[144];
+        if (snap.fresh) swprintf_s(hdr, L"PxVC1100 | %.1f GF/s | D:%llu F5:%llu L5:%llu", snap.gflops, static_cast<unsigned long long>(snap.totalDispatches), static_cast<unsigned long long>(snap.fused5Hits), static_cast<unsigned long long>(snap.layer5Hits));
+        else if (snap.mapped) swprintf_s(hdr, L"PxVC1100 | STALE %.1fs | D:%llu", double(snap.ageMs) / 1000.0, static_cast<unsigned long long>(snap.totalDispatches));
+        else wcscpy_s(hdr, L"PxVC1100 | NO TELEMETRY");
+        TextOutW(hdc, S(12), S(10), hdr, int(wcslen(hdr)));
+        SetTextColor(hdc, RGB(175, 186, 202));
+        TextOutW(hdc, rc.right - S(22), S(10), L"X", 1);
+
+        SelectObject(hdc, g_hudGdi.hFontMono);
+        for (int i = 0; i < 4; ++i) {
+            const int y = S(36 + i * 24);
+            wchar_t lbl[32]; swprintf_s(lbl, L"SPE %d  %3u%%", i, snap.speLoad[i]);
+            SetTextColor(hdc, RGB(215, 224, 236)); TextOutW(hdc, S(12), y, lbl, int(wcslen(lbl)));
+            RECT bar{S(104), y + S(2), rc.right - S(12), y + S(16)};
+            draw_bar(hdc, bar, int(snap.speLoad[i]), g_hudGdi.hSpeFill, g_hudGdi.hTrack, g_hudGdi.hBorder);
+        }
+        const int yx = S(136);
+        wchar_t xlbl[64]; swprintf_s(xlbl, L"XDR %.1f/%.0f MB", snap.xdrMb, snap.budgetMb);
+        SetTextColor(hdc, RGB(230, 210, 165)); TextOutW(hdc, S(12), yx, xlbl, int(wcslen(xlbl)));
+        const int xPct = (snap.budgetMb > 0.0) ? int(std::min(100.0, (snap.xdrMb * 100.0) / snap.budgetMb)) : 0;
+        RECT xbar{S(136), yx + S(2), rc.right - S(12), yx + S(16)};
+        draw_bar(hdc, xbar, xPct, g_hudGdi.hXdrFill, g_hudGdi.hTrack, g_hudGdi.hBorder);
+
+        SelectObject(hdc, g_hudGdi.hFontBody);
+        SetTextColor(hdc, RGB(145, 158, 176));
+        const wchar_t* foot = g_wakeInFlight.load() ? L"Waking firmware..." : (!g_wakeNotice.empty() ? g_wakeNotice.c_str() : (g_pollPaused ? L"Polling paused (RMB menu)" : L"DBL-CLK: HUD | RMB: menu"));
+        TextOutW(hdc, S(12), rc.bottom - S(22), foot, int(wcslen(foot)));
+
+        BitBlt(screenDc, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
+        SelectObject(hdc, oldFont); SelectObject(hdc, oldBmp);
+        DeleteObject(hBmp); DeleteDC(hdc);
+        EndPaint(hw, &ps);
+        return 0;
+    }
+    case WM_DESTROY: g_hudGdi.destroy(); return 0;
+    }
+    return DefWindowProcW(hw, msg, wp, lp);
+}
 void show_context_menu(HWND hwnd) {
-    POINT pt;
-    GetCursorPos(&pt);
+    POINT pt{}; GetCursorPos(&pt);
     HMENU hMenu = CreatePopupMenu();
-
-    const wchar_t* hdr = L"Status: Offline";
-    if (g_lastState == CardState::Alive)   hdr = L"Status: Alive (4x SPE @ 1.5 GHz, 94 MB XDR)";
-    if (g_lastState == CardState::Busy)    hdr = L"Status: Active (In Use by Inference Session)";
-    if (g_lastState == CardState::Standby) hdr = L"Status: Standby (Firmware Unbooted)";
-
+    const wchar_t* hdr = (g_lastState == CardState::Alive) ? L"Status: Alive (4x SPE @ 1.5 GHz, Ready)" : (g_lastState == CardState::Busy) ? L"Status: Active (Inference Session)" : (g_lastState == CardState::Standby) ? L"Status: Standby (Firmware Unbooted)" : L"Status: Offline";
     AppendMenuW(hMenu, MF_STRING | MF_DISABLED, 0, hdr);
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(hMenu, MF_STRING, IDM_WAKE, L"Wake / Boot Firmware Now");
-    { uint32_t lp = 0; double xm = 0, bm = 94, gf = 0; wchar_t tbuf[128]; if (read_live_telemetry(lp, xm, bm, gf)) swprintf_s(tbuf, L"SPE Load: %u%% (4x SPE) | XDR: %.1f / %.0f MB | %.1f GFLOP/s", lp, xm, bm, gf); else wcscpy_s(tbuf, L"SPE Telemetry: Idle (No Active Session)"); AppendMenuW(hMenu, MF_STRING, IDM_TELEMETRY, tbuf); }
+    AppendMenuW(hMenu, MF_STRING | (g_wakeInFlight.load() ? MF_GRAYED : 0), IDM_WAKE, g_wakeInFlight.load() ? L"Waking Firmware..." : L"Wake / Boot Firmware Now");
+
+    wchar_t tbuf[200];
+    if (g_lastSnap.mapped) swprintf_s(tbuf, L"HUD: SPE [%u,%u,%u,%u]%% | XDR %.1f/%.0f MB | F5:%llu L5:%llu%s", g_lastSnap.speLoad[0], g_lastSnap.speLoad[1], g_lastSnap.speLoad[2], g_lastSnap.speLoad[3], g_lastSnap.xdrMb, g_lastSnap.budgetMb, static_cast<unsigned long long>(g_lastSnap.fused5Hits), static_cast<unsigned long long>(g_lastSnap.layer5Hits), g_lastSnap.fresh ? L"" : L" [STALE]");
+    else wcscpy_s(tbuf, L"HUD: No Active Telemetry");
+    AppendMenuW(hMenu, MF_STRING, IDM_TELEMETRY, tbuf);
+    AppendMenuW(hMenu, MF_STRING, IDM_COPY_SNAP, L"Copy Snapshot to Clipboard");
+    AppendMenuW(hMenu, MF_STRING | (g_pollPaused ? MF_CHECKED : 0), IDM_PAUSE_POLL, L"Pause Polling");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"Exit Tray Monitor");
 
@@ -178,79 +371,96 @@ void show_context_menu(HWND hwnd) {
     DestroyMenu(hMenu);
 }
 
+void ensure_hud_window(HWND parent) {
+    if (g_hudWnd && IsWindow(g_hudWnd)) return;
+    WNDCLASSW hc{}; hc.lpfnWndProc = HudProc; hc.hInstance = GetModuleHandleW(nullptr); hc.lpszClassName = L"PxvcHudClass";
+    RegisterClassW(&hc);
+    UINT sysDpi = 96;
+    if (HDC sdc = GetDC(nullptr)) { sysDpi = UINT(GetDeviceCaps(sdc, LOGPIXELSX)); ReleaseDC(nullptr, sdc); }
+    if (sysDpi == 0) sysDpi = 96;
+    RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    const int w = MulDiv(360, int(sysDpi), 96), h = MulDiv(186, int(sysDpi), 96);
+    g_hudWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, hc.lpszClassName, L"PxVC1100 SPE & XDR Monitor", WS_POPUP, wa.right - w - 12, wa.bottom - h - 12, w, h, parent, nullptr, hc.hInstance, nullptr);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == g_wmTaskbarCreated && g_wmTaskbarCreated != 0) { update_tray(hwnd, true); return 0; }
     switch (msg) {
     case WM_CREATE:
-        g_icoGreen = make_spurs_chip_icon(RGB(40, 210, 90));
-        g_icoCyan  = make_spurs_chip_icon(RGB(40, 180, 240));
-        g_icoAmber = make_spurs_chip_icon(RGB(240, 180, 30));
-        g_icoRed   = make_spurs_chip_icon(RGB(220, 50, 50));
-
-        g_nid.cbSize           = sizeof(g_nid);
-        g_nid.hWnd             = hwnd;
-        g_nid.uID              = 1;
-        g_nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        g_nid.uCallbackMessage = WM_TRAYICON;
-        g_nid.hIcon            = g_icoAmber;
+        g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        g_icoGreen = make_spurs_chip_icon(RGB(40, 210, 90), 16); g_icoCyan = make_spurs_chip_icon(RGB(40, 180, 240), 16);
+        g_icoAmber = make_spurs_chip_icon(RGB(240, 180, 30), 16); g_icoRed  = make_spurs_chip_icon(RGB(220, 50, 50), 16);
+        g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = hwnd; g_nid.uID = 1; g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; g_nid.uCallbackMessage = WM_TRAYICON;
+        g_nid.hIcon = g_icoAmber ? g_icoAmber : LoadIconW(nullptr, IDI_APPLICATION);
         wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Probing...");
         Shell_NotifyIconW(NIM_ADD, &g_nid);
-
+        update_tray(hwnd, false);
         SetTimer(hwnd, ID_TIMER_POLL, 500, nullptr);
         return 0;
-
     case WM_TIMER:
-        if (wParam == ID_TIMER_POLL) { update_tray(hwnd); if (g_hudWnd && IsWindowVisible(g_hudWnd)) InvalidateRect(g_hudWnd, nullptr, FALSE); }
+        if (wParam == ID_TIMER_POLL && !g_pollPaused) { update_tray(hwnd, false); if (g_hudWnd && IsWindowVisible(g_hudWnd)) InvalidateRect(g_hudWnd, nullptr, FALSE); }
         return 0;
-
     case WM_TRAYICON:
         if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) show_context_menu(hwnd);
         else if (lParam == WM_LBUTTONDBLCLK) SendMessageW(hwnd, WM_COMMAND, IDM_TELEMETRY, 0);
         return 0;
-
+    case WM_WAKE_DONE:
+        g_wakeInFlight.store(false);
+        set_notice((wParam != 0) ? L"Wake succeeded" : L"Wake failed or busy");
+        update_tray(hwnd, false);
+        if (g_hudWnd && IsWindowVisible(g_hudWnd)) InvalidateRect(g_hudWnd, nullptr, FALSE);
+        return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
-        case IDM_WAKE: {
-            Device dev;
-            if (dev.open()) dev.boot_if_needed();
-            update_tray(hwnd);
+        case IDM_WAKE:
+            if (g_wakeInFlight.exchange(true)) break;
+            set_notice(L"Waking firmware...");
+            std::thread([hwnd]() {
+                bool ok = false; Device dev;
+                if (dev.open()) ok = dev.boot_if_needed();
+                if (!g_closing.load() && IsWindow(hwnd)) PostMessageW(hwnd, WM_WAKE_DONE, ok ? 1 : 0, 0);
+            }).detach();
             break;
-        }
-        case IDM_TELEMETRY: { if (!g_hudWnd) { WNDCLASSW hc{}; hc.lpfnWndProc = HudProc; hc.hInstance = GetModuleHandleW(nullptr); hc.lpszClassName = L"PxvcHudClass"; RegisterClassW(&hc); RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); g_hudWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, hc.lpszClassName, L"PxVC1100 SPE & XDR Monitor", WS_POPUP | WS_BORDER, wa.right - 352, wa.bottom - 186, 340, 174, nullptr, nullptr, hc.hInstance, nullptr); } ShowWindow(g_hudWnd, IsWindowVisible(g_hudWnd) ? SW_HIDE : SW_SHOW); InvalidateRect(g_hudWnd, nullptr, FALSE); break; }
+        case IDM_TELEMETRY:
+            ensure_hud_window(hwnd);
+            if (g_hudWnd) { const bool show = !IsWindowVisible(g_hudWnd); ShowWindow(g_hudWnd, show ? SW_SHOWNOACTIVATE : SW_HIDE); if (show) InvalidateRect(g_hudWnd, nullptr, FALSE); }
+            break;
+        case IDM_COPY_SNAP:
+            copy_to_clipboard(hwnd, format_snapshot_text(g_lastState, g_lastSnap));
+            set_notice(L"Snapshot copied");
+            if (g_hudWnd && IsWindowVisible(g_hudWnd)) InvalidateRect(g_hudWnd, nullptr, FALSE);
+            break;
+        case IDM_PAUSE_POLL:
+            g_pollPaused = !g_pollPaused;
+            if (!g_pollPaused) update_tray(hwnd, false);
+            break;
         case IDM_EXIT:
             DestroyWindow(hwnd);
             break;
         }
         return 0;
-
     case WM_DESTROY:
+        g_closing.store(true);
         KillTimer(hwnd, ID_TIMER_POLL);
+        if (g_hudWnd && IsWindow(g_hudWnd)) DestroyWindow(g_hudWnd);
+        g_hudGdi.destroy();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
-        if (g_icoGreen) DestroyIcon(g_icoGreen);
-        if (g_icoCyan)  DestroyIcon(g_icoCyan);
-        if (g_icoAmber) DestroyIcon(g_icoAmber);
-        if (g_icoRed)   DestroyIcon(g_icoRed);
+        if (g_icoGreen) DestroyIcon(g_icoGreen); if (g_icoCyan) DestroyIcon(g_icoCyan); if (g_icoAmber) DestroyIcon(g_icoAmber); if (g_icoRed) DestroyIcon(g_icoRed);
         PostQuitMessage(0);
         return 0;
     }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lp);
 }
-
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
-    WNDCLASSW wc{};
-    wc.lpfnWndProc   = WndProc;
-    wc.hInstance     = hInst;
-    wc.hCursor       = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-    wc.lpszClassName = L"PxvcTrayMonitorClass";
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\PxvcTrayMonitorMutex");
+    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(hMutex); return 0; }
+    WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = hInst; wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); wc.lpszClassName = L"PxvcTrayMonitorClass";
     RegisterClassW(&wc);
-
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"PxVC1100 Tray Monitor",
-                                0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"PxVC1100 Tray Monitor", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    if (hMutex) CloseHandle(hMutex);
     return 0;
 }

@@ -461,7 +461,7 @@ public:
         prof.polls += pollsThis; prof.ioctls += pollsThis; prof.bytes_dn += pollsThis * uint64_t(xdrStat.size);
         prof.add_stamps(dmaStat, NUM_SPE);
         for (int i = 0; i < NUM_SPE; ++i) { uint32_t st = be32(dmaStat + i * 128 + 8); if (st != 0u) { std::fprintf(stderr, "\n[fused5 fault] SPE %d stat=0x%08X seq=%u\n", i, st, seq); wedged = true; return false; } }
-        telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(dim) * double(dim + 2 * hiddenDim + nextRows));
+        telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(dim) * double(dim + 2 * hiddenDim + nextRows), 1u);
         if (nextRows > 0) {
             uint32_t outBytes = (nextRows * 4u + 127u) & ~127u;
             auto pD0 = pxvc::prof_clock::now();
