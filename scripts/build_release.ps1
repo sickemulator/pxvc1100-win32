@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $PSScriptRoot
-$version  = "0.2.67"
+$version  = "0.2.68"
 $baseVer  = "2.90.0"
 $relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
 $zipPath  = "$relDir.zip"
@@ -63,8 +63,8 @@ $subDirs = @("spu", "docs", "src", "include", "llama.cpp-backend\ggml-spursengin
 foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d" | Out-Null }
 
 # Basic server + SPU kernels
-Copy-Item "$root\pxvc_server.exe", "$root\pxvc_tray.exe" "$relDir\" -Force
-windres "$root\resources\pxvc_tray.rc" -O coff -o "$root\build\pxvc_tray_res.o"; g++ -O2 -march=native -std=c++20 -mwindows -static -I"$root\include" "$root\src\pxvc_tray.cpp" "$root\build\pxvc_tray_res.o" -o "$root\pxvc_tray.exe" -lsetupapi -lgdi32 -lshell32 -luser32; Copy-Item "$root\pxvc_tray.exe" "$relDir\" -Force; Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
+Copy-Item "$root\pxvc_server.exe" "$relDir\" -Force
+Stop-Process -Name pxvc_tray -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path "$root\build" | Out-Null; windres "$root\resources\pxvc_tray.rc" -O coff -o "$root\build\pxvc_tray_res.o"; g++ -O2 -march=native -std=c++20 -mwindows -static -I"$root\include" "$root\src\pxvc_tray.cpp" "$root\build\pxvc_tray_res.o" -o "$root\pxvc_tray.exe" -lsetupapi -lgdi32 -lshell32 -luser32; Copy-Item "$root\pxvc_tray.exe" "$relDir\" -Force; Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.elf", "$root\spu\llama_matmul_q8.elf" "$relDir\spu\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c", "$root\spu\f5_plan.h", "$root\spu\*_vec.h" "$relDir\spu\" -Force
 
@@ -84,7 +84,7 @@ Copy-Item "$root\scripts\install_release_template.ps1" "$relDir\install_release.
 
 # Docs
 Copy-Item "$root\README.md" "$relDir\README.md" -Force
-Copy-Item "$root\docs\lmstudio_takeover_protocol.html", "$root\docs\LMSTUDIO_TESTING_NOTES.md" "$relDir\docs\" -Force
+Copy-Item "$root\docs\lmstudio_takeover_protocol.html", "$root\docs\LMSTUDIO_TESTING_NOTES.md", "$root\docs\TEST_SUITE.md" "$relDir\docs\" -Force
 
 $srcHash = (Get-FileHash "$root\spu\llama_matmul_q4.elf").Hash
 $dstHash = (Get-FileHash "$relDir\spu\llama_matmul_q4.elf").Hash

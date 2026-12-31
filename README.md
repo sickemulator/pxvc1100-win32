@@ -44,6 +44,11 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 
 ---
 
+### What's New in v0.2.68
+
+- **Double-Buffered DPI-Aware Telemetry HUD & Seqlock (`pxvc_tray.exe`, `include/pxvc_telemetry.hpp`):** Extended `pxvc::SpursTelemetry` (`Local\PxvcSpursTelemetryV1`) to 96 bytes with an atomic `seq` seqlock (`InterlockedIncrement64`), `fused5Hits`, and `layer5Hits`; upgraded `pxvc_tray.exe` with flicker-free double-buffered GDI rendering, DPI scaling, embedded `pxvc_tray.ico` status badge (`Alive`/`Busy`/`Standby`/`Offline`), off-UI-thread card probing (`WM_PROBE_DONE`), `WM_SETCURSOR`/`IDC_ARROW` handling, and automated GDI leak testing (`tests/test_tray_smoke.ps1`).
+- **8-Case Multi-Model Gate 4 & 5-Launch MAD Latency Baseline (`tests/gate4_multimodel_ab.ps1`):** Expanded Gate 4 parity and `[prof]` counter verification across `SmolLM2-135M`, `SmolLM2-360M` (`-ngl 10` hybrid split + native `Q8_0` `qtype = 6` verification), and `Qwen2.5-Coder-0.5B` (`-ngl 8` hybrid split with non-zero QKV biases + `4864`-col FFN), gated against a 5-launch MAD latency baseline (`tests/baselines/gate4_latency.csv`).
+
 ### What's New in v0.2.67
 
 - **Full-Layer `F5_LAYER` Fusion (`ggml_backend_spurs_layer_fused`):** Folded `wo` + residual1 + `RMSNorm` + `gate` + `up` + `SwiGLU` + `down` + residual2 into a single `cmd = 5` (`F5_LAYER = 1u`) PCIe dispatch per layer with unshared-consumer validation (`spurs_nodes_unshared`), 4-SPE barrier fault latching (`fused5_latched_off`), and single-layer hardware verification (`tests/test_layer_fused.cpp`, `rel_l2 = 1.39e-05`), boosting `SmolLM-135M-Q4_0` decode to **5.34 tok/s** (`+21.4%`) and `SmolLM2-135M-Instruct-Q4_K_M` (`210/210` XDR tensors) to **5.01 tok/s** (`+38.4%` vs. un-fused `3.62 tok/s`).
@@ -188,7 +193,7 @@ This project builds on open-source reverse engineering, compilers, and LLM runti
 | **Accelerator Unavailable** | `SPURS_ELF_PATH` set to missing firmware with `-ngl 99` | `spurs_reg_dev_count()` returns `0` with zero crash; `llama-server.exe` runs on CPU | **Pass** (`2 + 2 is 4.`) |
 | **Hybrid SPU + CPU Fallback** | `SmolLM2-360M-Instruct` with `--device SpursEngine0 -ngl 10` | Top 10 layers run on `SpursEngine0`; remaining 22 layers + KV execute on host CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
 
-## Release v0.2.65 Package & Prerequisites
+## Release v0.2.68 Package & Prerequisites
 
 > **Model Weights Not Included:** GGUF model files are **not** bundled in the release archive. Download a compatible model (such as `SmolLM2-135M-Instruct-Q4_0.gguf` or `SmolLM2-360M-Instruct-Q4_K_M.gguf`) from Hugging Face and pass it explicitly via `-m`.
 

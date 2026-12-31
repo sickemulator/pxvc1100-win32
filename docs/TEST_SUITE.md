@@ -79,18 +79,13 @@ Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_lay
 * **Latency baseline reset (`tests/baselines/gate4_latency.csv`):** `-RecordBaseline` strictly appends rows to `tests/baselines/gate4_latency.csv`. To discard a bad or thermally throttled recording session, delete those rows manually from the CSV.
 * **Process cleanup (`finally`):** Both `run_all.ps1` and `gate4_multimodel_ab.ps1`'s `finally` block call `Stop-Process -Name llama-server -Force`, terminating all running `llama-server` instances on the machine (including any LM Studio-managed server).
 
-### Tray & Telemetry HUD Smoke Test (	ests/test_tray_smoke.ps1)
-- Verifies Local\PxvcSpursTelemetryV1 (96-byte seqlock layout with used5Hits and layer5Hits), asymmetric per-SPE load bars (spe=[20,50,80,100]), >500 ms staleness transition (resh=stale while preserving xdrUsedBytes), zero GDI handle drift (delta=0), and optional single-burst real-card verification (-UseRealGolden).
-
-
-### Tray & Telemetry HUD Smoke Test (	ests/test_tray_smoke.ps1)
-- Verifies Local\PxvcSpursTelemetryV1 (96-byte seqlock layout with used5Hits and layer5Hits), asymmetric per-SPE load bars (spe=[20,50,80,100]), >500 ms staleness transition (resh=stale while preserving xdrUsedBytes), zero GDI handle drift (delta=0), and single-burst real-card verification (-UseRealGolden).
-
+### Tray & Telemetry HUD Smoke Test (`tests/test_tray_smoke.ps1`)
+- Verifies `Local\PxvcSpursTelemetryV1` (96-byte seqlock layout with `fused5Hits` and `layer5Hits`), asymmetric per-SPE load bars (`spe=[20,50,80,100]`), `>500 ms` staleness transition (`fresh=stale` while preserving `xdrUsedBytes`), zero GDI handle drift (`delta=0`), and single-burst real-card verification (`-UseRealGolden`).
 ## 12. Open items
 1. Tighten `Q4_0` (`0.08`) and `Q4_K_M REQUANT=1` (`1.80`) Gate 4 parity thresholds across multi-day live runs (`q4_k_m_req0_eo1 <= 0.05`, `q4_0_360m_ngl10 <= 0.006`, `q4_k_m_360m_req0_ngl10 <= 0.012` already tightened to ~2.5x observed).
 2. Verify `test_format_metadata` partial multi-chunk `Q6_K` failure invalidation and `test_quant_golden` `cols > 2048` / `n_tokens in {0, 33}` negative guards on every backend layout change.
 3. **(Done)** Gate 4 latency gate: takes 1 warm-up (8 tokens, discarded) plus the median of 7 decodes of 32 tokens, and compares that with a baseline of 5 or more recorded launches in `tests/baselines/gate4_latency.csv`, keyed by case and ELF hash (`case|elf8`). `FAIL` below `base * (1 - k)`, with `k = max(7%, 3 * 1.4826 * MAD / median)`. `WARN` at half of `k` (`1 - k/2`). `NOT RUN` until 5 samples exist. Record with `run_all.ps1 -RecordBaseline`. (Consider tightening the 7% floor to 3% after multi-day thermal-state recording.)
 4. **(Done)** Shared all 7 SPU quant kernel headers (`spu/q4_vec.h`, `spu/iq4nl_vec.h`, `spu/q4k_vec.h`, `spu/q6k_vec.h`, `spu/iq4xs_vec.h`, `spu/q5k_vec.h`, `spu/q8_vec.h`) directly with Gate 2 (`<= 1e-7` shim bound; `<= 5e-4` Gate 3 hardware bound).
-5. Run the `.github/workflows/gates-1-2.yml` Windows UCRT64 CI workflow on a branch and verify `gate-results` artifact upload (`build/gate_results.json`).
+5. **(Done)** `.github/workflows/gates-1-2.yml` Windows UCRT64 CI workflow verified (`Status: Success`, `gate-results` artifact uploaded on `main`).
 6. Keep `build/` in `.gitignore` so `run_all.ps1` provenance records report `"dirty": false` on clean commits.
-7. **(Done)** `SmolLM2-360M-Instruct` hybrid cases (`-ngl 10`): `Q4_0` with `-ngl 10` runs per-op only (`perop = 4860`, `fused5 = 0`, `first_div = 16`, `tok0_lp_delta = 0.0021`, `5/5` exact prompts), and `Q4_K_M` with `PXVC_SPURS_REQUANT=0` runs the native `Q8_0` (`qtype = 6`) subset (`perop = 1620`, `fused5 = 0`, `tok0_lp_delta = 0.0049`, `5/5` exact prompts — hardware evidence that `qtype = 6` works natively in the ELF). `ffn_down` has 2560 columns (`> 2048`), so `fused5 = 0` is by design.
+7. **(Done)** Multi-architecture Gate 4 (`tests/gate4_multimodel_ab.ps1`, 8 cases) covers `SmolLM2-135M`, `SmolLM2-360M-Instruct` (`-ngl 10`, `Q4_0` `perop = 4860` and `Q4_K_M` `REQUANT=0` native `Q8_0` `qtype = 6` `perop = 1620`), and `Qwen2.5-Coder-0.5B-Instruct` (`-ngl 8`, non-zero QKV biases + `4864`-col FFN, `perop = 7551`, `fused5 = 0`, `layer5 = 0`, `tok0_lp_delta = 0.343`, `first_div = 3`, `3/5` prompts exact).

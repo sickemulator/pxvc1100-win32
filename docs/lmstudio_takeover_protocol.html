@@ -77,7 +77,7 @@
   <h2>4. Verified LM Studio Telemetry &amp; Deployment</h2>
   <div class="card">
     <ul>
-      <li><strong>Unified Live Telemetry &amp; Tray HUD:</strong> All runtimes (LM Studio, <code>llama.cpp</code>, <code>pxvc_server.exe</code>, <code>pxvc_gguf.exe</code>) publish rolling SPE duty cycle, XDR usage, and GFLOP/s to <code>Local\PxvcSpursTelemetryV1</code> for <code>pxvc_tray.exe</code> (500 ms idle decay).</li>
+      <li><strong>Unified Live Telemetry &amp; Tray HUD (v0.2.68):</strong> All runtimes publish rolling SPE duty cycle, XDR usage, GFLOP/s, and cumulative <code>fused5</code>/<code>layer5</code> hit counts over a 96-byte atomic seqlock (<code>Local\PxvcSpursTelemetryV1</code>) to <code>pxvc_tray.exe</code> (double-buffered DPI-aware HUD, async card probing, embedded <code>pxvc_tray.ico</code> status badge, 500 ms idle decay).</li>
       <li><strong>Device Survey:</strong> <code>SpursEngine0: Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000, 4x SPE) (94 MiB, 94 MiB free)</code></li>
       <li><strong>Prefill Acceleration (<code>cmd = 6</code> Micro-Tile):</strong> Batched prompt eval on <code>SpursEngine0</code> achieves <strong>218.93 tok/s</strong> (<code>3.81x</code> vs. Host CPU <code>57.53 tok/s</code>) on <code>SmolLM2-135M-Instruct-Q4_K_M</code> and <strong>225.94 tok/s</strong> (<code>4.43x</code> vs. Host CPU <code>51.05 tok/s</code>) on <code>SmolLM2-135M-Instruct-Q5_K_M</code>.</li>
     </ul>
@@ -110,7 +110,7 @@
       <tr><td><strong>Total Local Store Budget</strong></td><td><code>210,096 / 262,144 B</code> (<code>50.8 KiB</code> free)</td><td>Hard build-time failure if <code>_end + maxStack + 4096 &gt; 0x40000</code> or any unresolved <code>bisl</code> appears in user code.</td></tr>
     </tbody>
   </table>
-  <h2>8. Verified Benchmarks &amp; Numerical Equivalence (v0.2.65)</h2>
+  <h2>8. Verified Benchmarks &amp; Numerical Equivalence (v0.2.68)</h2>
   <table>
     <thead><tr><th>Benchmark / Test</th><th>Configuration</th><th>Measured Result</th></tr></thead>
     <tbody>
@@ -130,13 +130,13 @@
     </ul>
   </div>
 
-  <h2>10. What&rsquo;s New in v0.2.65 &amp; Next Roadmap</h2>
+  <h2>10. What&rsquo;s New in v0.2.68 &amp; Next Roadmap</h2>
   <div class="card">
     <ul>
       <li><strong>GGML Backend Loader &amp; K-Quant Stride Hardening:</strong> Added zero-size probe buffer support in <code>spurs_buft_alloc_buffer()</code> so <code>llama.cpp 2.90.0</code> model-load dry runs succeed cleanly, enforced 128-byte aligned K-quant row strides and chunked <code>offset != 0</code> DMA uploads, and added zero-copy <code>GGML_OP_VIEW</code>/<code>RESHAPE</code> plus standalone <code>GGML_OP_GLU</code> host fallback.</li>
       <li><strong><code>F5_RAWFFN</code> / <code>F5_SKIPWO</code> SPU Mode (<code>spu/llama_matmul_q4.c</code>):</strong> Added standalone 3-projection FFN mode (<code>cmd = 5</code> with <code>F5_RAWFFN</code>) and separate <code>w3_ea</code> addressing, verified with <code>tests/test_f5_skipwo.cpp</code> (<code>worst = 0 PASS</code>).</li>
       <li><strong>Portable Path &amp; Parser Security Hardening:</strong> Replaced all hardcoded workspace, toolchain, and firmware paths with <code>pxvc::resolve_asset()</code> / <code>pxvc::resolve_firmware()</code> (honoring <code>SPURS_ELF_PATH</code>, <code>SPURS_FW_PATH</code>, <code>LLAMA_CPP_ROOT</code>, <code>MSYS2_ROOT</code>, and <code>WSL_DISTRO</code>), replaced hardcoded PCI instance paths with <code>SetupDi</code> enumeration, validated GGUF token IDs, tensor dimensions, and legacy tokenizer bounds, and looped Winsock <code>send()</code> in <code>pxvc_server.cpp</code>.</li>
-      <li><strong>Next Step &mdash; Single-Dispatch <code>F5_RAWFFN</code> Host Wiring &amp; Speculative Benchmarks:</strong> Wire <code>ggml_backend_spurs_ffn_fused()</code> directly to <code>cmd = 5</code> (<code>F5_RAWFFN</code>) in <code>src/ggml_spursengine.cpp</code> so all 3 FFN projections execute in a single SPU dispatch, and run the <code>Vulkan0</code> + <code>SpursEngine0</code> solo cost-ratio and speculative acceptance suite (see <code>docs/LMSTUDIO_TESTING_NOTES.md</code>).</li>
+      <li><strong>Full-Layer <code>F5_LAYER</code> Fusion, 8-Case Multi-Model Gate 4 &amp; Seqlock Tray HUD (v0.2.67&ndash;v0.2.68):</strong> Folded <code>wo</code> + residuals + <code>RMSNorm</code> + SwiGLU into single-dispatch <code>cmd = 5</code> (<code>F5_LAYER</code>), added 8-case multi-model CI/hardware verification (<code>tests/gate4_multimodel_ab.ps1</code> + 5-launch MAD latency baseline across <code>SmolLM2-135M</code>, <code>SmolLM2-360M</code>, and <code>Qwen2.5-Coder-0.5B</code>), and shipped the double-buffered DPI-aware <code>pxvc_tray.exe</code> HUD with 96-byte seqlock telemetry and automated GDI handle leak testing (<code>tests/test_tray_smoke.ps1</code>).</li>
     </ul>
   </div>
   <footer>
