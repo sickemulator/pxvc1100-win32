@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $PSScriptRoot
-$version  = "0.2.66"
+$version  = "0.2.67"
 $baseVer  = "2.90.0"
 $relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
 $zipPath  = "$relDir.zip"
@@ -84,7 +84,7 @@ Copy-Item "$root\scripts\install_release_template.ps1" "$relDir\install_release.
 
 # Docs
 Copy-Item "$root\README.md" "$relDir\README.md" -Force
-Copy-Item "$root\docs\lmstudio_takeover_protocol.html" "$relDir\docs\lmstudio_takeover_protocol.html" -Force
+Copy-Item "$root\docs\lmstudio_takeover_protocol.html", "$root\docs\LMSTUDIO_TESTING_NOTES.md" "$relDir\docs\" -Force
 
 $srcHash = (Get-FileHash "$root\spu\llama_matmul_q4.elf").Hash
 $dstHash = (Get-FileHash "$relDir\spu\llama_matmul_q4.elf").Hash
