@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$TrayExePath = ".\pxvc_tray.exe", [string]$GoldenExePath = ".\build\test_quant_golden.exe", [int]$IdleSeconds = 15, [int]$RampSeconds = 30, [int]$StaleSeconds = 15, [int]$CleanupSeconds = 15, [switch]$UseRealGolden, [switch]$LaunchTrayIfMissing)
+param([string]$TrayExePath = ".\pxvc_tray.exe", [string]$TrayProcessName = "", [string]$GoldenExePath = ".\build\test_quant_golden.exe", [int]$IdleSeconds = 15, [int]$RampSeconds = 30, [int]$StaleSeconds = 15, [int]$CleanupSeconds = 15, [switch]$UseRealGolden, [switch]$LaunchTrayIfMissing)
 Set-StrictMode -Version Latest; $ErrorActionPreference = "Stop"
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class PxvcMsgWin32 { [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string t); public static IntPtr FindTray() { return FindWindowExW(new IntPtr(-3), IntPtr.Zero, "PxvcTrayMonitorClass", null); } }'
 Add-Type -TypeDefinition @"
@@ -22,7 +22,7 @@ public static class PxvcSmokeWin32 {
 }
 "@
 
-$TELEMETRY_SIZE = [UIntPtr]::new(96); $MAGIC_SPU1 = [UInt32]0x53505531; $BUDGET_BYTES = [UInt64](94MB); $script:seqVal = [UInt64]0
+$IDM_TELEMETRY = 2002; $IDM_COPY_SNAP = 2003; if (-not $TrayProcessName) { $TrayProcessName = [IO.Path]::GetFileNameWithoutExtension($TrayExePath) }; $TELEMETRY_SIZE = [UIntPtr]::new(96); $MAGIC_SPU1 = [UInt32]0x53505531; $BUDGET_BYTES = [UInt64](94MB); $script:seqVal = [UInt64]0
 function Write-TelemetrySnapshot([IntPtr]$View, [UInt32]$ActiveSpecs, [UInt32[]]$SpeLoad, [UInt64]$XdrUsedBytes, [UInt64]$TotalDispatches, [UInt64]$Fused5, [UInt64]$Layer5, [UInt64]$ActiveSpeUs, [double]$Gflops, [UInt64]$UpdateMs) {
     if ($View -eq [IntPtr]::Zero) { return }
     $script:seqVal += 2; $b = New-Object byte[] 96
@@ -49,7 +49,7 @@ try {
     $trayWnd = [IntPtr]::Zero; for ($w = 0; $w -lt 30 -and $trayWnd -eq [IntPtr]::Zero; $w++) { $trayWnd = [PxvcMsgWin32]::FindTray(); if ($trayWnd -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 100 } }
     if ($trayWnd -eq [IntPtr]::Zero) { throw "PxvcTrayMonitorClass window not found" }
 
-    [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]2002, [IntPtr]::Zero)
+    [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]$IDM_TELEMETRY, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 500
     $gdiStart = Get-TrayGdiCount; if ($gdiStart -lt 0) { throw "Could not query GDI count for tray process" }; Write-Host "[step 0] Tray GDI objects at start (HUD open): $gdiStart"
 
@@ -68,27 +68,28 @@ try {
         if (-not (Test-Path -LiteralPath $GoldenExePath)) { throw "test_quant_golden binary not found: $GoldenExePath" }
         [void][PxvcSmokeWin32]::UnmapViewOfFile($view); $view = [IntPtr]::Zero
         [void][PxvcSmokeWin32]::CloseHandle($hMap); $hMap = [IntPtr]::Zero
-        $goldenProc = Start-Process -FilePath $GoldenExePath -PassThru -NoNewWindow
+        $goldenProc = Start-Process -FilePath $GoldenExePath -PassThru -NoNewWindow; $null = $goldenProc.Handle
+        Start-Sleep -Milliseconds 650; [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]$IDM_COPY_SNAP, [IntPtr]::Zero); Start-Sleep -Milliseconds 200
+        $snapBurst = Get-ClipboardTextSafe; Write-Host "[step 2] Mid-burst snapshot:  $snapBurst"
         if (-not $goldenProc.WaitForExit(15000)) { $faulted = $true; Stop-Process -Id $goldenProc.Id -Force -ErrorAction SilentlyContinue; throw "test_quant_golden timed out" }
         if ($goldenProc.ExitCode -ne 0) { $faulted = $true; throw "test_quant_golden failed ($($goldenProc.ExitCode))" }
-        Write-TelemetrySnapshot $view 4 @([UInt32]20,[UInt32]50,[UInt32]80,[UInt32]100) ([UInt64]88MB) $disp ($disp/2) ($disp/2) $speUs 18.4 ([PxvcSmokeWin32]::GetTickCount64()); Start-Sleep -Milliseconds 350; [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]2003, [IntPtr]::Zero); Start-Sleep -Milliseconds 150
-        Write-Host "[step 2] Post-burst snapshot: $(Get-ClipboardTextSafe)"
+        if ($snapBurst -notmatch "disp=[1-9][0-9]*") { throw "Mid-burst snapshot missing non-zero dispatches: $snapBurst" }
     } else {
         while ((Get-Date) -lt $rampDeadline) {
             $tick++; $xdr = [UInt64][Math]::Min(88MB, (12MB + ($tick * 4MB))); $disp += 4; $speUs += 8000
             Write-TelemetrySnapshot $view 4 @([UInt32]20,[UInt32]50,[UInt32]80,[UInt32]100) $xdr $disp ($disp/2) ($disp/2) $speUs 18.4 ([PxvcSmokeWin32]::GetTickCount64())
             Start-Sleep -Milliseconds 250
         }
-        Write-TelemetrySnapshot $view 4 @([UInt32]20,[UInt32]50,[UInt32]80,[UInt32]100) ([UInt64]88MB) $disp ($disp/2) ($disp/2) $speUs 18.4 ([PxvcSmokeWin32]::GetTickCount64()); Start-Sleep -Milliseconds 350; [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]2003, [IntPtr]::Zero); Start-Sleep -Milliseconds 150
+        Write-TelemetrySnapshot $view 4 @([UInt32]20,[UInt32]50,[UInt32]80,[UInt32]100) ([UInt64]88MB) $disp ($disp/2) ($disp/2) $speUs 18.4 ([PxvcSmokeWin32]::GetTickCount64()); Start-Sleep -Milliseconds 350; [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]$IDM_COPY_SNAP, [IntPtr]::Zero); Start-Sleep -Milliseconds 150
         $snapAct = Get-ClipboardTextSafe; Write-Host "[step 2] Active snapshot: $snapAct"
         if ($snapAct -notmatch "spe=\[20,50,80,100\]" -or $snapAct -notmatch "fresh=yes") { throw "Active snapshot failed: $snapAct" }
 
         Write-Host "[step 3] Staleness simulation (${StaleSeconds}s)..."
         Write-TelemetrySnapshot $view 4 @(50,50,50,50) ([UInt64]64MB) $disp ($disp/2) ($disp/2) $speUs 12.1 ([PxvcSmokeWin32]::GetTickCount64() - 2000)
         Start-Sleep -Seconds $StaleSeconds
-        [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]2003, [IntPtr]::Zero); Start-Sleep -Milliseconds 250
+        [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]$IDM_COPY_SNAP, [IntPtr]::Zero); Start-Sleep -Milliseconds 250
         $snapStale = Get-ClipboardTextSafe; Write-Host "[step 3] Stale snapshot:  $snapStale"
-        if ($snapStale -notmatch "fresh=stale" -or $snapStale -notmatch "xdr=64\.0/94MB") { throw "Stale snapshot failed: $snapStale" }
+        if ($snapStale -notmatch "fresh=stale" -or $snapStale -notmatch "xdr=64\.0/94MB" -or ($snapStale -notmatch "age_ms=([0-9]+)" -or [int]$Matches[1] -le 500)) { throw "Stale snapshot failed: $snapStale" }
     }
 
     $gdiEnd = Get-TrayGdiCount; $delta = if ($gdiStart -ge 0 -and $gdiEnd -ge 0) { $gdiEnd - $gdiStart } else { 0 }
