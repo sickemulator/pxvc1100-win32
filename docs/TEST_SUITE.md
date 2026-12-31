@@ -33,7 +33,7 @@ Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_lay
 - **3.4 `test_format_metadata` (fake `Device`):** Fake `xfer` boundary so no card is needed. `set_tensor_q4` must invalidate `{bufId, offset}` **before** attempting upload; test replacement, failed upload + retry, and post-failure dispatch not seeing stale metadata.
 
 ## 4. Gate 2: SPU math shim lane (`test_q4k_vec`)
-- Shares `spu/q4k_vec.h`, `spu/q5k_vec.h`, `spu/q6k_vec.h`, and `spu/q8_vec.h` directly with `spu/llama_matmul_q4.c` against vendored ggml `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` decoders. Replace author scalar reference with vendored ggml `get_scale_min_k4` / `dequantize_row_q4_K`. Test each scale/min extraction branch, nibble order, zero/signed scales, unaligned length rejection, and seeded random blocks.
+- Shares all 7 SPU quant kernel headers (`spu/q4_vec.h`, `spu/iq4nl_vec.h`, `spu/q4k_vec.h`, `spu/q6k_vec.h`, `spu/iq4xs_vec.h`, `spu/q5k_vec.h`, `spu/q8_vec.h`) directly with `spu/llama_matmul_q4.c` against vendored ggml decoders (`<= 1e-7` shim bound; `<= 5e-4` Gate 3 hardware bound). Replace author scalar reference with vendored ggml `get_scale_min_k4` / `dequantize_row_q4_K`. Test each scale/min extraction branch, nibble order, zero/signed scales, unaligned length rejection, and seeded random blocks.
 
 ## 5. Gate 3: hardware kernel and fusion parity
 - **5.1 `test_quant_golden`:** Check every alloc/upload/dispatch return; fix negative-alignment parentheses (`||`/`&&`); use sentinel outputs and independent reference decoder; run mixed-format prefill batches (`Q4_0` + `Q4_K`) for `n_tokens` in `{1, 3, 4, 5, 9}` verifying per-token equality with single-token runs.

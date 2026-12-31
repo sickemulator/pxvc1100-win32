@@ -1,21 +1,5 @@
 #ifndef PXVC_SPU_Q8_VEC_H
 #define PXVC_SPU_Q8_VEC_H
 #include "q4k_vec.h"
-static inline float dot_q8_row(const unsigned char *row, const vec_float4 *vx, unsigned int n) {
-    unsigned int nb = n >> 5;
-    vec_float4 tot = spu_splats(0.0f);
-    for (unsigned int b = 0u; b < nb; ++b) {
-        const unsigned char *blk = row + b * 34u;
-        float d = spu_fp16_le_to_f32(blk[0], blk[1]);
-        const signed char *qs = (const signed char *)(blk + 2);
-        const vec_float4 *xb = vx + (b << 3);
-        vec_float4 bsum = spu_splats(0.0f);
-        for (unsigned int g = 0u; g < 8u; ++g) {
-            vec_float4 wv = spu_make_f4((float)qs[g*4+0], (float)qs[g*4+1], (float)qs[g*4+2], (float)qs[g*4+3]);
-            bsum = spu_madd(wv, xb[g], bsum);
-        }
-        tot = spu_madd(bsum, spu_splats(d), tot);
-    }
-    return spu_extract(tot, 0) + spu_extract(tot, 1) + spu_extract(tot, 2) + spu_extract(tot, 3);
-}
+static inline float dot_q8_row(const unsigned char *row, const vec_float4 *vx, unsigned int n) { unsigned int nb = n >> 5; vec_float4 tot = spu_splats(0.0f); for (unsigned int b = 0u; b < nb; ++b) { const unsigned char *blk = row + b * 34u; float d = spu_fp16_le_to_f32(blk[0], blk[1]); vec_uchar16 q0, q1; __builtin_memcpy(&q0, blk + 2, 16); __builtin_memcpy(&q1, blk + 18, 16); const vec_float4 *xb = vx + (b << 3); vec_float4 s0 = spu_mul(spu_convtf((vec_int4)spu_shuffle(q0,q0,q4k_shuf_0),24),xb[0]), s1 = spu_mul(spu_convtf((vec_int4)spu_shuffle(q0,q0,q4k_shuf_1),24),xb[1]); s0 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q0,q0,q4k_shuf_2),24),xb[2],s0); s1 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q0,q0,q4k_shuf_3),24),xb[3],s1); s0 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q1,q1,q4k_shuf_0),24),xb[4],s0); s1 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q1,q1,q4k_shuf_1),24),xb[5],s1); s0 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q1,q1,q4k_shuf_2),24),xb[6],s0); s1 = spu_madd(spu_convtf((vec_int4)spu_shuffle(q1,q1,q4k_shuf_3),24),xb[7],s1); tot = spu_madd(spu_add(s0,s1),spu_splats(d),tot); } return spu_extract(tot,0)+spu_extract(tot,1)+spu_extract(tot,2)+spu_extract(tot,3); }
 #endif
