@@ -66,6 +66,9 @@ int main() {
         if (ggml_backend_spurs_mul_mat(ctx, bid, 0, xv.data(), yv.data(), 575u, 4u, 1u)) return 1;
         if (ggml_backend_spurs_mul_mat(ctx, bid, 0, xv.data(), yv.data(), 256u, 5u, 1u)) return 1;
         if (ggml_backend_spurs_mul_mat(ctx, bid, 4096u, xv.data(), yv.data(), 256u, 4u, 1u)) return 1;
+        if (ggml_backend_spurs_mul_mat(ctx, bid, 0u, xv.data(), yv.data(), 2080u, 4u, 1u)) return 1;
+        if (ggml_backend_spurs_mul_mat(ctx, bid, 0u, xv.data(), yv.data(), 256u, 4u, 0u)) return 1;
+        if (ggml_backend_spurs_mul_mat(ctx, bid, 0u, xv.data(), yv.data(), 256u, 4u, 33u)) return 1;
         ggml_backend_spurs_free_buffer(ctx, bid);
         std::printf("[golden] negative tail/alignment/bounds guards PASS\n");
     }

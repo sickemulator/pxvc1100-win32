@@ -73,7 +73,11 @@ Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_lay
 | K-quant row stride mismatch between allocation and upload | `test_quant_layout_guards` |
 | SPE fault read from SPE 0 only | `test_f5_parity` (all 4 status words) |
 
-## 12. Open items (future enhancements)
-- Derive a formal pass/fail Gate 4 latency regression threshold from a multi-run pinned baseline.
-- Extend Gate 2 SPU math shim coverage to dot_q6k_row, dot_q5k_row, and dot_q8_row alongside spu/q4k_vec.h.
-- Add automated CI workflow execution of Gates 1–2 (	ests/run_all.ps1 -SkipHardware) on every push.
+## 12. Open items
+1. Validate the `-b 1 -ub 1` (`--no-warmup -np 1`) ubatch invariance check and tightened Gate 4 parity thresholds (`Q4_0 <= 0.08`, `Q4_K_M REQUANT=0 <= 0.25`, `Q4_K_M REQUANT=1 <= 1.80`) across repeated live runs.
+2. Verify `test_format_metadata` partial multi-chunk `Q6_K` failure invalidation and `test_quant_golden` `cols > 2048` / `n_tokens in {0, 33}` negative guards on every backend layout change.
+3. Derive a formal pass/fail Gate 4 latency regression threshold from a multi-run pinned baseline.
+4. Extend Gate 2 SPU math shim coverage to `dot_q6k_row`, `dot_q5k_row`, and `dot_q8_row` alongside `spu/q4k_vec.h`.
+5. Run the `.github/workflows/gates-1-2.yml` Windows UCRT64 CI workflow on a branch and verify `gate-results` artifact upload (`build/gate_results.json`).
+6. Keep `build/` in `.gitignore` so `run_all.ps1` provenance records report `"dirty": false` on clean commits.
+7. Expand Gate 4 `PXVC_SPURS_REQUANT=0` parity checks to `SmolLM2-360M-Instruct-Q4_K_M` hybrid offload (`-ngl 10`).

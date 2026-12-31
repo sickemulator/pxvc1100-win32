@@ -1,0 +1,15 @@
+name: gates-1-2
+on: [push]
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys
+        with: { msystem: UCRT64, install: mingw-w64-ucrt-x86_64-gcc }
+      - run: echo "${{ steps.msys.outputs.msys2-location }}\ucrt64\bin" >> $env:GITHUB_PATH
+      - run: powershell -ExecutionPolicy Bypass -File tests\run_all.ps1 -SkipHardware
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: gate-results, path: build/gate_results.json }
