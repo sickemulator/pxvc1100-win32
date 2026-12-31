@@ -64,7 +64,7 @@ foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d
 
 # Basic server + SPU kernels
 Copy-Item "$root\pxvc_server.exe", "$root\pxvc_tray.exe" "$relDir\" -Force
-Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
+windres "$root\resources\pxvc_tray.rc" -O coff -o "$root\build\pxvc_tray_res.o"; g++ -O2 -march=native -std=c++20 -mwindows -static -I"$root\include" "$root\src\pxvc_tray.cpp" "$root\build\pxvc_tray_res.o" -o "$root\pxvc_tray.exe" -lsetupapi -lgdi32 -lshell32 -luser32; Copy-Item "$root\pxvc_tray.exe" "$relDir\" -Force; Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.elf", "$root\spu\llama_matmul_q8.elf" "$relDir\spu\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c", "$root\spu\f5_plan.h", "$root\spu\*_vec.h" "$relDir\spu\" -Force
 

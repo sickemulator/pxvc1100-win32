@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cwchar>
 #include <string>
+#include <vector>
 #include <thread>
 
 using namespace pxvc;
@@ -214,6 +215,54 @@ TelemetrySnapshot read_live_telemetry() {
     return out;
 }
 
+HICON load_or_tint_tray_icon(HINSTANCE hInst, COLORREF tintFill) {
+    const int cx = std::max(16, GetSystemMetrics(SM_CXSMICON));
+    const int cy = std::max(16, GetSystemMetrics(SM_CYSMICON));
+    HICON base = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR));
+    if (!base) return make_spurs_chip_icon(tintFill, cx);
+
+    ICONINFO ii{};
+    if (!GetIconInfo(base, &ii)) { DestroyIcon(base); return make_spurs_chip_icon(tintFill, cx); }
+    BITMAP bm{};
+    GetObjectW(ii.hbmColor, sizeof(bm), &bm);
+    const int w = bm.bmWidth, h = bm.bmHeight;
+    if (w <= 0 || h <= 0) {
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        if (ii.hbmMask)  DeleteObject(ii.hbmMask);
+        DestroyIcon(base);
+        return make_spurs_chip_icon(tintFill, cx);
+    }
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    std::vector<uint32_t> px(size_t(w) * size_t(h), 0);
+    HDC hdc = GetDC(nullptr);
+    GetDIBits(hdc, ii.hbmColor, 0, UINT(h), px.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+
+    // Subtle status badge dot in bottom-right quadrant while preserving pxvc_tray.ico artwork
+    const int rBadge = std::max(2, w / 5);
+    const int bx0 = w - rBadge * 2 - 1, by0 = h - rBadge * 2 - 1;
+    const uint32_t cDot = 0xFF000000u | (uint32_t(GetRValue(tintFill)) << 16) | (uint32_t(GetGValue(tintFill)) << 8) | uint32_t(GetBValue(tintFill));
+    const uint32_t cRim = 0xFF10141Au;
+    for (int y = by0 - 1; y < h; ++y) {
+        for (int x = bx0 - 1; x < w; ++x) {
+            if (x < 0 || y < 0) continue;
+            bool rim = (x == bx0 - 1 || x == w - 1 || y == by0 - 1 || y == h - 1);
+            px[size_t(y) * size_t(w) + size_t(x)] = rim ? cRim : cDot;
+        }
+    }
+
+    SetDIBits(nullptr, ii.hbmColor, 0, UINT(h), px.data(), &bi, DIB_RGB_COLORS);
+    HICON out = CreateIconIndirect(&ii);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask)  DeleteObject(ii.hbmMask);
+    DestroyIcon(base);
+    return out ? out : make_spurs_chip_icon(tintFill, cx);
+}
+
 CardState probe_card() {
     Device dev;
     dev.claimSession = false;
@@ -388,8 +437,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE:
         g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-        g_icoGreen = make_spurs_chip_icon(RGB(40, 210, 90), 16); g_icoCyan = make_spurs_chip_icon(RGB(40, 180, 240), 16);
-        g_icoAmber = make_spurs_chip_icon(RGB(240, 180, 30), 16); g_icoRed  = make_spurs_chip_icon(RGB(220, 50, 50), 16);
+        HINSTANCE hi = GetModuleHandleW(nullptr); g_icoGreen = load_or_tint_tray_icon(hi, RGB(40, 210, 90)); g_icoCyan = load_or_tint_tray_icon(hi, RGB(40, 180, 240));
+        g_icoAmber = load_or_tint_tray_icon(hi, RGB(240, 180, 30)); g_icoRed  = load_or_tint_tray_icon(hi, RGB(220, 50, 50));
         g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = hwnd; g_nid.uID = 1; g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; g_nid.uCallbackMessage = WM_TRAYICON;
         g_nid.hIcon = g_icoAmber ? g_icoAmber : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
         wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Probing...");
@@ -456,7 +505,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\PxvcTrayMonitorMutex");
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(hMutex); return 0; }
-    WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = hInst; wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); wc.lpszClassName = L"PxvcTrayMonitorClass";
+    WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = hInst; wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); wc.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR)); wc.lpszClassName = L"PxvcTrayMonitorClass";
     RegisterClassW(&wc);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"PxVC1100 Tray Monitor", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
     MSG msg;
