@@ -35,7 +35,8 @@ int main() {
     CHECK(worst < 1e-4);
     V a = kernel(w, xres, xattn, F5_LAYER, dim, hid, bar, fe), b = kernel(w, xres, xattn, F5_LAYER | F5_SKIPWO, dim, hid, bar, fe); double diff = 0; for (int i = 0; i < dim; ++i) diff += std::fabs(a[i] - b[i]); CHECK(diff > 1e-3);
     CHECK(f5_mode_ok(F5_LAYER) && f5_mode_ok(F5_LAYER | F5_SKIPWO) && f5_mode_ok(F5_LAYER | F5_NEXT) && f5_mode_ok(F5_NEXT | F5_COPYRES) && f5_mode_ok(F5_LAYER | F5_SKIPWO | F5_NEXT | F5_COPYRES));
-    CHECK(!f5_mode_ok(0) && !f5_mode_ok(F5_SKIPWO) && !f5_mode_ok(0x10) && !f5_mode_ok(F5_LAYER | 0x100) && !f5_mode_ok(F5_NEXT | F5_SKIPWO));
+    CHECK(f5_mode_ok(F5_LAYER | F5_SKIPWO | F5_RAWFFN) && f5_mode_ok(25u));
+    CHECK(!f5_mode_ok(0) && !f5_mode_ok(F5_SKIPWO) && !f5_mode_ok(F5_RAWFFN) && !f5_mode_ok(F5_LAYER | F5_RAWFFN) && !f5_mode_ok(F5_RAWFFN | F5_NEXT) && !f5_mode_ok(F5_LAYER | 0x100) && !f5_mode_ok(F5_NEXT | F5_SKIPWO));
     CHECK(f5_run_wo(F5_LAYER) && !f5_run_wo(F5_LAYER | F5_SKIPWO) && !f5_run_wo(F5_NEXT));
     std::printf("test_f5_skipwo: worst=%.3g %s\n", worst, fails ? "FAIL" : "PASS"); return fails != 0;
 }

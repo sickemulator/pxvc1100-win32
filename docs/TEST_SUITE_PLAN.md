@@ -24,7 +24,7 @@ Applies to the Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000) backend: `g
 | 3 | `test_f5_parity` (hardware) | Yes | Fused FFN (op 5) and full layer (`F5_LAYER`) vs independent CPU reference | Implemented (PASS) |
 | 4 | Model A/B, SmolLM2-135M (live runner) | Yes | Backend selection, graph shape, fusion hits, logit parity, ubatch invariance | Implemented (PASS) |
 
-Non-gating: `test_f5_skipwo` (host mode-plan helper); `test_layer_fused` and `test_extra_ops` (retired, section 10).
+Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_layer_fused` and `test_extra_ops` are retired and deleted (section 10).
 
 ## 3. Gate 1: host unit tests (no card)
 - **3.1 `test_prof`:** Keep as is. No device initialisation.
@@ -33,7 +33,7 @@ Non-gating: `test_f5_skipwo` (host mode-plan helper); `test_layer_fused` and `te
 - **3.4 `test_format_metadata` (fake `Device`):** Fake `xfer` boundary so no card is needed. `set_tensor_q4` must invalidate `{bufId, offset}` **before** attempting upload; test replacement, failed upload + retry, and post-failure dispatch not seeing stale metadata.
 
 ## 4. Gate 2: SPU math shim lane (`test_q4k_vec`)
-- Built with `tests/mock_spu/spu_intrinsics.h` in its own target. Replace author scalar reference with vendored ggml `get_scale_min_k4` / `dequantize_row_q4_K`. Test each scale/min extraction branch, nibble order, zero/signed scales, unaligned length rejection, and seeded random blocks.
+- Shares `spu/q4k_vec.h` directly with `spu/llama_matmul_q4.c`, built against `tests/mock_spu/spu_intrinsics.h`. Replace author scalar reference with vendored ggml `get_scale_min_k4` / `dequantize_row_q4_K`. Test each scale/min extraction branch, nibble order, zero/signed scales, unaligned length rejection, and seeded random blocks.
 
 ## 5. Gate 3: hardware kernel and fusion parity
 - **5.1 `test_quant_golden`:** Check every alloc/upload/dispatch return; fix negative-alignment parentheses (`||`/`&&`); use sentinel outputs and independent reference decoder; run mixed-format prefill batches (`Q4_0` + `Q4_K`) for `n_tokens` in `{1, 3, 4, 5, 9}` verifying per-token equality with single-token runs.

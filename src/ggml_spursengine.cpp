@@ -4,6 +4,7 @@
 #include "../include/pxvc_telemetry.hpp"
 #include "../include/pxvc_quant_layout.hpp"
 #include "../include/pxvc_xdr_addr.hpp"
+#include "../spu/f5_plan.h"
 #include <functional>
 #include "../spu/f5_plan.h"
 #include <algorithm>
@@ -649,7 +650,7 @@ bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
 
             ++ctx->seq;
             const uint32_t scratchEa = ctx->xdrJob.ea + 16384u;
-            const uint32_t pmode = 25u | (uint32_t(qdG.qtype & 15u) << 12) | (uint32_t(qdD.qtype & 15u) << 16);
+            const uint32_t pmode = (F5_LAYER | F5_SKIPWO | F5_RAWFFN) | (uint32_t(qdG.qtype & 15u) << 12) | (uint32_t(qdD.qtype & 15u) << 16);
             for (int i = 0; i < NUM_SPE; ++i) {
                 uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
                 std::memset(slot, 0, 128);

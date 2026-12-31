@@ -1,6 +1,7 @@
 #include "pxvc_quant_layout.hpp"
 #include <algorithm>
-#include <cassert>
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -41,9 +42,10 @@ static bool check_be_scale_and_bounds(const float blk[32], const uint8_t sc[4], 
     for (int k = 0; k < 16; ++k) {
         int s0 = int(qb[k] & 0x0Fu); if (s0 >= 8) s0 -= 16;
         int s1 = int((qb[k] >> 4) & 0x0Fu); if (s1 >= 8) s1 -= 16;
-        // Non-extreme elements <= |d|/2 + eps; opposite-sign extreme may saturate up to |d| + eps
-        if (std::fabs(float(s0) * expected_d - blk[2 * k])     > ad + 1e-5f) return false;
-        if (std::fabs(float(s1) * expected_d - blk[2 * k + 1]) > ad + 1e-5f) return false;
+        float lim0 = (ad > 0.0f && std::fabs(blk[2 * k] / ad) > 7.5f) ? ad : 0.5f * ad;
+        float lim1 = (ad > 0.0f && std::fabs(blk[2 * k + 1] / ad) > 7.5f) ? ad : 0.5f * ad;
+        if (std::fabs(float(s0) * expected_d - blk[2 * k])     > lim0 + 1e-5f) return false;
+        if (std::fabs(float(s1) * expected_d - blk[2 * k + 1]) > lim1 + 1e-5f) return false;
     }
     return true;
 }
@@ -58,12 +60,12 @@ int main() {
         float amax = 0.0f, mx = 0.0f;
         for (int k = 0; k < 32; ++k) if (std::fabs(edges[e][k]) > amax) { amax = std::fabs(edges[e][k]); mx = edges[e][k]; }
         uint8_t sc[4]{}, qb[16]{}; pxvc::pack_q4_0_from_f32(edges[e], sc, qb);
-        assert(check_be_scale_and_bounds(edges[e], sc, qb, mx / -8.0f));
+        CHECK(check_be_scale_and_bounds(edges[e], sc, qb, mx / -8.0f));
         // Regression: little-endian scale bytes must fail check_be_scale_and_bounds for non-zero d
-        if (mx != 0.0f) { uint8_t le[4] = { sc[3], sc[2], sc[1], sc[0] }; assert(!check_be_scale_and_bounds(edges[e], le, qb, mx / -8.0f)); }
+        if (mx != 0.0f) { uint8_t le[4] = { sc[3], sc[2], sc[1], sc[0] }; CHECK(!check_be_scale_and_bounds(edges[e], le, qb, mx / -8.0f)); }
     }
     // 2. Cross-check pack_q4_0_from_f32 vs vendored ggml quantizer + repack_quant_row on fp16-exact d
-    const auto* q4Fmt = pxvc::find_spurs_quant(2u, 32u); assert(q4Fmt != nullptr);
+    const auto* q4Fmt = pxvc::find_spurs_quant(2u, 32u); CHECK(q4Fmt != nullptr);
     for (int t = 0; t < 256; ++t) {
         float d_fp16 = f16_to_f32_ref(uint16_t(0x2800u + (t * 13u) % 0x1000u));
         if (t & 1) d_fp16 = -d_fp16;
@@ -71,12 +73,12 @@ int main() {
         std::uniform_real_distribution<float> sub(-7.5f * std::fabs(d_fp16), 7.5f * std::fabs(d_fp16));
         for (int k = 1; k < 32; ++k) blk[k] = sub(rng);
         uint8_t sc[4]{}, qb[16]{}; pxvc::pack_q4_0_from_f32(blk, sc, qb);
-        assert(check_be_scale_and_bounds(blk, sc, qb, d_fp16));
+        CHECK(check_be_scale_and_bounds(blk, sc, qb, d_fp16));
         uint8_t ggmlBlk[18]{}, repacked[128]{};
         ggml_quantize_q4_0_ref(blk, ggmlBlk);
-        assert(pxvc::repack_quant_row(*q4Fmt, ggmlBlk, repacked, 32u, f16_to_f32_ref));
-        assert(std::memcmp(sc, repacked, 4) == 0);
-        assert(std::memcmp(qb, repacked + 16, 16) == 0);
+        CHECK(pxvc::repack_quant_row(*q4Fmt, ggmlBlk, repacked, 32u, f16_to_f32_ref));
+        CHECK(std::memcmp(sc, repacked, 4) == 0);
+        CHECK(std::memcmp(qb, repacked + 16, 16) == 0);
     }
     std::printf("[PASS] Gate 1 test_requant_q4 (BE scale, d=max/-8 saturation bound, vendored ggml Q4_0 parity)\n");
     return 0;

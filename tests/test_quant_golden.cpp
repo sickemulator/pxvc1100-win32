@@ -27,7 +27,13 @@ static void ref_dequant_row(uint32_t ggmlType, const uint8_t* raw, float* out, u
 int main() {
     if (pxvc::find_spurs_quant(12u, 576u) != nullptr || pxvc::find_spurs_quant(2u, 576u) == nullptr) { std::printf("FAIL: edge alignment check\n"); return 1; }
     const uint32_t rows = 512, cols = 1024;
-    auto ctx = ggml_backend_spurs_init("spu\\\\llama_matmul_q4.elf"); if (!ctx) return 1;
+    struct SpursGuard { ggml_backend_spurs_t c; ~SpursGuard() { if (c) ggml_backend_spurs_free(c); } } guard{ ggml_backend_spurs_init("spu\\llama_matmul_q4.elf") };
+    auto ctx = guard.c; if (!ctx) { std::printf("NOT RUN: no PxVC1100 device\n"); return 77; }
+    auto rel_l2 = [](const std::vector<float>& g, const std::vector<float>& ref) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) { double d = double(g[i]) - double(ref[i]); num += d * d; den += double(ref[i]) * double(ref[i]); }
+        return std::sqrt(num / std::max(1e-12, den));
+    };
     std::vector<float> x(cols), y_spu(rows), y_ref(rows), wrow(cols); for (uint32_t c = 0; c < cols; ++c) x[c] = std::sin(0.017f * float(c));
     for (const auto& fmt : pxvc::kSpursQuantFormats) {
         uint32_t stride = fmt.row_stride(cols); if ((stride & 127u) != 0u) { std::printf("FAIL: %s stride=%u not 128B aligned\n", fmt.name, stride); return 1; }
@@ -44,9 +50,9 @@ int main() {
         for (uint32_t r = 0; r < rows; ++r) { ref_dequant_row(fmt.ggmlType, &raw[r * rawRow], wrow.data(), cols); double acc = 0; for (uint32_t c = 0; c < cols; ++c) acc += double(wrow[c]) * double(x[c]); y_ref[r] = float(acc); }
         std::fill(y_spu.begin(), y_spu.end(), -999.0f);
         if (!ggml_backend_spurs_mul_mat(ctx, bid, 0, x.data(), y_spu.data(), cols, rows, 1)) { std::printf("FAIL: mul_mat %s\n", fmt.name); return 1; }
-        float maxErr = 0.0f; for (uint32_t r = 0; r < rows; ++r) maxErr = std::max(maxErr, std::fabs(y_spu[r] - y_ref[r]));
-        std::printf("[golden] %-6s stride=%4u (128B-aligned) max_abs_err=%.6f %s\n", fmt.name, stride, maxErr, (maxErr < 1e-2f) ? "PASS" : "FAIL");
-        ggml_backend_spurs_free_buffer(ctx, bid); if (maxErr >= 1e-2f) return 1;
+        double rErr = rel_l2(y_spu, y_ref);
+        std::printf("[golden] %-6s stride=%4u (128B-aligned) rel_l2=%.3e %s\n", fmt.name, stride, rErr, (rErr <= 5e-4) ? "PASS" : "FAIL");
+        ggml_backend_spurs_free_buffer(ctx, bid); if (rErr > 5e-4) return 1;
     }
     for (const auto& fmt : pxvc::kSpursQuantFormats) {
         if (pxvc::find_spurs_quant(fmt.ggmlType, fmt.blockElems - 1u) != nullptr) { std::printf("FAIL: tail-1 accepted for %s\n", fmt.name); return 1; }
@@ -87,21 +93,17 @@ int main() {
             if (!ggml_backend_spurs_mul_mat(ctx, bQ4, 0, x9.data() + t * cols, refQ4.data() + t * rows, cols, rows, 1u) ||
                 !ggml_backend_spurs_mul_mat(ctx, bK4, 0, x9.data() + t * cols, refK4.data() + t * rows, cols, rows, 1u)) return 1;
         }
-        float worstMix = 0.0f;
+        double worstMix = 0.0;
         for (uint32_t nt : {1u, 3u, 4u, 5u, 9u}) {
             std::vector<float> yQ4(nt * rows, -999.0f), yK4(nt * rows, -999.0f);
             spurs_batch_op ops[2] = { {bQ4, 0u, yQ4.data(), rows}, {bK4, 0u, yK4.data(), rows} };
             if (!ggml_backend_spurs_mul_mat_batch(ctx, x9.data(), cols, nt, ops, 2u)) return 1;
-            for (uint32_t t = 0; t < nt; ++t) {
-                for (uint32_t r = 0; r < rows; ++r) {
-                    worstMix = std::max(worstMix, std::fabs(yQ4[t * rows + r] - refQ4[t * rows + r]));
-                    worstMix = std::max(worstMix, std::fabs(yK4[t * rows + r] - refK4[t * rows + r]));
-                }
-            }
+            std::vector<float> rQ4Sub(refQ4.begin(), refQ4.begin() + nt * rows), rK4Sub(refK4.begin(), refK4.begin() + nt * rows);
+            worstMix = std::max(worstMix, std::max(rel_l2(yQ4, rQ4Sub), rel_l2(yK4, rK4Sub)));
         }
         ggml_backend_spurs_free_buffer(ctx, bQ4); ggml_backend_spurs_free_buffer(ctx, bK4);
-        std::printf("[golden] mixed Q4_0+Q4_K prefill {1,3,4,5,9} parity max_err=%.6e %s\n", worstMix, (worstMix < 1e-5f) ? "PASS" : "FAIL");
-        if (worstMix >= 1e-5f) return 1;
+        std::printf("[golden] mixed Q4_0+Q4_K prefill {1,3,4,5,9} parity rel_l2=%.3e %s\n", worstMix, (worstMix <= 1e-5) ? "PASS" : "FAIL");
+        if (worstMix > 1e-5) return 1;
     }
-    ggml_backend_spurs_free(ctx); return 0;
+    return 0;
 }

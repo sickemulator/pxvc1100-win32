@@ -47,14 +47,11 @@ static void make_q4k_matrix(std::mt19937& rng, uint32_t rows, uint32_t cols, std
 }
 
 int main() {
-    auto ctx = ggml_backend_spurs_init("spu\\llama_matmul_q4.elf");
-    if (!ctx) { std::printf("FAIL: init\n"); return 1; }
+    struct SpursGuard { ggml_backend_spurs_t c; ~SpursGuard() { if (c) ggml_backend_spurs_free(c); } } guard{ ggml_backend_spurs_init("spu\\llama_matmul_q4.elf") };
+    auto ctx = guard.c; if (!ctx) { std::printf("NOT RUN: no PxVC1100 device\n"); return 77; }
     std::mt19937 rng(2026u); std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
 
-    // Invalid geometry boundary guards
-    std::vector<float> dummy(64, 0.0f);
-    if (ggml_backend_spurs_layer_fused(ctx, 1u, 0, 1u, 0, 1u, 0, 1u, 0, dummy.data(), dummy.data(), dummy.data(), dummy.data(), 2080u, 1536u)) return 1;
-    if (ggml_backend_spurs_layer_fused(ctx, 1u, 0, 1u, 0, 1u, 0, 1u, 0, dummy.data(), dummy.data(), dummy.data(), dummy.data(), 575u, 1536u)) return 1;
+
 
     const uint32_t shapes[2][2] = { {576u, 1536u}, {2048u, 2048u} };
     for (const auto& sh : shapes) {
@@ -69,6 +66,8 @@ int main() {
 
         std::vector<float> wo(size_t(cols)*cols), wg(size_t(inter)*cols), wu(size_t(inter)*cols), wd(size_t(cols)*inter);
         std::vector<float> xa(cols), xr(cols), nw(cols);
+        if (ggml_backend_spurs_layer_fused(ctx, bWo, 0, bG, 0, bU, 0, bD, 0, nw.data(), xa.data(), xr.data(), xa.data(), 2080u, inter)) return 1;
+        if (ggml_backend_spurs_layer_fused(ctx, bWo, 0, bG, 0, bU, 0, bD, 0, nw.data(), xa.data(), xr.data(), xa.data(), cols - 1u, inter)) return 1;
         for (float& v : wo) v = dist(rng); for (float& v : wg) v = dist(rng); for (float& v : wu) v = dist(rng); for (float& v : wd) v = dist(rng);
         for (uint32_t i = 0; i < cols; ++i) { xa[i] = dist(rng) * 3.0f; xr[i] = dist(rng) * 3.0f; nw[i] = 0.8f + 0.4f * std::fabs(dist(rng)); }
         if (!ggml_backend_spurs_set_tensor_q4(ctx, bWo, 0, wo.data(), cols, cols) ||
@@ -123,13 +122,12 @@ int main() {
         if (!ggml_backend_spurs_layer_fused(ctx, bWo, 0, bG, 0, bU, 0, bDK4, 0, nw.data(), xa.data(), xr.data(), yMixSpu.data(), cols, inter)) return 1;
         double errMix = rel_l2(yMixSpu, yMixCpu);
 
-        std::printf("[f5_parity] (%u x %u) ffn_rel_l2=%.3e fb_rel_l2=%.3e layer_q4_rel_l2=%.3e layer_mix_q4k_rel_l2=%.3e\n",
-                    cols, inter, errFfn, errFb, errLayerQ4, errMix);
+        std::printf("[f5_parity] (%u x %u) ffn_rel_l2=%.3e fb_rel_l2=%.3e layer_q4_rel_l2=%.3e layer_mix_q4k_rel_l2=%.3e exact_silu_rel_l2=%.3e\n", cols, inter, errFfn, errFb, errLayerQ4, errMix, rel_l2(yLayerQ4, yExact));
         ggml_backend_spurs_free_buffer(ctx, bWo); ggml_backend_spurs_free_buffer(ctx, bG);
         ggml_backend_spurs_free_buffer(ctx, bU); ggml_backend_spurs_free_buffer(ctx, bD); ggml_backend_spurs_free_buffer(ctx, bDK4);
         if (errFfn > 5e-5 || errFb > 5e-5 || errLayerQ4 > 5e-5 || errMix > 5e-4 || rel_l2(yLayerQ4, yExact) > 2e-3) return 1;
     }
-    ggml_backend_spurs_free(ctx);
+
     std::printf("[PASS] Gate 3 test_f5_parity\n");
     return 0;
 }

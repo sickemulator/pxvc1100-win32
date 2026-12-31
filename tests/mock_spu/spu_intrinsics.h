@@ -13,6 +13,7 @@ inline float f(uint32_t w) { float x; std::memcpy(&x, &w, 4); return x; }
 inline uint32_t u(float x) { uint32_t w; std::memcpy(&w, &x, 4); return w; }
 }
 inline vec_uchar16 spu_splats(unsigned char c) { vec_uchar16 r; for (int i = 0; i < 16; ++i) r[i] = c; return r; }
+inline vec_uint4 spu_splats(unsigned int x) { vec_uint4 r; for (int i = 0; i < 4; ++i) mk::pw(r, i, x); return r; }
 inline vec_float4 spu_splats(float x) { vec_float4 r; for (int i = 0; i < 4; ++i) mk::pw(r, i, mk::u(x)); return r; }
 inline vec_uchar16 spu_and(vec_uchar16 a, vec_uchar16 b) { return a & b; }
 inline vec_uint4 spu_and(vec_uint4 a, vec_uint4 b) { return a & b; }
