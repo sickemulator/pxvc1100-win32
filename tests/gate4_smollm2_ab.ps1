@@ -42,3 +42,69 @@ function Start-Srv($srvArgs, $extraOps, $requant, $diag) {
   for ($w = 0; $w -lt 45 -and -not $p.HasExited; $w++) { Start-Sleep -Milliseconds 400; try { if ((Invoke-RestMethod "$uri/health").status -eq "ok") { return $p } } catch {} }
   throw "server failed to start ($srvArgs)"
 }
+try {
+  $cfgs = @(
+    @{name="q4_0_eo0";              path=$mQ4;    ngl=99; eo="0"; req="1"; exp="fused5"; maxLp=0.08; minDiv=6; minP5=3; checkUb=$false; gateLat=$true},
+    @{name="q4_0_eo1";              path=$mQ4;    ngl=99; eo="1"; req="1"; exp="layer5"; maxLp=0.08; minDiv=6; minP5=3; checkUb=$true;  gateLat=$true},
+    @{name="q4_k_m_req0_eo1";       path=$mK4;    ngl=99; eo="1"; req="0"; exp="perop";  maxLp=0.25; minDiv=3; minP5=2; checkUb=$false; gateLat=$true},
+    @{name="q4_k_m_req1_eo0";       path=$mK4;    ngl=99; eo="0"; req="1"; exp="fused5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$false; gateLat=$true},
+    @{name="q4_k_m_req1_eo1";       path=$mK4;    ngl=99; eo="1"; req="1"; exp="layer5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$true;  gateLat=$true},
+    @{name="q4_0_360m_ngl10";       path=$m360Q4; ngl=10; eo="1"; req="1"; exp="perop";  maxLp=0.02; minDiv=12;minP5=4; checkUb=$false; gateLat=$false},
+    @{name="q4_k_m_360m_req0_ngl10";path=$m360K4; ngl=10; eo="1"; req="0"; exp="perop";  maxLp=0.02; minDiv=2; minP5=4; checkUb=$false; gateLat=$false}
+  )
+  $cpuCache = @{}
+  foreach ($c in $cfgs) {
+    $mp = $c.path; if (-not (Test-Path $mp)) { continue }
+    $b16 = '{"prompt":"Once upon a time, in a quiet forest, a wise old owl","max_tokens":16,"temperature":0.0,"seed":42,"n_probs":2}'
+    if (-not $cpuCache.ContainsKey($mp)) {
+      $p = Start-Srv "-m `"$mp`" -ngl 0 -c 512 --port $port" "0" "1" $null
+      $rc = Invoke-RestMethod "$uri/v1/completions" -Method Post -ContentType "application/json" -Body $b16
+      $p5 = @(); foreach ($pr in $prompts5) { $p5 += (Invoke-RestMethod "$uri/v1/completions" -Method Post -ContentType "application/json" -Body ((@{prompt=$pr; max_tokens=4; temperature=0.0; seed=42} | ConvertTo-Json -Compress))).choices[0].text }
+      Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $cpuCache[$mp] = @{ r=$rc; p5=$p5 }
+    }
+    $rCpu = $cpuCache[$mp].r; $cpuP5 = $cpuCache[$mp].p5
+    $p = Start-Srv "-m `"$mp`" -np 1 -dev SpursEngine0 -fit off -ngl $($c.ngl) -nkvo -fa off -c 512 --port $port" $c.eo $c.req $log
+    $rSpu = Invoke-RestMethod "$uri/v1/completions" -Method Post -ContentType "application/json" -Body $b16
+    $p5Match = 0; for ($pi = 0; $pi -lt 5; $pi++) { $spT = (Invoke-RestMethod "$uri/v1/completions" -Method Post -ContentType "application/json" -Body ((@{prompt=$prompts5[$pi]; max_tokens=4; temperature=0.0; seed=42} | ConvertTo-Json -Compress))).choices[0].text; if ($spT -eq $cpuP5[$pi]) { $p5Match++ } }
+    $lat = Measure-Decode $uri
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+
+    $lastProfObj = (Get-Content $log -ErrorAction SilentlyContinue | Select-String "\[prof" | Select-Object -Last 1)
+    if (-not $lastProfObj) { Write-Rec "FAIL" "$($c.name) missing [prof] output" $cases; exit 1 }
+    $lastProf = $lastProfObj.ToString()
+    $l5 = if ($lastProf -match "layer5=([0-9]+)") { [int]$Matches[1] } else { 0 }
+    $f5 = if ($lastProf -match "fused5=([0-9]+)") { [int]$Matches[1] } else { 0 }
+    $po = if ($lastProf -match "perop=([0-9]+)")  { [int]$Matches[1] } else { 0 }
+    if ($c.exp -eq "layer5" -and $l5 -lt 480) { Write-Rec "FAIL" "$($c.name) expected layer5>=480: $lastProf" $cases; exit 1 }
+    if ($c.exp -eq "fused5" -and $f5 -lt 480) { Write-Rec "FAIL" "$($c.name) expected fused5>=480: $lastProf" $cases; exit 1 }
+    if ($c.exp -eq "perop"  -and ($po -le 0 -or $f5 -ne 0)) { Write-Rec "FAIL" "$($c.name) expected perop>0 and fused5=0: $lastProf" $cases; exit 1 }
+    if ($c.exp -eq "zero"   -and ($po -ne 0 -or $f5 -ne 0)) { Write-Rec "FAIL" "$($c.name) expected perop=0 and fused5=0: $lastProf" $cases; exit 1 }
+
+    $cToks = $rCpu.choices[0].logprobs.content; $sToks = $rSpu.choices[0].logprobs.content
+    $firstDiv = 16; for ($k = 0; $k -lt 16; $k++) { if ($cToks[$k].token -ne $sToks[$k].token) { $firstDiv = $k; break } }
+    $lpDelta = [math]::Abs([double]$cToks[0].logprob - [double]$sToks[0].logprob)
+    if ($cToks[0].token -ne $sToks[0].token -or $lpDelta -gt $c.maxLp -or $firstDiv -lt $c.minDiv -or $p5Match -lt $c.minP5) {
+      Write-Rec "FAIL" "$($c.name) parity fail lpDelta=$lpDelta firstDiv=$firstDiv p5=$p5Match/5" $cases; exit 1
+    }
+    $ubDiff = -1.0
+    if ($c.checkUb) {
+      $p = Start-Srv "-m `"$mp`" --no-warmup -np 1 -dev SpursEngine0 -fit off -ngl $($c.ngl) -nkvo -fa off -c 512 -b 2 -ub 2 --port $port" $c.eo $c.req $null
+      $rUb = Invoke-RestMethod "$uri/v1/completions" -Method Post -ContentType "application/json" -Body $b16
+      Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+      $ubDiff = [math]::Abs([double]$sToks[0].logprob - [double]$rUb.choices[0].logprobs.content[0].logprob)
+      if ($sToks[0].token -ne $rUb.choices[0].logprobs.content[0].token -or $ubDiff -gt 1e-3) { Write-Rec "FAIL" "$($c.name) ubatch invariance fail ubDiff=$ubDiff" $cases; exit 1 }
+    }
+    $med = Get-Median $lat; $sorted = $lat | Sort-Object
+    $latRes = if ($c.gateLat) { Test-Latency "$($c.name)|$elf8" $med $baseFile $RecordBaseline } else { "SKIP" }
+    if ($latRes -eq "FAIL") { Write-Rec "FAIL" "$($c.name) latency regression: $med tok/s" $cases; exit 1 }
+    if ($latRes -eq "WARN") { Write-Warning "$($c.name) latency warning: $med tok/s" }
+    if ($latRes -eq "NOT RUN") { $anyLatNotRun = $true }
+    $cases += [ordered]@{ name=$c.name; ngl=$c.ngl; extra_ops=$c.eo; requant=$c.req; result="PASS"; top1=$sToks[0].token; first_div=$firstDiv; tok0_lp_delta=[math]::Round($lpDelta,4); prompts5_exact="$p5Match/5"; ubatch_lp_diff=[math]::Round($ubDiff,6); layer5=$l5; fused5=$f5; perop=$po; median_tok_s=[math]::Round($med,2); spread_tok_s="$([math]::Round($sorted[0],2))-$([math]::Round($sorted[-1],2))"; latency_gate=$latRes }
+  }
+  $cases = @($cases | Group-Object name | ForEach-Object { $_.Group[-1] })
+  if ($anyLatNotRun) { Write-Rec "NOT RUN" "fewer than 5 latency baseline samples for elf=$elf8 (run with -RecordBaseline)" $cases; exit 0 }
+  Write-Rec "PASS" "" $cases
+} finally {
+  Stop-Process -Name llama-server -Force -ErrorAction SilentlyContinue
+  Remove-Item Env:\GGML_VK_DISABLE,Env:\PXVC_SPURS_EXTRA_OPS,Env:\PXVC_SPURS_REQUANT,Env:\PXVC_SPURS_PROF_EVERY,Env:\PXVC_SPURS_DIAG_LOG -ErrorAction SilentlyContinue
+}

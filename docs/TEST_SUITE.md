@@ -74,9 +74,10 @@ Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_lay
 | SPE fault read from SPE 0 only | `test_f5_parity` (all 4 status words) |
 
 ## 12. Open items
-1. Validate the `-b 1 -ub 1` (`--no-warmup -np 1`) ubatch invariance check and tightened Gate 4 parity thresholds (`Q4_0 <= 0.08`, `Q4_K_M REQUANT=0 <= 0.25`, `Q4_K_M REQUANT=1 <= 1.80`) across repeated live runs.
+1. Validate the `-b 2 -ub 2` (`--no-warmup -np 1`) microbatch invariance check and tightened Gate 4 parity thresholds (`Q4_0 <= 0.08`, `Q4_K_M REQUANT=0 <= 0.25`, `Q4_K_M REQUANT=1 <= 1.80`) across repeated live runs.
 2. Verify `test_format_metadata` partial multi-chunk `Q6_K` failure invalidation and `test_quant_golden` `cols > 2048` / `n_tokens in {0, 33}` negative guards on every backend layout change.
-4. Extend Gate 2 SPU math shim coverage to `dot_q6k_row`, `dot_q5k_row`, and `dot_q8_row` alongside `spu/q4k_vec.h`.
+3. **(Done)** Gate 4 latency gate: takes 1 warm-up (8 tokens, discarded) plus the median of 7 decodes of 32 tokens, and compares that with a baseline of 5 or more recorded launches in `tests/baselines/gate4_latency.csv`, keyed by case and ELF hash (`case|elf8`). `FAIL` below `base * (1 - k)`, with `k = max(7%, 3 * 1.4826 * MAD / median)`. `WARN` at half of `k` (`1 - k/2`). `NOT RUN` until 5 samples exist. Record with `run_all.ps1 -RecordBaseline`. (Consider tightening the 7% floor to 3% after multi-day thermal-state recording.)
+4. **(Done)** Shared all 7 SPU quant kernel headers (`spu/q4_vec.h`, `spu/iq4nl_vec.h`, `spu/q4k_vec.h`, `spu/q6k_vec.h`, `spu/iq4xs_vec.h`, `spu/q5k_vec.h`, `spu/q8_vec.h`) directly with Gate 2 (`<= 1e-7` shim bound; `<= 5e-4` Gate 3 hardware bound).
 5. Run the `.github/workflows/gates-1-2.yml` Windows UCRT64 CI workflow on a branch and verify `gate-results` artifact upload (`build/gate_results.json`).
 6. Keep `build/` in `.gitignore` so `run_all.ps1` provenance records report `"dirty": false` on clean commits.
-7. Expand Gate 4 `PXVC_SPURS_REQUANT=0` parity checks to `SmolLM2-360M-Instruct-Q4_K_M` hybrid offload (`-ngl 10`).
+7. **(Done)** `SmolLM2-360M-Instruct` hybrid cases (`-ngl 10`): `Q4_0` with `-ngl 10` runs per-op only (`perop = 4860`, `fused5 = 0`, `first_div = 16`, `tok0_lp_delta = 0.0021`, `5/5` exact prompts), and `Q4_K_M` with `PXVC_SPURS_REQUANT=0` runs the native `Q8_0` (`qtype = 6`) subset (`perop = 1620`, `fused5 = 0`, `tok0_lp_delta = 0.0049`, `5/5` exact prompts — hardware evidence that `qtype = 6` works natively in the ELF). `ffn_down` has 2560 columns (`> 2048`), so `fused5 = 0` is by design.
