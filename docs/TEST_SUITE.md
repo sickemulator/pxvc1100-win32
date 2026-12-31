@@ -78,6 +78,10 @@ Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_lay
 * **Microbatch invariance (`-b 2 -ub 2`):** Because `llama-server.exe` runs an internal 2-token startup probe (`n = 2`) that rejects `-ub 1`, the invariance check passes `--no-warmup -np 1 -b 2 -ub 2`. This verifies 2-token microbatch tiling against default 4-token tiling rather than isolating a single-token (`n_ubatch = 1`) path.
 * **Latency baseline reset (`tests/baselines/gate4_latency.csv`):** `-RecordBaseline` strictly appends rows to `tests/baselines/gate4_latency.csv`. To discard a bad or thermally throttled recording session, delete those rows manually from the CSV.
 * **Process cleanup (`finally`):** Both `run_all.ps1` and `gate4_smollm2_ab.ps1`'s `finally` block call `Stop-Process -Name llama-server -Force`, terminating all running `llama-server` instances on the machine (including any LM Studio-managed server).
+
+### Tray & Telemetry HUD Smoke Test (	ests/test_tray_smoke.ps1)
+- Verifies Local\PxvcSpursTelemetryV1 (96-byte seqlock layout with used5Hits and layer5Hits), asymmetric per-SPE load bars (spe=[20,50,80,100]), >500 ms staleness transition (resh=stale while preserving xdrUsedBytes), zero GDI handle drift (delta=0), and optional single-burst real-card verification (-UseRealGolden).
+
 ## 12. Open items
 1. Tighten `Q4_0` (`0.08`) and `Q4_K_M REQUANT=1` (`1.80`) Gate 4 parity thresholds across multi-day live runs (`q4_k_m_req0_eo1 <= 0.05`, `q4_0_360m_ngl10 <= 0.006`, `q4_k_m_360m_req0_ngl10 <= 0.012` already tightened to ~2.5x observed).
 2. Verify `test_format_metadata` partial multi-chunk `Q6_K` failure invalidation and `test_quant_golden` `cols > 2048` / `n_tokens in {0, 33}` negative guards on every backend layout change.
