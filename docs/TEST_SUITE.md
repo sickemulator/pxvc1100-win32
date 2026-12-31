@@ -73,8 +73,13 @@ Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_lay
 | K-quant row stride mismatch between allocation and upload | `test_quant_layout_guards` |
 | SPE fault read from SPE 0 only | `test_f5_parity` (all 4 status words) |
 
+
+### Gate 4 Operational Notes
+* **Microbatch invariance (`-b 2 -ub 2`):** Because `llama-server.exe` runs an internal 2-token startup probe (`n = 2`) that rejects `-ub 1`, the invariance check passes `--no-warmup -np 1 -b 2 -ub 2`. This verifies 2-token microbatch tiling against default 4-token tiling rather than isolating a single-token (`n_ubatch = 1`) path.
+* **Latency baseline reset (`tests/baselines/gate4_latency.csv`):** `-RecordBaseline` strictly appends rows to `tests/baselines/gate4_latency.csv`. To discard a bad or thermally throttled recording session, delete those rows manually from the CSV.
+* **Process cleanup (`finally`):** Both `run_all.ps1` and `gate4_smollm2_ab.ps1`'s `finally` block call `Stop-Process -Name llama-server -Force`, terminating all running `llama-server` instances on the machine (including any LM Studio-managed server).
 ## 12. Open items
-1. Validate the `-b 2 -ub 2` (`--no-warmup -np 1`) microbatch invariance check and tightened Gate 4 parity thresholds (`Q4_0 <= 0.08`, `Q4_K_M REQUANT=0 <= 0.25`, `Q4_K_M REQUANT=1 <= 1.80`) across repeated live runs.
+1. Tighten `Q4_0` (`0.08`) and `Q4_K_M REQUANT=1` (`1.80`) Gate 4 parity thresholds across multi-day live runs (`q4_k_m_req0_eo1 <= 0.05`, `q4_0_360m_ngl10 <= 0.006`, `q4_k_m_360m_req0_ngl10 <= 0.012` already tightened to ~2.5x observed).
 2. Verify `test_format_metadata` partial multi-chunk `Q6_K` failure invalidation and `test_quant_golden` `cols > 2048` / `n_tokens in {0, 33}` negative guards on every backend layout change.
 3. **(Done)** Gate 4 latency gate: takes 1 warm-up (8 tokens, discarded) plus the median of 7 decodes of 32 tokens, and compares that with a baseline of 5 or more recorded launches in `tests/baselines/gate4_latency.csv`, keyed by case and ELF hash (`case|elf8`). `FAIL` below `base * (1 - k)`, with `k = max(7%, 3 * 1.4826 * MAD / median)`. `WARN` at half of `k` (`1 - k/2`). `NOT RUN` until 5 samples exist. Record with `run_all.ps1 -RecordBaseline`. (Consider tightening the 7% floor to 3% after multi-day thermal-state recording.)
 4. **(Done)** Shared all 7 SPU quant kernel headers (`spu/q4_vec.h`, `spu/iq4nl_vec.h`, `spu/q4k_vec.h`, `spu/q6k_vec.h`, `spu/iq4xs_vec.h`, `spu/q5k_vec.h`, `spu/q8_vec.h`) directly with Gate 2 (`<= 1e-7` shim bound; `<= 5e-4` Gate 3 hardware bound).

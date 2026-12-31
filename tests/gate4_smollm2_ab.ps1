@@ -29,10 +29,10 @@ function Write-Rec($res, $reason, $cases) {
   [IO.File]::WriteAllText((Join-Path $repo $OutJson), ($rec | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
   if ($res -eq "PASS") { Write-Host "GATE 4: PASS" } elseif ($res -eq "NOT RUN") { Write-Host "GATE 4: NOT RUN ($reason)" } else { Write-Host "GATE 4: FAIL ($reason)"; exit 1 }
 }
-if (-not (Test-Path $srvExe) -or -not (Test-Path $mQ4) -or -not (Test-Path $mK4)) { Write-Rec "NOT RUN" "missing runtime or models" @(); exit 0 }
+if (-not (Test-Path $srvExe) -or -not (Test-Path $rtElf) -or -not (Test-Path $mQ4) -or -not (Test-Path $mK4)) { Write-Rec "NOT RUN" "missing runtime, ELF, or models" @(); exit 0 }
 if (((cmd /c "`"$srvExe`" --list-devices 2>&1") | Out-String) -notmatch "SpursEngine0") { Write-Rec "NOT RUN" "SpursEngine0 not detected" @(); exit 0 }
 $elf8 = (Get-FileHash $rtElf).Hash.ToLower().Substring(0,8)
-$port = 18085; $uri = "http" + "://127.0.0.1" + ":$port"; $log = Join-Path $repo "build\gate4_diag.log"; $cases = @(); $anyLatNotRun = $false
+$port = 18085; $uri = "http" + "://127.0.0.1" + ":$port"; $log = Join-Path $repo "build\gate4_diag.log"; $cases = @(); $missing = @(); $anyLatNotRun = $false
 $prompts5 = @("Hi", "Hello world", "In a quiet green forest", "Once upon a time in a forest", "Write a clear technical summary of how a PCIe DMA engine moves blocks between host memory and device XDR DRAM without CPU intervention today:")
 function Start-Srv($srvArgs, $extraOps, $requant, $diag) {
   if ($diag -and (Test-Path $diag)) { Remove-Item $diag -Force }
@@ -46,15 +46,15 @@ try {
   $cfgs = @(
     @{name="q4_0_eo0";              path=$mQ4;    ngl=99; eo="0"; req="1"; exp="fused5"; maxLp=0.08; minDiv=6; minP5=3; checkUb=$false; gateLat=$true},
     @{name="q4_0_eo1";              path=$mQ4;    ngl=99; eo="1"; req="1"; exp="layer5"; maxLp=0.08; minDiv=6; minP5=3; checkUb=$true;  gateLat=$true},
-    @{name="q4_k_m_req0_eo1";       path=$mK4;    ngl=99; eo="1"; req="0"; exp="perop";  maxLp=0.25; minDiv=3; minP5=2; checkUb=$false; gateLat=$true},
+    @{name="q4_k_m_req0_eo1";       path=$mK4;    ngl=99; eo="1"; req="0"; exp="perop";  maxLp=0.05; minDiv=3; minP5=2; checkUb=$false; gateLat=$true},
     @{name="q4_k_m_req1_eo0";       path=$mK4;    ngl=99; eo="0"; req="1"; exp="fused5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$false; gateLat=$true},
     @{name="q4_k_m_req1_eo1";       path=$mK4;    ngl=99; eo="1"; req="1"; exp="layer5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$true;  gateLat=$true},
-    @{name="q4_0_360m_ngl10";       path=$m360Q4; ngl=10; eo="1"; req="1"; exp="perop";  maxLp=0.02; minDiv=12;minP5=4; checkUb=$false; gateLat=$false},
-    @{name="q4_k_m_360m_req0_ngl10";path=$m360K4; ngl=10; eo="1"; req="0"; exp="perop";  maxLp=0.02; minDiv=2; minP5=4; checkUb=$false; gateLat=$false}
+    @{name="q4_0_360m_ngl10";       path=$m360Q4; ngl=10; eo="1"; req="1"; exp="perop";  maxLp=0.006;minDiv=12;minP5=4; checkUb=$false; gateLat=$false},
+    @{name="q4_k_m_360m_req0_ngl10";path=$m360K4; ngl=10; eo="1"; req="0"; exp="perop";  maxLp=0.012;minDiv=2; minP5=4; checkUb=$false; gateLat=$false}
   )
   $cpuCache = @{}
   foreach ($c in $cfgs) {
-    $mp = $c.path; if (-not (Test-Path $mp)) { continue }
+    $mp = $c.path; if (-not (Test-Path $mp)) { $missing += $c.name; continue }
     $b16 = '{"prompt":"Once upon a time, in a quiet forest, a wise old owl","max_tokens":16,"temperature":0.0,"seed":42,"n_probs":2}'
     if (-not $cpuCache.ContainsKey($mp)) {
       $p = Start-Srv "-m `"$mp`" -ngl 0 -c 512 --port $port" "0" "1" $null
