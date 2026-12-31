@@ -435,7 +435,7 @@ void ensure_hud_window(HWND parent) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == g_wmTaskbarCreated && g_wmTaskbarCreated != 0) { update_tray(hwnd, true); return 0; }
     switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
         g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         HINSTANCE hi = GetModuleHandleW(nullptr); g_icoGreen = load_or_tint_tray_icon(hi, RGB(40, 210, 90)); g_icoCyan = load_or_tint_tray_icon(hi, RGB(40, 180, 240));
         g_icoAmber = load_or_tint_tray_icon(hi, RGB(240, 180, 30)); g_icoRed  = load_or_tint_tray_icon(hi, RGB(220, 50, 50));
@@ -446,6 +446,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         update_tray(hwnd, false);
         SetTimer(hwnd, ID_TIMER_POLL, 500, nullptr);
         return 0;
+    }
     case WM_TIMER:
         if (wParam == ID_TIMER_POLL && !g_pollPaused) { update_tray(hwnd, false); if (g_hudWnd && IsWindowVisible(g_hudWnd)) InvalidateRect(g_hudWnd, nullptr, FALSE); }
         return 0;
