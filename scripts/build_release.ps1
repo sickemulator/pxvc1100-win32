@@ -57,7 +57,7 @@ if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
 g++ -O2 -march=native -fopenmp -std=c++20 -static -I"$root\include" "$root\src\pxvc_server.cpp" -o "$root\pxvc_server.exe" -lsetupapi -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "pxvc_server.exe build failed" }
 
-Write-Host "3. Staging minimal 0.2.65 server + LM Studio runtime payload..."
+Write-Host "3. Staging minimal $version server + LM Studio runtime payload..."
 if (Test-Path $relDir) { Remove-Item $relDir -Recurse -Force }
 $subDirs = @("spu", "docs", "src", "include", "llama.cpp-backend\ggml-spursengine", "lmstudio-extension")
 foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d" | Out-Null }
