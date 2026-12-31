@@ -36,45 +36,72 @@ int main() {
         for (size_t r = 0; r < rows; ++r) { for (size_t b = 0; b < (cols / fmt.blockElems); ++b) { uint8_t* blk = &raw[r * rawRow + b * fmt.blockBytes]; uint16_t d = 0x2400u, dm = 0x2000u; if (fmt.ggmlType == 14u) { std::memcpy(blk + 208, &d, 2); } else { std::memcpy(blk, &d, 2); if (fmt.ggmlType == 12u || fmt.ggmlType == 13u) std::memcpy(blk + 2, &dm, 2); } } }
         if (fmt.ggmlType == 2u) { std::vector<uint8_t> a(stride), b(stride); pxvc::repack_quant_row(fmt, raw.data(), a.data(), cols, pxvc::kq_fp16_to_fp32); legacy_q4_repack_row(raw.data(), b.data(), cols); if (std::memcmp(a.data(), b.data(), stride) != 0) { std::printf("FAIL: Q4_0 repack not bit-identical\n"); return 1; } }
         uint32_t bid = ggml_backend_spurs_alloc_buffer(ctx, size_t(rows) * stride, fmt.name);
-        if (fmt.ggmlType == 2u) ggml_backend_spurs_set_tensor_q4_blocks(ctx, bid, 0, raw.data(), rows, cols); else if (fmt.ggmlType == 20u) ggml_backend_spurs_set_tensor_iq4nl_blocks(ctx, bid, 0, raw.data(), rows, cols); else ggml_backend_spurs_set_tensor_kquant(ctx, bid, 0, fmt.ggmlType, raw.data(), rows, cols);
+        if (bid == 0u) { std::printf("FAIL: alloc_buffer %s\n", fmt.name); return 1; }
+        bool upOk = (fmt.ggmlType == 2u) ? ggml_backend_spurs_set_tensor_q4_blocks(ctx, bid, 0, raw.data(), rows, cols)
+                  : (fmt.ggmlType == 20u) ? ggml_backend_spurs_set_tensor_iq4nl_blocks(ctx, bid, 0, raw.data(), rows, cols)
+                                          : ggml_backend_spurs_set_tensor_kquant(ctx, bid, 0, fmt.ggmlType, raw.data(), rows, cols);
+        if (!upOk) { std::printf("FAIL: upload %s\n", fmt.name); return 1; }
         for (uint32_t r = 0; r < rows; ++r) { ref_dequant_row(fmt.ggmlType, &raw[r * rawRow], wrow.data(), cols); double acc = 0; for (uint32_t c = 0; c < cols; ++c) acc += double(wrow[c]) * double(x[c]); y_ref[r] = float(acc); }
-        ggml_backend_spurs_mul_mat(ctx, bid, 0, x.data(), y_spu.data(), cols, rows, 1);
+        std::fill(y_spu.begin(), y_spu.end(), -999.0f);
+        if (!ggml_backend_spurs_mul_mat(ctx, bid, 0, x.data(), y_spu.data(), cols, rows, 1)) { std::printf("FAIL: mul_mat %s\n", fmt.name); return 1; }
         float maxErr = 0.0f; for (uint32_t r = 0; r < rows; ++r) maxErr = std::max(maxErr, std::fabs(y_spu[r] - y_ref[r]));
         std::printf("[golden] %-6s stride=%4u (128B-aligned) max_abs_err=%.6f %s\n", fmt.name, stride, maxErr, (maxErr < 1e-2f) ? "PASS" : "FAIL");
         ggml_backend_spurs_free_buffer(ctx, bid); if (maxErr >= 1e-2f) return 1;
     }
-    // Negative tail/alignment/bounds checks across all native formats
     for (const auto& fmt : pxvc::kSpursQuantFormats) {
-        if (pxvc::find_spurs_quant(fmt.ggmlType, fmt.blockElems - 1u) != nullptr || pxvc::find_spurs_quant(fmt.ggmlType, fmt.blockElems + 32u) != nullptr && fmt.blockElems == 256u) { std::printf("FAIL: unaligned cols accepted for %s\n", fmt.name); return 1; }
+        if (pxvc::find_spurs_quant(fmt.ggmlType, fmt.blockElems - 1u) != nullptr) { std::printf("FAIL: tail-1 accepted for %s\n", fmt.name); return 1; }
+        if (fmt.blockElems == 256u && pxvc::find_spurs_quant(fmt.ggmlType, fmt.blockElems + 32u) != nullptr) { std::printf("FAIL: +32 tail accepted for %s\n", fmt.name); return 1; }
     }
     {
         uint32_t bid = ggml_backend_spurs_alloc_buffer(ctx, 4096u, "neg_guard");
+        if (bid == 0u) return 1;
         std::vector<uint8_t> dummy(4096u, 0); std::vector<float> xv(576u, 0.0f), yv(16u, 0.0f);
-        if (ggml_backend_spurs_set_tensor_kquant(ctx, bid, 0, 12u, dummy.data(), 4u, 576u)) { std::printf("FAIL: Q4_K accepted cols=576\n"); return 1; }
-        if (ggml_backend_spurs_mul_mat(ctx, bid, 0, xv.data(), yv.data(), 575u, 4u, 1u) || ggml_backend_spurs_mul_mat(ctx, bid, 0, xv.data(), yv.data(), 256u, 5u, 1u) || ggml_backend_spurs_mul_mat(ctx, bid, 4096u, xv.data(), yv.data(), 256u, 4u, 1u)) { std::printf("FAIL: mul_mat accepted unaligned/OOB geometry\n"); return 1; }
+        if (ggml_backend_spurs_set_tensor_kquant(ctx, bid, 0, 12u, dummy.data(), 4u, 576u)) return 1;
+        if (ggml_backend_spurs_mul_mat(ctx, bid, 0, xv.data(), yv.data(), 575u, 4u, 1u)) return 1;
+        if (ggml_backend_spurs_mul_mat(ctx, bid, 0, xv.data(), yv.data(), 256u, 5u, 1u)) return 1;
+        if (ggml_backend_spurs_mul_mat(ctx, bid, 4096u, xv.data(), yv.data(), 256u, 4u, 1u)) return 1;
         ggml_backend_spurs_free_buffer(ctx, bid);
         std::printf("[golden] negative tail/alignment/bounds guards PASS\n");
     }
     {
-        // Multi-token K-quant prefill regression: batched token 3 must match single-token result (cmd 6 vs step=1 addressing)
-        const auto* q4k = pxvc::find_spurs_quant(12u, cols);
-        uint32_t stride = q4k->row_stride(cols);
-        size_t rawRow = q4k->raw_row_bytes(cols);
-        std::vector<uint8_t> raw(size_t(rows) * rawRow);
-        for (size_t i = 0; i < raw.size(); ++i) raw[i] = uint8_t((i * 41u + 7u) & 0xFFu);
-        uint32_t bid = ggml_backend_spurs_alloc_buffer(ctx, size_t(rows) * stride, "q4k_prefill_reg");
-        ggml_backend_spurs_set_tensor_kquant(ctx, bid, 0, 12u, raw.data(), rows, cols);
-        std::vector<float> x4(4u * cols), y4(4u * rows), y1(rows);
-        for (size_t i = 0; i < x4.size(); ++i) x4[i] = std::cos(0.011f * float(i));
-        if (!ggml_backend_spurs_mul_mat(ctx, bid, 0, x4.data(), y4.data(), cols, rows, 4u) ||
-            !ggml_backend_spurs_mul_mat(ctx, bid, 0, x4.data() + 3u * cols, y1.data(), cols, rows, 1u)) {
-            std::printf("FAIL: Q4_K multi-token prefill call failed\n"); return 1;
+        // Mixed-format prefill addressing regression: Q4_0 + Q4_K sharing X across n_tokens in {1, 3, 4, 5, 9}
+        const auto* fQ4 = pxvc::find_spurs_quant(2u, cols);
+        const auto* fK4 = pxvc::find_spurs_quant(12u, cols);
+        uint32_t sQ4 = fQ4->row_stride(cols), sK4 = fK4->row_stride(cols);
+        std::vector<uint8_t> rawQ4(size_t(rows) * fQ4->raw_row_bytes(cols)), rawK4(size_t(rows) * fK4->raw_row_bytes(cols));
+        for (size_t i = 0; i < rawQ4.size(); ++i) rawQ4[i] = uint8_t((i * 29u + 3u) & 0xFFu);
+        for (size_t i = 0; i < rawK4.size(); ++i) rawK4[i] = uint8_t((i * 41u + 7u) & 0xFFu);
+        uint16_t d = 0x2400u, dm = 0x2000u;
+        for (size_t b = 0; b < rawQ4.size() / 18u; ++b) std::memcpy(&rawQ4[b * 18u], &d, 2);
+        for (size_t b = 0; b < rawK4.size() / 144u; ++b) { std::memcpy(&rawK4[b * 144u], &d, 2); std::memcpy(&rawK4[b * 144u + 2u], &dm, 2); }
+        uint32_t bQ4 = ggml_backend_spurs_alloc_buffer(ctx, size_t(rows) * sQ4, "mix_q4");
+        uint32_t bK4 = ggml_backend_spurs_alloc_buffer(ctx, size_t(rows) * sK4, "mix_k4");
+        if (bQ4 == 0u || bK4 == 0u) return 1;
+        if (!ggml_backend_spurs_set_tensor_q4_blocks(ctx, bQ4, 0, rawQ4.data(), rows, cols) ||
+            !ggml_backend_spurs_set_tensor_kquant(ctx, bK4, 0, 12u, rawK4.data(), rows, cols)) return 1;
+
+        std::vector<float> x9(9u * cols);
+        for (size_t i = 0; i < x9.size(); ++i) x9[i] = std::cos(0.011f * float(i));
+        std::vector<float> refQ4(9u * rows, -999.0f), refK4(9u * rows, -999.0f);
+        for (uint32_t t = 0; t < 9u; ++t) {
+            if (!ggml_backend_spurs_mul_mat(ctx, bQ4, 0, x9.data() + t * cols, refQ4.data() + t * rows, cols, rows, 1u) ||
+                !ggml_backend_spurs_mul_mat(ctx, bK4, 0, x9.data() + t * cols, refK4.data() + t * rows, cols, rows, 1u)) return 1;
         }
-        float tok3Err = 0.0f;
-        for (uint32_t r = 0; r < rows; ++r) tok3Err = std::max(tok3Err, std::fabs(y4[3u * rows + r] - y1[r]));
-        ggml_backend_spurs_free_buffer(ctx, bid);
-        std::printf("[golden] Q4_K 4-token prefill token[3] parity max_err=%.6e %s\n", tok3Err, (tok3Err < 1e-5f) ? "PASS" : "FAIL");
-        if (tok3Err >= 1e-5f) return 1;
+        float worstMix = 0.0f;
+        for (uint32_t nt : {1u, 3u, 4u, 5u, 9u}) {
+            std::vector<float> yQ4(nt * rows, -999.0f), yK4(nt * rows, -999.0f);
+            spurs_batch_op ops[2] = { {bQ4, 0u, yQ4.data(), rows}, {bK4, 0u, yK4.data(), rows} };
+            if (!ggml_backend_spurs_mul_mat_batch(ctx, x9.data(), cols, nt, ops, 2u)) return 1;
+            for (uint32_t t = 0; t < nt; ++t) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    worstMix = std::max(worstMix, std::fabs(yQ4[t * rows + r] - refQ4[t * rows + r]));
+                    worstMix = std::max(worstMix, std::fabs(yK4[t * rows + r] - refK4[t * rows + r]));
+                }
+            }
+        }
+        ggml_backend_spurs_free_buffer(ctx, bQ4); ggml_backend_spurs_free_buffer(ctx, bK4);
+        std::printf("[golden] mixed Q4_0+Q4_K prefill {1,3,4,5,9} parity max_err=%.6e %s\n", worstMix, (worstMix < 1e-5f) ? "PASS" : "FAIL");
+        if (worstMix >= 1e-5f) return 1;
     }
     ggml_backend_spurs_free(ctx); return 0;
 }

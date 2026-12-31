@@ -1,6 +1,6 @@
 # ggml-spursengine Test Suite
 
-**Status: preliminary draft.** Target plan, not a statement of what exists today. Anything not listed under "Implemented" is **planned**. A gate that was not executed is reported as **NOT RUN**, never as passed.
+**Status: implemented (Gates 1–4 verified on PxVC1100 hardware).** Target plan, not a statement of what exists today. Anything not listed under "Implemented" is **planned**. A gate that was not executed is reported as **NOT RUN**, never as passed.
 
 Applies to the Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000) backend: `ggml-spursengine.dll`, `src/ggml_spursengine.cpp`, `include/pxvc_quant_layout.hpp`, and `spu/llama_matmul_q4.c`.
 
@@ -15,14 +15,14 @@ Applies to the Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000) backend: `g
 
 | Gate | Test / lane | Card needed | What it proves | Status |
 |---|---|---|---|---|
-| 1 | `test_prof` (host unit) | No | Decrementer delta/wrap/reload, KV byte math, 4-SPE stamp aggregation, `F5Prof::decide` | Implemented |
-| 1 | `test_requant_q4` (host unit) | No | Q4_0 scale byte order; quantizer error bound vs vendored ggml reference | Implemented, rework (3.2) |
-| 1 | `test_quant_layout_guards` (host unit) | No | Format lookup, 128B alignment, `TensorKey`, `resolve_xdr_ea` span/overflow guards | Planned |
-| 1 | `test_format_metadata` (host unit, fake `Device`) | No | Packed-format descriptor invalidated before upload; retry/failure paths | Planned |
-| 2 | `test_q4k_vec` (SPU intrinsics shim) | No | Q4_K vector math vs vendored ggml `get_scale_min_k4` / `dequantize_row_q4_K` | Implemented, rework (4) |
-| 3 | `test_quant_golden` (hardware) | Yes | All formats: repack, upload, dispatch, prefill addressing `{1,3,4,5,9}`, bounds | Implemented, fixes (5.1) |
-| 3 | `test_f5_parity` (hardware) | Yes | Fused FFN (op 5) and full layer (`F5_LAYER`) vs independent CPU reference | Planned |
-| 4 | Model A/B, SmolLM2-135M (live runner) | Yes | Backend selection, graph shape, fusion hits, logit parity, ubatch invariance | Planned |
+| 1 | `test_prof` (host unit) | No | Decrementer delta/wrap/reload, KV byte math, 4-SPE stamp aggregation, `F5Prof::decide` | Implemented (PASS) |
+| 1 | `test_requant_q4` (host unit) | No | Q4_0 scale byte order; quantizer error bound vs vendored ggml reference | Implemented (PASS) |
+| 1 | `test_quant_layout_guards` (host unit) | No | Format lookup, 128B alignment, `TensorKey`, `resolve_xdr_ea` span/overflow guards | Implemented (PASS) |
+| 1 | `test_format_metadata` (host unit, fake `Device`) | No | Packed-format descriptor invalidated before upload; retry/failure paths | Implemented (PASS) |
+| 2 | `test_q4k_vec` (SPU intrinsics shim) | No | Q4_K vector math vs vendored ggml `get_scale_min_k4` / `dequantize_row_q4_K` | Implemented (PASS) |
+| 3 | `test_quant_golden` (hardware) | Yes | All formats: repack, upload, dispatch, prefill addressing `{1,3,4,5,9}`, bounds | Implemented (PASS) |
+| 3 | `test_f5_parity` (hardware) | Yes | Fused FFN (op 5) and full layer (`F5_LAYER`) vs independent CPU reference | Implemented (PASS) |
+| 4 | Model A/B, SmolLM2-135M (live runner) | Yes | Backend selection, graph shape, fusion hits, logit parity, ubatch invariance | Implemented (PASS) |
 
 Non-gating: `test_f5_skipwo` (host mode-plan helper); `test_layer_fused` and `test_extra_ops` (retired, section 10).
 

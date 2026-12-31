@@ -3,6 +3,8 @@
 #include "../include/pxvc_kquants.hpp"
 #include "../include/pxvc_telemetry.hpp"
 #include "../include/pxvc_quant_layout.hpp"
+#include "../include/pxvc_xdr_addr.hpp"
+#include <functional>
 #include "../spu/f5_plan.h"
 #include <algorithm>
 #include <cmath>
@@ -32,16 +34,9 @@ inline uint32_t q4_row_stride(uint32_t n) {
 }
 } // namespace
 
-struct TensorKey {
-    uint32_t bufId = 0;
-    size_t   offset = 0;
-    bool operator==(const TensorKey& o) const { return bufId == o.bufId && offset == o.offset; }
-};
-struct TensorKeyHash {
-    size_t operator()(const TensorKey& k) const noexcept {
-        return std::hash<uint32_t>{}(k.bufId) ^ (std::hash<size_t>{}(k.offset) * 11400714819323198485ULL);
-    }
-};
+using pxvc::TensorKey;
+using pxvc::TensorKeyHash;
+
 struct ManagedBuffer {
     uint32_t    id = 0;
     std::string tag;
@@ -67,6 +62,7 @@ struct ggml_backend_spurs_context {
     TelemetryWriter telem;
     uint32_t nextBufId       = 1;
     bool     fused5_latched_off = false;
+    std::function<int(uint32_t, uint32_t, void*, uint32_t, bool)> xferFn;
     std::unordered_map<uint32_t, ManagedBuffer> buffers;
     std::unordered_map<TensorKey, const pxvc::SpursQuantFormat*, TensorKeyHash> tensorFormats;
 };
@@ -231,14 +227,16 @@ inline float fp16_to_fp32_spurs(uint16_t h) {
 }
 
 static inline bool resolve_xdr_ea(const ManagedBuffer& mb, size_t offset, size_t spanBytes, uint32_t& outEa) {
-    if (offset > mb.requestedBytes || spanBytes > mb.requestedBytes - offset) return false;
-    if (offset > size_t(UINT32_MAX) || mb.xdr.ea > UINT32_MAX - uint32_t(offset)) return false;
-    outEa = mb.xdr.ea + uint32_t(offset);
-    return true;
+    return pxvc::resolve_xdr_ea(mb.requestedBytes, mb.xdr.ea, offset, spanBytes, outEa);
+}
+static inline int spurs_do_xfer(ggml_backend_spurs_context* ctx, uint32_t mem, uint32_t off, void* host, uint32_t bytes, bool toDev) {
+    return ctx->xferFn ? ctx->xferFn(mem, off, host, bytes, toDev) : ctx->dev.xfer(mem, off, host, bytes, toDev);
 }
 
 static bool upload_spurs_quant_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, uint32_t ggml_type, const void* src_blocks, uint32_t rows, uint32_t cols) {
-    if (!ctx || !src_blocks) return false;
+    if (!ctx) return false;
+    ctx->tensorFormats.erase(TensorKey{buffer_id, offset});
+    if (!src_blocks) return false;
     const auto* fmt = pxvc::find_spurs_quant(ggml_type, cols);
     if (!fmt) return false;
     auto it = ctx->buffers.find(buffer_id);
@@ -253,7 +251,7 @@ static bool upload_spurs_quant_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_
         for (uint32_t r = 0; r < chunkRows; ++r) {
             pxvc::repack_quant_row(*fmt, srcBase + size_t(r0 + r) * srcRowBytes, ctx->staging + size_t(r) * stride, cols, fp16_to_fp32_spurs);
         }
-        if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride), ctx->staging, chunkBytes, true) != 0) return false;
+        if (spurs_do_xfer(ctx, it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride), ctx->staging, chunkBytes, true) != 0) return false;
     }
     ctx->tensorFormats[TensorKey{buffer_id, offset}] = fmt;
     return true;
@@ -266,7 +264,9 @@ bool ggml_backend_spurs_set_tensor_iq4nl_blocks(ggml_backend_spurs_t ctx, uint32
 }
 bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                       const float* src_f32, uint32_t rows, uint32_t cols) {
-    if (!ctx || !src_f32 || (cols & 31u) != 0u) return false;
+    if (!ctx) return false;
+    ctx->tensorFormats.erase(TensorKey{buffer_id, offset});
+    if (!src_f32 || (cols & 31u) != 0u) return false;
     auto it = ctx->buffers.find(buffer_id);
     if (it == ctx->buffers.end()) return false;
 
@@ -289,10 +289,8 @@ bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_
                 pxvc::pack_q4_0_from_f32(blk, dstRow + b * 4, qDst + b * 16);
             }
         }
-        if (ctx->dev.xfer(it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride),
-                          ctx->staging, chunkBytes, true) != 0) return false;
+        if (spurs_do_xfer(ctx, it->second.xdr.mem, uint32_t(offset + size_t(r0) * stride), ctx->staging, chunkBytes, true) != 0) return false;
     }
-    ctx->tensorFormats.erase(TensorKey{buffer_id, offset});
     return true;
 }
 
