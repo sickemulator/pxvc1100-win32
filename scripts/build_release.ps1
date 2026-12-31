@@ -40,7 +40,7 @@ function Assert-SpuLocalStoreBudget {
     Write-Host ("   SPU LS check ({0}): _end=0x{1:X} ({2} B) + maxStack={3} B + margin={4} B = {5} / {6} B" -f (Split-Path $WslElfPath -Leaf), $endAddr, $endAddr, $maxStack, $MarginBytes, $req, $LimitBytes)
     if ($req -gt $LimitBytes) { throw "SPU Local Store overflow: $req > $LimitBytes" }
 }
-$wslRoot = "/mnt/" + $root.Substring(0, 1).ToLowerInvariant() + ($root.Substring(2) -replace '\\', '/')
+$wslRoot = (wsl -d $WslDistro wslpath -u "$root").Trim(); if ($LASTEXITCODE -ne 0 -or -not $wslRoot) { throw "wslpath failed for $root" }
 wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-gcc' -O2 -Wall -Werror -std=gnu99 -DSPU_COMPACT_BSS=1 '$wslRoot/spu/llama_matmul_q4.c' -o '$wslRoot/spu/llama_matmul_q4.elf'"
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q4 failed" }
 Assert-SpuLocalStoreBudget -WslElfPath "$wslRoot/spu/llama_matmul_q4.elf"
@@ -66,7 +66,7 @@ foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d
 Copy-Item "$root\pxvc_server.exe", "$root\pxvc_tray.exe" "$relDir\" -Force
 Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.elf", "$root\spu\llama_matmul_q8.elf" "$relDir\spu\" -Force
-Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c", "$root\spu\f5_plan.h" "$relDir\spu\" -Force
+Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c", "$root\spu\f5_plan.h", "$root\spu\*_vec.h" "$relDir\spu\" -Force
 
 # LM Studio backend source & hardened installer
 $plugFiles = @("install_lmstudio.ps1", "CMakeLists.txt", "ggml-spursengine.cpp", "ggml-spursengine.h")
