@@ -1,4 +1,4 @@
-param([switch]$SkipHardware)
+param([switch]$SkipHardware, [switch]$RecordBaseline)
 $ErrorActionPreference = "Stop"; $repo = Split-Path -Parent $PSScriptRoot; Set-Location $repo
 $b = Join-Path $repo "build"; New-Item -ItemType Directory -Force -Path $b | Out-Null
 $procs = Get-Process -Name pxvc_server,llama-server,pxvc_tray -ErrorAction SilentlyContinue
@@ -36,7 +36,7 @@ if ($SkipHardware -or $anyFail) {
     $anyNotRun = $true; Write-Host "GATE 4 (gate4_smollm2_ab): NOT RUN ($why)"
     $records += [ordered]@{ gate=4; test="gate4_smollm2_ab"; result="NOT RUN"; reason=$why; commit=$commit; dirty=$dirty }
 } else {
-    & powershell -ExecutionPolicy Bypass -File "$repo\tests\gate4_smollm2_ab.ps1" -OutJson "build\gate4_result.json"
+    & "$repo\tests\gate4_smollm2_ab.ps1" -OutJson "build\gate4_result.json" -RecordBaseline:$RecordBaseline
     if ($LASTEXITCODE -ne 0) { $anyFail = $true }
     if (Test-Path "$b\gate4_result.json") {
         $g4Rec = Get-Content "$b\gate4_result.json" -Raw | ConvertFrom-Json
