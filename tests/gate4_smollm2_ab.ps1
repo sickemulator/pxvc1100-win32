@@ -25,7 +25,7 @@ function Test-Latency($key,$med,$file,$record) {
 }
 function Write-Rec($res, $reason, $cases) {
   $elfSha = if (Test-Path $rtElf) { (Get-FileHash $rtElf).Hash.ToLower() } else { "" }
-  $rec = [ordered]@{ gate=4; test="gate4_smollm2_ab"; result=$res; reason=$reason; commit=(git -C $repo rev-parse --short HEAD 2>$null); dirty=[bool](git -C $repo status --porcelain 2>$null); runtime_elf_sha256=$elfSha; dll_sha256=$(if (Test-Path "$rtDir\ggml-spursengine.dll") { (Get-FileHash "$rtDir\ggml-spursengine.dll").Hash.ToLower() } else { "" }); cases=$cases }
+  $rec = [ordered]@{ gate=4; test="gate4_multimodel_ab"; result=$res; reason=$reason; commit=(git -C $repo rev-parse --short HEAD 2>$null); dirty=[bool](git -C $repo status --porcelain 2>$null); runtime_elf_sha256=$elfSha; dll_sha256=$(if (Test-Path "$rtDir\ggml-spursengine.dll") { (Get-FileHash "$rtDir\ggml-spursengine.dll").Hash.ToLower() } else { "" }); cases=$cases }
   [IO.File]::WriteAllText((Join-Path $repo $OutJson), ($rec | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
   if ($res -eq "PASS") { Write-Host "GATE 4: PASS" } elseif ($res -eq "NOT RUN") { Write-Host "GATE 4: NOT RUN ($reason)" } else { Write-Host "GATE 4: FAIL ($reason)"; exit 1 }
 }

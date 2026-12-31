@@ -77,7 +77,7 @@ Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_lay
 ### Gate 4 Operational Notes
 * **Microbatch invariance (`-b 2 -ub 2`):** Because `llama-server.exe` runs an internal 2-token startup probe (`n = 2`) that rejects `-ub 1`, the invariance check passes `--no-warmup -np 1 -b 2 -ub 2`. This verifies 2-token microbatch tiling against default 4-token tiling rather than isolating a single-token (`n_ubatch = 1`) path.
 * **Latency baseline reset (`tests/baselines/gate4_latency.csv`):** `-RecordBaseline` strictly appends rows to `tests/baselines/gate4_latency.csv`. To discard a bad or thermally throttled recording session, delete those rows manually from the CSV.
-* **Process cleanup (`finally`):** Both `run_all.ps1` and `gate4_smollm2_ab.ps1`'s `finally` block call `Stop-Process -Name llama-server -Force`, terminating all running `llama-server` instances on the machine (including any LM Studio-managed server).
+* **Process cleanup (`finally`):** Both `run_all.ps1` and `gate4_multimodel_ab.ps1`'s `finally` block call `Stop-Process -Name llama-server -Force`, terminating all running `llama-server` instances on the machine (including any LM Studio-managed server).
 
 ### Tray & Telemetry HUD Smoke Test (	ests/test_tray_smoke.ps1)
 - Verifies Local\PxvcSpursTelemetryV1 (96-byte seqlock layout with used5Hits and layer5Hits), asymmetric per-SPE load bars (spe=[20,50,80,100]), >500 ms staleness transition (resh=stale while preserving xdrUsedBytes), zero GDI handle drift (delta=0), and optional single-burst real-card verification (-UseRealGolden).

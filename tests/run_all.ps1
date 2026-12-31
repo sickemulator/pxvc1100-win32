@@ -33,10 +33,10 @@ $records += Run-Cpp 3 "test_f5_parity"           "-O2 -march=native -fopenmp -st
 
 if ($SkipHardware -or $anyFail) {
     $why = if ($SkipHardware) { "-SkipHardware" } else { "earlier gate failed" }
-    $anyNotRun = $true; Write-Host "GATE 4 (gate4_smollm2_ab): NOT RUN ($why)"
-    $records += [ordered]@{ gate=4; test="gate4_smollm2_ab"; result="NOT RUN"; reason=$why; commit=$commit; dirty=$dirty }
+    $anyNotRun = $true; Write-Host "GATE 4 (gate4_multimodel_ab): NOT RUN ($why)"
+    $records += [ordered]@{ gate=4; test="gate4_multimodel_ab"; result="NOT RUN"; reason=$why; commit=$commit; dirty=$dirty }
 } else {
-    & "$repo\tests\gate4_smollm2_ab.ps1" -OutJson "build\gate4_result.json" -RecordBaseline:$RecordBaseline
+    & "$repo\tests\gate4_multimodel_ab.ps1" -OutJson "build\gate4_result.json" -RecordBaseline:$RecordBaseline
     if ($LASTEXITCODE -ne 0) { $anyFail = $true }
     if (Test-Path "$b\gate4_result.json") {
         $g4Rec = Get-Content "$b\gate4_result.json" -Raw | ConvertFrom-Json
