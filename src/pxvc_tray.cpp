@@ -101,6 +101,8 @@ HWND               g_hudWnd = nullptr;
 HudGdiCache        g_hudGdi{};
 bool               g_pollPaused = false;
 std::atomic<bool>  g_wakeInFlight{false};
+std::atomic<bool>  g_probeInFlight{false};
+std::atomic<int>   g_probedState{int(CardState::Standby)};
 std::atomic<bool>  g_closing{false};
 std::wstring       g_wakeNotice;
 uint64_t           g_wakeNoticeUntilMs = 0;
@@ -292,10 +294,22 @@ void copy_to_clipboard(HWND hwnd, const std::wstring& text) {
     CloseClipboard();
 }
 
-void update_tray(HWND hwnd, bool reAdd = false) {
+void trigger_async_probe(HWND hwnd) {
+    if (g_closing.load() || g_probeInFlight.exchange(true)) return;
+    std::thread([hwnd]() {
+        CardState st = probe_card();
+        g_probedState.store(int(st));
+        g_probeInFlight.store(false);
+        if (!g_closing.load() && IsWindow(hwnd)) PostMessageW(hwnd, WM_PROBE_DONE, 0, 0);
+    }).detach();
+}
+
+void update_tray(HWND hwnd, bool reAdd = false, bool scheduleProbe = true) {
     if (!g_wakeNotice.empty() && GetTickCount64() >= g_wakeNoticeUntilMs) g_wakeNotice.clear();
-    CardState st = probe_card();
+    if (scheduleProbe) trigger_async_probe(hwnd);
     TelemetrySnapshot snap = read_live_telemetry();
+    CardState st = static_cast<CardState>(g_probedState.load());
+    if (snap.mapped && snap.fresh && st != CardState::Busy) st = CardState::Busy;
     g_lastState = st; g_lastSnap = snap;
 
     g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = hwnd; g_nid.uID = 1;
@@ -327,6 +341,7 @@ void draw_bar(HDC hdc, const RECT& r, int pct, HBRUSH fillBrush, HBRUSH trackBru
 LRESULT CALLBACK HudProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLOSE: case WM_RBUTTONUP: ShowWindow(hw, SW_HIDE); return 0;
+    case WM_SETCURSOR: if (LOWORD(lp) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))); return TRUE; } break;
     case WM_DPICHANGED: {
         const RECT* nr = reinterpret_cast<const RECT*>(lp);
         SetWindowPos(hw, nullptr, nr->left, nr->top, nr->right - nr->left, nr->bottom - nr->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -422,7 +437,7 @@ void show_context_menu(HWND hwnd) {
 
 void ensure_hud_window(HWND parent) {
     if (g_hudWnd && IsWindow(g_hudWnd)) return;
-    WNDCLASSW hc{}; hc.lpfnWndProc = HudProc; hc.hInstance = GetModuleHandleW(nullptr); hc.lpszClassName = L"PxvcHudClass";
+    WNDCLASSW hc{}; hc.lpfnWndProc = HudProc; hc.hInstance = GetModuleHandleW(nullptr); hc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); hc.lpszClassName = L"PxvcHudClass";
     RegisterClassW(&hc);
     UINT sysDpi = 96;
     if (HDC sdc = GetDC(nullptr)) { sysDpi = UINT(GetDeviceCaps(sdc, LOGPIXELSX)); ReleaseDC(nullptr, sdc); }
@@ -453,6 +468,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_TRAYICON:
         if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) show_context_menu(hwnd);
         else if (lParam == WM_LBUTTONDBLCLK) SendMessageW(hwnd, WM_COMMAND, IDM_TELEMETRY, 0);
+        return 0;
+    case WM_PROBE_DONE:
+        update_tray(hwnd, false, false);
+        if (g_hudWnd && IsWindowVisible(g_hudWnd)) InvalidateRect(g_hudWnd, nullptr, FALSE);
         return 0;
     case WM_WAKE_DONE:
         g_wakeInFlight.store(false);
