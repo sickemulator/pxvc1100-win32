@@ -14,6 +14,7 @@ using namespace pxvc;
 
 namespace {
 
+constexpr UINT WM_PROBE_DONE = WM_APP + 3;
 constexpr UINT WM_TRAYICON     = WM_APP + 1;
 constexpr UINT WM_WAKE_DONE    = WM_APP + 2;
 constexpr UINT ID_TIMER_POLL   = 1001;
