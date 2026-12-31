@@ -391,7 +391,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         g_icoGreen = make_spurs_chip_icon(RGB(40, 210, 90), 16); g_icoCyan = make_spurs_chip_icon(RGB(40, 180, 240), 16);
         g_icoAmber = make_spurs_chip_icon(RGB(240, 180, 30), 16); g_icoRed  = make_spurs_chip_icon(RGB(220, 50, 50), 16);
         g_nid.cbSize = sizeof(g_nid); g_nid.hWnd = hwnd; g_nid.uID = 1; g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; g_nid.uCallbackMessage = WM_TRAYICON;
-        g_nid.hIcon = g_icoAmber ? g_icoAmber : LoadIconW(nullptr, IDI_APPLICATION);
+        g_nid.hIcon = g_icoAmber ? g_icoAmber : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
         wcscpy_s(g_nid.szTip, L"SpursEngine PxVC1100: Probing...");
         Shell_NotifyIconW(NIM_ADD, &g_nid);
         update_tray(hwnd, false);
@@ -449,7 +449,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         PostQuitMessage(0);
         return 0;
     }
-    return DefWindowProcW(hwnd, msg, wParam, lp);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 } // namespace
 
