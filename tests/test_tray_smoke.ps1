@@ -69,8 +69,9 @@ try {
         [void][PxvcSmokeWin32]::UnmapViewOfFile($view); $view = [IntPtr]::Zero
         [void][PxvcSmokeWin32]::CloseHandle($hMap); $hMap = [IntPtr]::Zero
         $goldenProc = Start-Process -FilePath $GoldenExePath -PassThru -NoNewWindow; $null = $goldenProc.Handle
-        Start-Sleep -Milliseconds 650; [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]$IDM_COPY_SNAP, [IntPtr]::Zero); Start-Sleep -Milliseconds 200
-        $snapBurst = Get-ClipboardTextSafe; Write-Host "[step 2] Mid-burst snapshot:  $snapBurst"
+        $snapBurst = ""; for ($b = 0; $b -lt 20 -and -not $goldenProc.HasExited; $b++) { Start-Sleep -Milliseconds 120; [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]$IDM_COPY_SNAP, [IntPtr]::Zero); Start-Sleep -Milliseconds 80; $cand = Get-ClipboardTextSafe; if ($cand -match "disp=[1-9][0-9]*") { $snapBurst = $cand; break } }
+        if (-not $snapBurst) { [void][PxvcSmokeWin32]::PostMessageW($trayWnd, 0x0111, [IntPtr]$IDM_COPY_SNAP, [IntPtr]::Zero); Start-Sleep -Milliseconds 120; $snapBurst = Get-ClipboardTextSafe }
+        Write-Host "[step 2] Mid-burst snapshot:  $snapBurst"
         if (-not $goldenProc.WaitForExit(15000)) { $faulted = $true; Stop-Process -Id $goldenProc.Id -Force -ErrorAction SilentlyContinue; throw "test_quant_golden timed out" }
         if ($goldenProc.ExitCode -ne 0) { $faulted = $true; throw "test_quant_golden failed ($($goldenProc.ExitCode))" }
         if ($snapBurst -notmatch "disp=[1-9][0-9]*") { throw "Mid-burst snapshot missing non-zero dispatches: $snapBurst" }
