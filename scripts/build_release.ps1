@@ -1,4 +1,6 @@
 param(
+    [string]$Version         = $(if (Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) "VERSION")) { (Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) "VERSION") -Raw).Trim() } else { "0.2.69" }),
+    [switch]$SkipDllBuild,
     [string]$WslDistro       = $(if ($env:WSL_DISTRO) { $env:WSL_DISTRO } else { "Debian" }),
     [string]$SpuToolchainBin = $(if ($env:SPU_TOOLCHAIN_BIN) { $env:SPU_TOOLCHAIN_BIN } else { "/opt/cell/toolchain/bin" }),
     [string]$Msys2Bin        = $(if ($env:MSYS2_ROOT) { Join-Path $env:MSYS2_ROOT "ucrt64\bin" } else { "" })
@@ -6,7 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $PSScriptRoot
-$version  = "0.2.68"
+$version  = $Version
 $baseVer  = "2.90.0"
 $relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
 $zipPath  = "$relDir.zip"
@@ -17,7 +19,9 @@ if ($LASTEXITCODE -ne 0) { throw "Pre-release host test gates failed" }
 
 Write-Host "1. Compiling hardened SPU kernels (q4 & q8) via Cell SDK spu-gcc..."
 function Assert-SpuLocalStoreBudget {
-    param([string]$WslElfPath, [int]$LimitBytes = 262144, [int]$MarginBytes = 4096)
+    param(
+    [string]$Version         = $(if (Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) "VERSION")) { (Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) "VERSION") -Raw).Trim() } else { "0.2.69" }),
+    [switch]$SkipDllBuild,[string]$WslElfPath, [int]$LimitBytes = 262144, [int]$MarginBytes = 4096)
     $nmOut = wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-nm' -n '$WslElfPath'"
     $endLine = $nmOut | Select-String '\s[BAb]\s+_end$' | Select-Object -First 1
     if (-not $endLine) { throw "Could not find _end symbol in $WslElfPath" }
@@ -87,9 +91,16 @@ Copy-Item "$root\src\ggml_spursengine.cpp" "$relDir\src\" -Force
 $incFiles = @("ggml_spursengine.h", "pxvc_transport.hpp", "pxvc_kquants.hpp", "pxvc_quant_layout.hpp", "pxvc_xdr_addr.hpp", "pxvc_prof.hpp", "pxvc_telemetry.hpp")
 foreach ($if in $incFiles) { Copy-Item "$root\include\$if" "$relDir\include\" -Force }
 
-# Prebuilt LM Studio extension DLLs + hardened install_release.ps1
+# Rebuild LM Studio extension DLLs from current src/ggml_spursengine.cpp before staging
+if (-not $SkipDllBuild) {
+    Write-Host "   Rebuilding ggml-spursengine.dll + ggml_llamacpp.dll via install_lmstudio.ps1..."
+    powershell -ExecutionPolicy Bypass -File "$root\llama.cpp-backend\ggml-spursengine\install_lmstudio.ps1"
+    if ($LASTEXITCODE -ne 0) { throw "install_lmstudio.ps1 failed; refusing to package stale DLLs" }
+}
 $lmPrebuilt = "$env:USERPROFILE\.lmstudio\extensions\backends\llama.cpp-win-x86_64-spursengine-gpu-avx2-$baseVer"
-if (-not (Test-Path "$lmPrebuilt\ggml-spursengine.dll")) { $lmPrebuilt = "$root\release\v0.2.0\pxvc1100-win64-lmstudio-$baseVer-v0.2.0\lmstudio-extension" }
+if (-not (Test-Path "$lmPrebuilt\ggml-spursengine.dll") -or -not (Test-Path "$lmPrebuilt\ggml_llamacpp.dll")) {
+    throw "Missing freshly built DLLs in $lmPrebuilt"
+}
 Copy-Item "$lmPrebuilt\ggml-spursengine.dll", "$lmPrebuilt\ggml_llamacpp.dll" "$relDir\lmstudio-extension\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.elf" "$relDir\lmstudio-extension\llama_matmul_q4.elf" -Force
 Copy-Item "$root\scripts\install_release_template.ps1" "$relDir\install_release.ps1" -Force
@@ -120,4 +131,7 @@ $sumLines = $stagedFiles | ForEach-Object {
 
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path "$relDir\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
-Write-Host ("Release packaged cleanly: {0} ({1:N2} MB, ELF SHA256={2})" -f $zipPath, ((Get-Item $zipPath).Length / 1MB), $dstHash.Substring(0, 12))
+$dllItem = Get-Item "$relDir\lmstudio-extension\ggml-spursengine.dll"
+$dllHash = (Get-FileHash $dllItem.FullName).Hash.Substring(0, 12)
+$gitRev  = (git -C $root rev-parse --short HEAD 2>$null)
+Write-Host ("Release packaged cleanly: {0} ({1:N2} MB, commit={2}, ELF={3}, DLL={4} @ {5:u})" -f $zipPath, ((Get-Item $zipPath).Length / 1MB), $gitRev, $dstHash.Substring(0, 12), $dllHash, $dllItem.LastWriteTimeUtc)
