@@ -11,6 +11,10 @@ $baseVer  = "2.90.0"
 $relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
 $zipPath  = "$relDir.zip"
 
+Write-Host "0. Running host release gates (tests/run_all.ps1 -SkipHardware)..."
+powershell -ExecutionPolicy Bypass -File "$root\tests\run_all.ps1" -SkipHardware
+if ($LASTEXITCODE -ne 0) { throw "Pre-release host test gates failed" }
+
 Write-Host "1. Compiling hardened SPU kernels (q4 & q8) via Cell SDK spu-gcc..."
 function Assert-SpuLocalStoreBudget {
     param([string]$WslElfPath, [int]$LimitBytes = 262144, [int]$MarginBytes = 4096)
@@ -44,8 +48,9 @@ $wslRoot = (wsl -d $WslDistro --cd "$root" pwd).Trim(); if ($LASTEXITCODE -ne 0 
 wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-gcc' -O2 -Wall -Werror -std=gnu99 -DSPU_COMPACT_BSS=1 '$wslRoot/spu/llama_matmul_q4.c' -o '$wslRoot/spu/llama_matmul_q4.elf'"
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q4 failed" }
 Assert-SpuLocalStoreBudget -WslElfPath "$wslRoot/spu/llama_matmul_q4.elf"
-wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-gcc' -O2 -std=gnu99 '$wslRoot/spu/llama_matmul_q8.c' -o '$wslRoot/spu/llama_matmul_q8.elf'"
+wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-gcc' -O2 -Wall -Werror -std=gnu99 '$wslRoot/spu/llama_matmul_q8.c' -o '$wslRoot/spu/llama_matmul_q8.elf'"
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q8 failed" }
+Assert-SpuLocalStoreBudget -WslElfPath "$wslRoot/spu/llama_matmul_q8.elf"
 
 Write-Host "2. Building static pxvc_server.exe (zero external MSYS2 DLLs)..."
 if (-not (Get-Command g++ -ErrorAction SilentlyContinue) -and $Msys2Bin -and (Test-Path $Msys2Bin)) {
@@ -54,7 +59,7 @@ if (-not (Get-Command g++ -ErrorAction SilentlyContinue) -and $Msys2Bin -and (Te
 if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
     throw "MSYS2 UCRT64 g++ not found in PATH. Add your MSYS2 ucrt64\bin directory to PATH or pass -Msys2Bin / set MSYS2_ROOT."
 }
-g++ -O2 -march=native -fopenmp -std=c++20 -static -I"$root\include" "$root\src\pxvc_server.cpp" -o "$root\pxvc_server.exe" -lsetupapi -lws2_32
+g++ -O2 -march=x86-64-v2 -fopenmp -std=c++20 -static -I"$root\include" "$root\src\pxvc_server.cpp" -o "$root\pxvc_server.exe" -lsetupapi -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "pxvc_server.exe build failed" }
 
 Write-Host "3. Staging minimal $version server + LM Studio runtime payload..."
@@ -64,7 +69,14 @@ foreach ($d in $subDirs) { New-Item -ItemType Directory -Force -Path "$relDir\$d
 
 # Basic server + SPU kernels
 Copy-Item "$root\pxvc_server.exe" "$relDir\" -Force
-Stop-Process -Name pxvc_tray -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path "$root\build" | Out-Null; windres "$root\resources\pxvc_tray.rc" -O coff -o "$root\build\pxvc_tray_res.o"; g++ -O2 -march=native -std=c++20 -mwindows -static -I"$root\include" "$root\src\pxvc_tray.cpp" "$root\build\pxvc_tray_res.o" -o "$root\pxvc_tray.exe" -lsetupapi -lgdi32 -lshell32 -luser32; Copy-Item "$root\pxvc_tray.exe" "$relDir\" -Force; Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
+Stop-Process -Name pxvc_tray -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path "$root\build" | Out-Null
+windres "$root\resources\pxvc_tray.rc" -O coff -o "$root\build\pxvc_tray_res.o"
+if ($LASTEXITCODE -ne 0) { throw "windres pxvc_tray.rc failed" }
+Remove-Item "$root\pxvc_tray.exe" -Force -ErrorAction SilentlyContinue
+g++ -O2 -march=x86-64-v2 -std=c++20 -mwindows -static -I"$root\include" "$root\src\pxvc_tray.cpp" "$root\build\pxvc_tray_res.o" -o "$root\pxvc_tray.exe" -lsetupapi -lgdi32 -lshell32 -luser32
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$root\pxvc_tray.exe")) { throw "pxvc_tray.exe build failed" }
+Copy-Item "$root\pxvc_tray.exe" "$relDir\" -Force; Copy-Item "$root\src\pxvc_tray.cpp" "$relDir\src\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.elf", "$root\spu\llama_matmul_q8.elf" "$relDir\spu\" -Force
 Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c", "$root\spu\f5_plan.h", "$root\spu\*_vec.h" "$relDir\spu\" -Force
 
@@ -72,7 +84,7 @@ Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c", "$root\s
 $plugFiles = @("install_lmstudio.ps1", "CMakeLists.txt", "ggml-spursengine.cpp", "ggml-spursengine.h")
 foreach ($pf in $plugFiles) { Copy-Item "$root\llama.cpp-backend\ggml-spursengine\$pf" "$relDir\llama.cpp-backend\ggml-spursengine\" -Force }
 Copy-Item "$root\src\ggml_spursengine.cpp" "$relDir\src\" -Force
-$incFiles = @("ggml_spursengine.h", "pxvc_transport.hpp", "pxvc_kquants.hpp", "pxvc_quant_layout.hpp", "pxvc_prof.hpp", "pxvc_telemetry.hpp")
+$incFiles = @("ggml_spursengine.h", "pxvc_transport.hpp", "pxvc_kquants.hpp", "pxvc_quant_layout.hpp", "pxvc_xdr_addr.hpp", "pxvc_prof.hpp", "pxvc_telemetry.hpp")
 foreach ($if in $incFiles) { Copy-Item "$root\include\$if" "$relDir\include\" -Force }
 
 # Prebuilt LM Studio extension DLLs + hardened install_release.ps1
@@ -85,6 +97,9 @@ Copy-Item "$root\scripts\install_release_template.ps1" "$relDir\install_release.
 # Docs
 Copy-Item "$root\README.md" "$relDir\README.md" -Force
 Copy-Item "$root\docs\lmstudio_takeover_protocol.html", "$root\docs\LMSTUDIO_TESTING_NOTES.md", "$root\docs\TEST_SUITE.md" "$relDir\docs\" -Force
+
+g++ -std=c++20 -fsyntax-only -I"$relDir\include" "$relDir\src\ggml_spursengine.cpp"
+if ($LASTEXITCODE -ne 0) { throw "staged src/ggml_spursengine.cpp does not compile against staged include/" }
 
 $srcHash = (Get-FileHash "$root\spu\llama_matmul_q4.elf").Hash
 $dstHash = (Get-FileHash "$relDir\spu\llama_matmul_q4.elf").Hash

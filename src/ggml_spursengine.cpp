@@ -307,7 +307,7 @@ static inline SpursQuantDesc resolve_quant_desc(const ggml_backend_spurs_context
 }
 
 bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src_x, uint32_t cols, uint32_t n_tokens, const spurs_batch_op* ops, uint32_t n_ops) {
-    if (!ctx || !src_x || !ops || n_ops < 2u || n_ops > 4u) return false;
+    if (!ctx || ctx->wedged || !src_x || !ops || n_ops < 2u || n_ops > 4u) return false;
     if (n_tokens == 0u || n_tokens > MAX_M || cols > MAX_DIM || (cols & 31u) != 0u) return false;
 
     // Single PCIe upload of shared input activations X into xdrJob (packed densely per 4-token tile for cmd 6)
@@ -385,7 +385,7 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
 bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id, size_t gate_offset,
                                   uint32_t up_buf_id, size_t up_offset, const float* x, float* y,
                                   uint32_t cols, uint32_t rows) {
-    if (!ctx || !x || !y || cols == 0u || cols > MAX_DIM || rows == 0u || rows > MAX_OUT) return false;
+    if (!ctx || ctx->wedged || !x || !y || cols == 0u || cols > MAX_DIM || rows == 0u || rows > MAX_OUT) return false;
     if ((cols & 31u) != 0u || (rows & 3u) != 0u) return false;
     auto itG = ctx->buffers.find(gate_buf_id);
     auto itU = ctx->buffers.find(up_buf_id);
@@ -441,7 +441,7 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
 }
 bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                 const float* x, float* y, uint32_t cols, uint32_t rows, uint32_t n_tokens) {
-    if (!ctx || !x || !y || n_tokens == 0 || n_tokens > MAX_M || cols > MAX_DIM || rows == 0u || rows > 262144u) return false;
+    if (!ctx || ctx->wedged || !x || !y || n_tokens == 0 || n_tokens > MAX_M || cols > MAX_DIM || rows == 0u || rows > 262144u) return false;
     if ((cols & 31u) != 0u || (rows & 3u) != 0u) return false;
     auto it = ctx->buffers.find(buffer_id);
     if (it == ctx->buffers.end()) return false;
@@ -528,7 +528,7 @@ bool ggml_backend_spurs_layer_fused(ggml_backend_spurs_t ctx, uint32_t wo_buf_id
                                     uint32_t gate_buf_id, size_t gate_offset, uint32_t up_buf_id, size_t up_offset,
                                     uint32_t down_buf_id, size_t down_offset, const float* norm_w,
                                     const float* x_attn, const float* x_res, float* y_out, uint32_t cols, uint32_t inter) {
-    if (!ctx || !norm_w || !x_attn || !x_res || !y_out || !ggml_backend_spurs_fused5_enabled(ctx)) return false;
+    if (!ctx || ctx->wedged || !norm_w || !x_attn || !x_res || !y_out || !ggml_backend_spurs_fused5_enabled(ctx)) return false;
     auto itWo = ctx->buffers.find(wo_buf_id);
     auto itG  = ctx->buffers.find(gate_buf_id);
     auto itU  = ctx->buffers.find(up_buf_id);
@@ -624,7 +624,7 @@ bool ggml_backend_spurs_layer_fused(ggml_backend_spurs_t ctx, uint32_t wo_buf_id
 bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id, size_t gate_offset,
                                   uint32_t up_buf_id, size_t up_offset, uint32_t down_buf_id, size_t down_offset,
                                   const float* norm_w, float eps, const float* x, float* y, uint32_t cols, uint32_t inter) {
-    if (!ctx || !x || !y) return false;
+    if (!ctx || ctx->wedged || !x || !y) return false;
     std::vector<float> normed(cols);
     const float* x_in = x;
     if (norm_w) {
@@ -637,7 +637,7 @@ bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
     auto itG = ctx->buffers.find(gate_buf_id);
     auto itU = ctx->buffers.find(up_buf_id);
     auto itD = ctx->buffers.find(down_buf_id);
-    if (itG != ctx->buffers.end() && itU != ctx->buffers.end() && itD != ctx->buffers.end() &&
+    if (!ctx->fused5_latched_off && itG != ctx->buffers.end() && itU != ctx->buffers.end() && itD != ctx->buffers.end() &&
         cols >= 32u && cols <= 2048u && (cols & 31u) == 0u &&
         inter >= 32u && inter <= 2048u && (inter & 31u) == 0u &&
         cols * sizeof(float) <= 16384u && inter * sizeof(float) <= 8192u && ctx->xdrJob.size >= 49152u + CTRL_BYTES && ctx->yStrideBytes >= cols * 4u) {
@@ -688,7 +688,16 @@ bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
                 if (done) break;
                 for (int p = 0; p < 1500; ++p) _mm_pause();
             }
-            for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128 + 8) != 0u) return false;
+            for (int i = 0; i < NUM_SPE; ++i) {
+                uint32_t st2 = be32(ctx->dmaStat + i * 128 + 8);
+                if (st2 != 0u) {
+                    if (!ctx->fused5_latched_off) {
+                        ctx->fused5_latched_off = true;
+                        std::fprintf(stderr, "[ggml-spurs] ffn_fused fault SPE%d stat[2]=0x%08x; latching fused5 off for session\n", i, st2);
+                    }
+                    return false;
+                }
+            }
             if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, cols * 4u, false) != 0) return false;
             const auto* srcY = reinterpret_cast<const uint32_t*>(ctx->dmaY);
             auto* dstY = reinterpret_cast<uint32_t*>(y);
