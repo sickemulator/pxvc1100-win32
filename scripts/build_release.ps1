@@ -40,7 +40,7 @@ function Assert-SpuLocalStoreBudget {
     Write-Host ("   SPU LS check ({0}): _end=0x{1:X} ({2} B) + maxStack={3} B + margin={4} B = {5} / {6} B" -f (Split-Path $WslElfPath -Leaf), $endAddr, $endAddr, $maxStack, $MarginBytes, $req, $LimitBytes)
     if ($req -gt $LimitBytes) { throw "SPU Local Store overflow: $req > $LimitBytes" }
 }
-$wslRoot = (wsl -d $WslDistro wslpath -u "$root").Trim(); if ($LASTEXITCODE -ne 0 -or -not $wslRoot) { throw "wslpath failed for $root" }
+$wslRoot = (wsl -d $WslDistro --cd "$root" pwd).Trim(); if ($LASTEXITCODE -ne 0 -or -not $wslRoot) { throw "wslpath failed for $root" }
 wsl -d $WslDistro bash -lc "'$SpuToolchainBin/spu-gcc' -O2 -Wall -Werror -std=gnu99 -DSPU_COMPACT_BSS=1 '$wslRoot/spu/llama_matmul_q4.c' -o '$wslRoot/spu/llama_matmul_q4.elf'"
 if ($LASTEXITCODE -ne 0) { throw "spu-gcc q4 failed" }
 Assert-SpuLocalStoreBudget -WslElfPath "$wslRoot/spu/llama_matmul_q4.elf"
