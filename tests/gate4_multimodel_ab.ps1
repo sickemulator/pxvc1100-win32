@@ -52,7 +52,7 @@ try {
     @{name="q4_k_m_req1_eo1";       path=$mK4;    ngl=99; eo="1"; req="1"; exp="layer5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$true;  gateLat=$true},
     @{name="q4_0_360m_ngl10";       path=$m360Q4; ngl=10; eo="1"; req="1"; exp="perop";  maxLp=0.006;minDiv=12;minP5=4; checkUb=$false; gateLat=$false},
     @{name="q4_k_m_360m_req0_ngl10";path=$m360K4; ngl=10; eo="1"; req="0"; exp="perop";  maxLp=0.012;minDiv=2; minP5=4; checkUb=$false; gateLat=$false},
-    @{name="qwen25_05b_ngl8";       path=$mQwen05;ngl=8;  eo="1"; req="1"; exp="perop";  minQ3=500; maxLp=0.85; minDiv=2; minP5=2; checkUb=$false; gateLat=$false; smoke=$true}
+    @{name="qwen25_05b_ngl8";       path=$mQwen05;ngl=8;  eo="1"; req="1"; exp="perop";  minBatch=500; maxLp=0.85; minDiv=2; minP5=2; checkUb=$false; gateLat=$false; smoke=$true}
   )
   $cpuCache = @{}; $modelHashCache = @{}
   foreach ($c in $cfgs) {
@@ -81,7 +81,7 @@ try {
     $po = if ($lastProf -match "perop=([0-9]+)")  { [int]$Matches[1] } else { 0 }
     if ($c.exp -eq "layer5" -and $l5 -lt 480) { Write-Rec "FAIL" "$($c.name) expected layer5>=480: $lastProf" $cases; exit 1 }
     if ($c.exp -eq "fused5" -and $f5 -lt 480) { Write-Rec "FAIL" "$($c.name) expected fused5>=480: $lastProf" $cases; exit 1 }
-    if ($c.minQ3 -and $q3 -lt $c.minQ3) { Write-Rec "FAIL" "$($c.name) expected qkv3>=$($c.minQ3): $lastProf" $cases; exit 1 }
+    if ($c.minBatch -and $ba -lt $c.minBatch) { Write-Rec "FAIL" "$($c.name) expected batch>=$($c.minBatch): $lastProf" $cases; exit 1 }
     if ($c.exp -eq "perop"  -and ($po -le 0 -or $f5 -ne 0 -or $l5 -ne 0)) { Write-Rec "FAIL" "$($c.name) expected perop>0 and fused5=0: $lastProf" $cases; exit 1 }
     if ($c.exp -eq "zero"   -and ($po -ne 0 -or $f5 -ne 0)) { Write-Rec "FAIL" "$($c.name) expected perop=0 and fused5=0: $lastProf" $cases; exit 1 }
 
