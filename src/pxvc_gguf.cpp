@@ -165,7 +165,8 @@ public:
                     qDst[b * 32 + k] = int8_t(std::clamp(int(std::lrintf(rowF32[b * 32 + k] * inv)), -127, 127));
             }
         } else {
-            pxvc::pack_q4_0_from_f32(dstRow, rowF32, cols);
+            uint8_t* qDst = dstRow + scalesBytes;
+            for (uint32_t b = 0; b < numBlocks; ++b) pxvc::pack_q4_0_from_f32(rowF32 + b * 32, dstRow + b * 4, qDst + b * 16);
         }
     }
 
@@ -851,7 +852,7 @@ int main(int argc, char** argv) {
     }    int wclsOv = match_tensor_override(tensors.count("output.weight") ? "output.weight" : "token_embd.weight", overrides);
     const auto& outInfo = tensors.count("output.weight") ? tensors.at("output.weight") : tensors.at("token_embd.weight");
     uint32_t wclsStride = SpuMatmulPool::tensor_row_stride(outInfo.type, uint32_t(cfg.dim), qmode);
-    bool wclsOnSpu = (dim <= 2048) && ((wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (cfg.vocab_size <= 16384))) &&
+    bool wclsOnSpu = (cfg.dim <= 2048) && ((wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (cfg.vocab_size <= 16384))) &&
                      ((bigWBytes.size() + size_t(cfg.vocab_size) * wclsStride) <= (68u * 1024u * 1024u));
     uint32_t wclsOff = wclsOnSpu ? SpuMatmulPool::repack_gguf_tensor(gr.f, dataStart, outInfo, bigWBytes, qmode) : 0u;
     if (wclsOnSpu && qmode == SpuMatmulPool::QuantMode::Q4) {

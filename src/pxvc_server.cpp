@@ -173,7 +173,8 @@ public:
                     qDst[b * 32 + k] = int8_t(std::clamp(int(std::lrintf(rowF32[b * 32 + k] * inv)), -127, 127));
             }
         } else {
-            pxvc::pack_q4_0_from_f32(dstRow, rowF32, cols);
+            uint8_t* qDst = dstRow + scalesBytes;
+            for (uint32_t b = 0; b < numBlocks; ++b) pxvc::pack_q4_0_from_f32(rowF32 + b * 32, dstRow + b * 4, qDst + b * 16);
         }
     }
 
