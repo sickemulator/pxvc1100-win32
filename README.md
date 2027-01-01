@@ -44,6 +44,11 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 
 ---
 
+### What's New in v0.2.69 (Published Release)
+
+- **Hardened Release Pipeline & Single-Source `VERSION` (`scripts/build_release.ps1`):** Single-sourced release versioning (`VERSION = 0.2.69`) with SemVer validation and canonical path-containment guards, pre-package host gate checks (`run_all.ps1 -SkipHardware`), SPU Local Store call-graph budget checks on both `llama_matmul_q4.elf` and `llama_matmul_q8.elf`, portable `-march=x86-64-v2` release binaries, staged `-fsyntax-only` header verification, and automatic pre-package rebuild of `ggml-spursengine.dll` + `ggml_llamacpp.dll` (`install_lmstudio.ps1`) with SHA-256 provenance logging.
+- **Backend & Standalone Timeout / Dimension Guards (`src/ggml_spursengine.cpp`, `src/pxvc_server.cpp`, `src/pxvc_gguf.cpp`):** Added 3-second SPU status poll timeouts with a session-wide `wedged` latch across all 5 dispatch paths, `ffn_fused` fault latching (`fused5_latched_off`), `SPURS_STAGING_CHUNK_BYTES` stride guards, `cols <= 2048` / `dim <= 2048` host-fallback placement guards (preventing wedging on `SmolLM2-360M` `2560`-col and `Qwen2.5-0.5B` `4864`-col FFN projections), and full-range `pack_q4_0_from_f32` quantization in standalone runners.
+
 ### What's New in v0.2.68
 
 - **Double-Buffered DPI-Aware Telemetry HUD & Seqlock (`pxvc_tray.exe`, `include/pxvc_telemetry.hpp`):** Extended `pxvc::SpursTelemetry` (`Local\PxvcSpursTelemetryV1`) to 96 bytes with an atomic `seq` seqlock (`InterlockedIncrement64`), `fused5Hits`, and `layer5Hits`; upgraded `pxvc_tray.exe` with flicker-free double-buffered GDI rendering, DPI scaling, embedded `pxvc_tray.ico` status badge (`Alive`/`Busy`/`Standby`/`Offline`), off-UI-thread card probing (`WM_PROBE_DONE`), `WM_SETCURSOR`/`IDC_ARROW` handling, and automated GDI leak testing (`tests/test_tray_smoke.ps1`).
@@ -193,7 +198,7 @@ This project builds on open-source reverse engineering, compilers, and LLM runti
 | **Accelerator Unavailable** | `SPURS_ELF_PATH` set to missing firmware with `-ngl 99` | `spurs_reg_dev_count()` returns `0` with zero crash; `llama-server.exe` runs on CPU | **Pass** (`2 + 2 is 4.`) |
 | **Hybrid SPU + CPU Fallback** | `SmolLM2-360M-Instruct` with `--device SpursEngine0 -ngl 10` | Top 10 layers run on `SpursEngine0`; remaining 22 layers + KV execute on host CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
 
-## Release v0.2.68 Package & Prerequisites
+## Release v0.2.69 Package & Prerequisites
 
 > **Model Weights Not Included:** GGUF model files are **not** bundled in the release archive. Download a compatible model (such as `SmolLM2-135M-Instruct-Q4_0.gguf` or `SmolLM2-360M-Instruct-Q4_K_M.gguf`) from Hugging Face and pass it explicitly via `-m`.
 
