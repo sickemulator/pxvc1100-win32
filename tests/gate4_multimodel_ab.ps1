@@ -5,7 +5,7 @@ $srvExe = Join-Path $rtDir "llama-server.exe"; $rtElf = Join-Path $rtDir "llama_
 $mQ4 = "$env:USERPROFILE\.lmstudio\models\amai-gsu\SmolLM2-135M-Instruct-Q4_0-GGUF\smollm2-135m-instruct-q4_0.gguf"
 $mK4 = Join-Path $repo "models\SmolLM2-135M-Instruct-Q4_K_M.gguf"
 $m360Q4 = Join-Path $repo "models\smollm2-360m-instruct-q4_0.gguf"; $m360K4 = Join-Path $repo "models\smollm2-360m-instruct-q4_k_m.gguf"
-$qwenHit = Get-ChildItem "$env:USERPROFILE\.lmstudio\models", (Join-Path $repo "models") -Recurse -Filter "*Qwen2.5-Coder-0.5B*.gguf" -ErrorAction SilentlyContinue | Select-Object -First 1; $mQwen05 = if ($qwenHit) { $qwenHit.FullName } else { Join-Path $repo "models\Qwen2.5-Coder-0.5B-Instruct-Q4_K_M.gguf" }
+$qwenHit = Get-ChildItem "$env:USERPROFILE\.lmstudio\models", (Join-Path $repo "models") -Recurse -Filter "Qwen2.5-Coder-0.5B-Instruct-Q4_K_M.gguf" -ErrorAction SilentlyContinue | Select-Object -First 1; $mQwen05 = if ($qwenHit) { $qwenHit.FullName } else { Join-Path $repo "models\Qwen2.5-Coder-0.5B-Instruct-Q4_K_M.gguf" }
 $baseDir = Join-Path $repo "tests\baselines"; New-Item -ItemType Directory -Force -Path $baseDir | Out-Null
 $baseFile = Join-Path $baseDir "gate4_latency.csv"
 function Get-Median($a) { $s=@($a|Sort-Object); $m=[int][math]::Floor($s.Count/2); if ($s.Count%2) {$s[$m]} else {($s[$m-1]+$s[$m])/2} }
@@ -52,11 +52,11 @@ try {
     @{name="q4_k_m_req1_eo1";       path=$mK4;    ngl=99; eo="1"; req="1"; exp="layer5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$true;  gateLat=$true},
     @{name="q4_0_360m_ngl10";       path=$m360Q4; ngl=10; eo="1"; req="1"; exp="perop";  maxLp=0.006;minDiv=12;minP5=4; checkUb=$false; gateLat=$false},
     @{name="q4_k_m_360m_req0_ngl10";path=$m360K4; ngl=10; eo="1"; req="0"; exp="perop";  maxLp=0.012;minDiv=2; minP5=4; checkUb=$false; gateLat=$false},
-    @{name="qwen25_05b_ngl8";       path=$mQwen05;ngl=8;  eo="1"; req="1"; exp="perop";  maxLp=0.85; minDiv=2; minP5=2; checkUb=$false; gateLat=$false}
+    @{name="qwen25_05b_ngl8";       path=$mQwen05;ngl=8;  eo="1"; req="1"; exp="perop";  maxLp=0.85; minDiv=2; minP5=2; checkUb=$false; gateLat=$false; smoke=$true}
   )
-  $cpuCache = @{}
+  $cpuCache = @{}; $modelHashCache = @{}
   foreach ($c in $cfgs) {
-    $mp = $c.path; if (-not (Test-Path $mp)) { $missing += $c.name; continue }
+    $mp = $c.path; if (-not (Test-Path $mp)) { $missing += $c.name; continue }; if (-not $modelHashCache.ContainsKey($mp)) { $modelHashCache[$mp] = (Get-FileHash $mp).Hash.ToLower() }
     $b16 = '{"prompt":"Once upon a time, in a quiet forest, a wise old owl","max_tokens":16,"temperature":0.0,"seed":42,"n_probs":2}'
     if (-not $cpuCache.ContainsKey($mp)) {
       $p = Start-Srv "-m `"$mp`" -ngl 0 -c 512 --port $port" "0" "1" $null
@@ -101,8 +101,9 @@ try {
     if ($latRes -eq "FAIL") { Write-Rec "FAIL" "$($c.name) latency regression: $med tok/s" $cases; exit 1 }
     if ($latRes -eq "WARN") { Write-Warning "$($c.name) latency warning: $med tok/s" }
     if ($latRes -eq "NOT RUN") { $anyLatNotRun = $true }
-    $cases += [ordered]@{ name=$c.name; ngl=$c.ngl; extra_ops=$c.eo; requant=$c.req; result="PASS"; top1=$sToks[0].token; first_div=$firstDiv; tok0_lp_delta=[math]::Round($lpDelta,4); prompts5_exact="$p5Match/5"; ubatch_lp_diff=[math]::Round($ubDiff,6); layer5=$l5; fused5=$f5; perop=$po; median_tok_s=[math]::Round($med,2); spread_tok_s="$([math]::Round($sorted[0],2))-$([math]::Round($sorted[-1],2))"; latency_gate=$latRes }
+    $cases += [ordered]@{ name=$c.name; model_file=([IO.Path]::GetFileName($mp)); model_sha256=$modelHashCache[$mp]; smoke_only=[bool]$c.smoke; ngl=$c.ngl; extra_ops=$c.eo; requant=$c.req; result="PASS"; top1=$sToks[0].token; first_div=$firstDiv; tok0_lp_delta=[math]::Round($lpDelta,4); prompts5_exact="$p5Match/5"; ubatch_lp_diff=[math]::Round($ubDiff,6); layer5=$l5; fused5=$f5; perop=$po; median_tok_s=[math]::Round($med,2); spread_tok_s="$([math]::Round($sorted[0],2))-$([math]::Round($sorted[-1],2))"; latency_gate=$latRes }
   }
+  if ($missing.Count) { Write-Rec "NOT RUN" "missing models: $($missing -join ', ')" $cases; exit 0 }
   if ($anyLatNotRun) { Write-Rec "NOT RUN" "fewer than 5 latency baseline samples for elf=$elf8 (run with -RecordBaseline)" $cases; exit 0 }
   Write-Rec "PASS" "" $cases
 } finally {

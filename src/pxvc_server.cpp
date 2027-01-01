@@ -139,7 +139,7 @@ public:
             std::fprintf(stderr, "[warn] Skipping XDR free because one or more SPEs are wedged\n");
         }
         xdrRes = {}; xdrNorm = {}; xdrScratch = {}; xdrStat = {}; xdrY = {}; xdrJob = {}; xdrW = {}; prog = {};
-        telem.set_xdr(0, 96ull * 1024ull * 1024ull);
+        telem.set_xdr(0, pxvc::XDR_BUDGET_BYTES);
     }
     ~SpuMatmulPool() { release_resources(); }
 
@@ -173,18 +173,7 @@ public:
                     qDst[b * 32 + k] = int8_t(std::clamp(int(std::lrintf(rowF32[b * 32 + k] * inv)), -127, 127));
             }
         } else {
-            uint8_t* qDst = dstRow + scalesBytes;
-            for (uint32_t b = 0; b < numBlocks; ++b) {
-                float amax = 0.0f;
-                for (int k = 0; k < 32; ++k) amax = std::max(amax, std::fabs(rowF32[b * 32 + k]));
-                float scale = amax / 7.0f, inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-                put_be32(dstRow + b * 4, f2be(scale));
-                for (int k = 0; k < 16; ++k) {
-                    int lo = std::clamp(int(std::lrintf(rowF32[b * 32 + 2 * k]     * inv)), -8, 7) & 0x0F;
-                    int hi = std::clamp(int(std::lrintf(rowF32[b * 32 + 2 * k + 1] * inv)), -8, 7) & 0x0F;
-                    qDst[b * 16 + k] = uint8_t(lo | (hi << 4));
-                }
-            }
+            pxvc::pack_q4_0_from_f32(dstRow, rowF32, cols);
         }
     }
 
@@ -245,7 +234,7 @@ public:
         if (rc != 0) return fail();
 
         if (bigWBytes.empty() || bigWBytes.size() > size_t(UINT32_MAX) || dev.alloc_xdr(uint32_t(bigWBytes.size()), rwAttr, rwMap, xdrW) != 0) return fail();
-        telem.set_xdr(bigWBytes.size(), 96ull * 1024ull * 1024ull);
+        telem.set_xdr(bigWBytes.size(), pxvc::XDR_BUDGET_BYTES);
         maxInBytes = (maxInDim * sizeof(float) + 127u) & ~127u;
         if (dev.alloc_xdr(maxInBytes + CTRL_BYTES, rwAttr, rwMap, xdrJob) != 0) return fail();
         if (dev.alloc_xdr(maxOutDim * sizeof(float), rwAttr, rwMap, xdrY) != 0) return fail();
@@ -473,7 +462,7 @@ public:
         prof.polls += pollsThis; prof.ioctls += pollsThis; prof.bytes_dn += pollsThis * uint64_t(xdrStat.size);
         prof.add_stamps(dmaStat, NUM_SPE);
         for (int i = 0; i < NUM_SPE; ++i) if (be32(dmaStat + i * 128 + 8) != 0u) { wedged = true; return false; }
-        telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(dim) * double(dim + 2 * hiddenDim + nextRows), 1u);
+        telem.record_dispatch(telem.now_us() - tUs0, 2.0 * double(dim) * double(dim + 2 * hiddenDim + nextRows), (mode & F5_LAYER) ? 2u : 1u);
         if (nextRows > 0) {
             uint32_t outBytes = (nextRows * 4u + 127u) & ~127u;
             auto pD0 = pxvc::prof_clock::now();
@@ -775,7 +764,7 @@ UnifiedTokenizer tok;
                 uint32_t rStride = SpuMatmulPool::tensor_row_stride(info.type, cols, qmode);
                 size_t needBytes = size_t(rows) * rStride;
                 int ov = match_tensor_override(tname, overrides);
-                bool wantSpu = (ov == 1) || (ov == -1 && (bigWBytes.size() + needBytes <= (96u * 1024u * 1024u)));
+                bool spuOk = (cols <= 2048u) && ((cols & 31u) == 0u) && ((rows & 3u) == 0u); bool wantSpu = spuOk && ((ov == 1) || (ov == -1 && (bigWBytes.size() + needBytes <= (96u * 1024u * 1024u))));
                 if (wantSpu && (bigWBytes.size() + needBytes <= (96u * 1024u * 1024u))) {
                     spuOff = SpuMatmulPool::repack_gguf_tensor(f, dataStart, info, bigWBytes, qmode);
                     if (qmode == SpuMatmulPool::QuantMode::Q4) {
@@ -809,7 +798,7 @@ UnifiedTokenizer tok;
             }            int wclsOv = match_tensor_override(tmap.count("output.weight") ? "output.weight" : "token_embd.weight", overrides);
             const auto& outInfo = tmap.count("output.weight") ? tmap.at("output.weight") : tmap.at("token_embd.weight");
             uint32_t wclsStride = SpuMatmulPool::tensor_row_stride(outInfo.type, uint32_t(dim), qmode);
-            wclsOnSpu = ((wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (vocab_size <= 16384))) &&
+            wclsOnSpu = (dim <= 2048) && ((wclsOv == 1) || (wclsOv == -1 && !forceHostWcls && (vocab_size <= 16384))) &&
                         ((bigWBytes.size() + size_t(vocab_size) * wclsStride) <= (68u * 1024u * 1024u));
             if (wclsOnSpu) {
                 wclsOff = SpuMatmulPool::repack_gguf_tensor(f, dataStart, outInfo, bigWBytes, qmode);

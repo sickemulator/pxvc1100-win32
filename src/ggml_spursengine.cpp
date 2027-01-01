@@ -6,7 +6,6 @@
 #include "../include/pxvc_xdr_addr.hpp"
 #include "../spu/f5_plan.h"
 #include <functional>
-#include "../spu/f5_plan.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -27,7 +26,6 @@ constexpr uint32_t MAX_DIM    = 2048;
 constexpr uint32_t MAX_OUT    = 16384;
 constexpr uint32_t MAX_M      = 32;
 
-inline uint32_t f2be(float f) { uint32_t u; std::memcpy(&u, &f, 4); return _byteswap_ulong(u); }
 inline uint32_t kquant_row_stride(uint32_t n, uint32_t blkBytes) { return (((n >> 8) * blkBytes) + 15u) & ~15u; }
 inline uint32_t q4_row_stride(uint32_t n) {
     uint32_t sb = ((n >> 5) * 4u + 15u) & ~15u;
@@ -63,6 +61,7 @@ struct ggml_backend_spurs_context {
     TelemetryWriter telem;
     uint32_t nextBufId       = 1;
     bool     fused5_latched_off = false;
+    bool     wedged             = false;
     std::function<int(uint32_t, uint32_t, void*, uint32_t, bool)> xferFn;
     std::unordered_map<uint32_t, ManagedBuffer> buffers;
     std::unordered_map<TensorKey, const pxvc::SpursQuantFormat*, TensorKeyHash> tensorFormats;
@@ -235,7 +234,7 @@ static inline int spurs_do_xfer(ggml_backend_spurs_context* ctx, uint32_t mem, u
 }
 
 static bool upload_spurs_quant_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset, uint32_t ggml_type, const void* src_blocks, uint32_t rows, uint32_t cols) {
-    if (!ctx) return false;
+    if (!ctx || ctx->wedged) return false;
     ctx->tensorFormats.erase(TensorKey{buffer_id, offset});
     if (!src_blocks) return false;
     const auto* fmt = pxvc::find_spurs_quant(ggml_type, cols);
@@ -243,6 +242,7 @@ static bool upload_spurs_quant_blocks(ggml_backend_spurs_t ctx, uint32_t buffer_
     auto it = ctx->buffers.find(buffer_id);
     if (it == ctx->buffers.end()) return false;
     uint32_t stride = fmt->row_stride(cols);
+    if (stride > SPURS_STAGING_CHUNK_BYTES) return false;
     size_t srcRowBytes = fmt->raw_row_bytes(cols);
     uint32_t baseEa = 0u; if (!resolve_xdr_ea(it->second, offset, size_t(rows) * stride, baseEa)) return false;
     const auto* srcBase = static_cast<const uint8_t*>(src_blocks);
@@ -265,7 +265,7 @@ bool ggml_backend_spurs_set_tensor_iq4nl_blocks(ggml_backend_spurs_t ctx, uint32
 }
 bool ggml_backend_spurs_set_tensor_q4(ggml_backend_spurs_t ctx, uint32_t buffer_id, size_t offset,
                                       const float* src_f32, uint32_t rows, uint32_t cols) {
-    if (!ctx) return false;
+    if (!ctx || ctx->wedged) return false;
     ctx->tensorFormats.erase(TensorKey{buffer_id, offset});
     if (!src_f32 || (cols & 31u) != 0u) return false;
     auto it = ctx->buffers.find(buffer_id);
@@ -357,7 +357,9 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
             }
             if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
             for (int p = 0; p < 3000; ++p) _mm_pause();
+            uint64_t tPoll0 = GetTickCount64();
             while (true) {
+                if (GetTickCount64() - tPoll0 > 3000ull) { ctx->wedged = true; std::fprintf(stderr, "[ggml-spurs] SPU status poll timeout (>3000 ms); latching device wedged\n"); return false; }
                 if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
                 bool done = true;
                 for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
@@ -420,7 +422,9 @@ bool ggml_backend_spurs_swiglu_q4(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
     }
     if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
     for (int p = 0; p < 3000; ++p) _mm_pause();
+    uint64_t tPoll0 = GetTickCount64();
     while (true) {
+        if (GetTickCount64() - tPoll0 > 3000ull) { ctx->wedged = true; std::fprintf(stderr, "[ggml-spurs] SPU status poll timeout (>3000 ms); latching device wedged\n"); return false; }
         if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
         bool done = true;
         for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
@@ -486,7 +490,9 @@ bool ggml_backend_spurs_mul_mat(ggml_backend_spurs_t ctx, uint32_t buffer_id, si
             }
             if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
             for (int p = 0; p < 3000; ++p) _mm_pause();
+            uint64_t tPoll0 = GetTickCount64();
             while (true) {
+                if (GetTickCount64() - tPoll0 > 3000ull) { ctx->wedged = true; std::fprintf(stderr, "[ggml-spurs] SPU status poll timeout (>3000 ms); latching device wedged\n"); return false; }
                 if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
                 bool done = true;
                 for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
@@ -587,7 +593,9 @@ bool ggml_backend_spurs_layer_fused(ggml_backend_spurs_t ctx, uint32_t wo_buf_id
     }
     if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
     for (int p = 0; p < 3000; ++p) _mm_pause();
+    uint64_t tPoll0 = GetTickCount64();
     while (true) {
+        if (GetTickCount64() - tPoll0 > 3000ull) { ctx->wedged = true; std::fprintf(stderr, "[ggml-spurs] SPU status poll timeout (>3000 ms); latching device wedged\n"); return false; }
         if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
         bool done = true;
         for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
@@ -671,7 +679,9 @@ bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
             }
             if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
             for (int p = 0; p < 3000; ++p) _mm_pause();
+            uint64_t tPoll0 = GetTickCount64();
             while (true) {
+                if (GetTickCount64() - tPoll0 > 3000ull) { ctx->wedged = true; std::fprintf(stderr, "[ggml-spurs] SPU status poll timeout (>3000 ms); latching device wedged\n"); return false; }
                 if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
                 bool done = true;
                 for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
