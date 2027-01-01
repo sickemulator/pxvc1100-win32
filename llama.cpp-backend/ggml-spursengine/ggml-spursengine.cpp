@@ -650,13 +650,7 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
         if (n_ops >= 2u && n_tokens <= 32u) {
             if (ggml_backend_spurs_mul_mat_batch(ctx, x, cols, n_tokens, batch, n_ops)) {
                 ++st->batch;
-                if (n_ops >= 3u) { ++st->qkv3; }
-                for (int idx : picked) completed[idx] = 1;
-                ++i;
-                continue;
-            }
-        }
-
+                
         // Single-op path (chunked by 32 tokens for long prompts)
         uint32_t rows = uint32_t(src0->ne[1]);
         float*   y    = static_cast<float*>(node->data);
