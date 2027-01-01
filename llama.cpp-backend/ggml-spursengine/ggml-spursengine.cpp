@@ -320,11 +320,22 @@ static inline bool spurs_tensor_is_host_accessible(const ggml_tensor* t) {
     return ptr >= uintptr_t(0x10000u) && (ptr < uintptr_t(0x10000000u) || ptr >= uintptr_t(0x20000000u));
 }
 static void spurs_exec_add_f32(const ggml_tensor* s0, const ggml_tensor* s1, ggml_tensor* dst) {
-    const int64_t ne = ggml_nelements(dst);
+    const int64_t ne0 = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    const bool bcast1 = (s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1);
     const float* p0 = static_cast<const float*>(s0->data);
     const float* p1 = static_cast<const float*>(s1->data);
     float* dp = static_cast<float*>(dst->data);
-    for (int64_t j = 0; j < ne; ++j) dp[j] = p0[j] + p1[j];
+    if (!bcast1) {
+        const int64_t ne = ne0 * nrows;
+        for (int64_t j = 0; j < ne; ++j) dp[j] = p0[j] + p1[j];
+    } else {
+        for (int64_t row = 0; row < nrows; ++row) {
+            const float* r0 = p0 + row * ne0;
+            float* dr = dp + row * ne0;
+            for (int64_t j = 0; j < ne0; ++j) dr[j] = r0[j] + p1[j];
+        }
+    }
 }
 static void spurs_exec_mul_f32(const ggml_tensor* s0, const ggml_tensor* s1, ggml_tensor* dst) {
     const int64_t ne0 = dst->ne[0];
@@ -739,7 +750,8 @@ static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
         if (!s0 || !s1 || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
         if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(s1) || !ggml_is_contiguous(op)) return false;
         if (s0->ne[2] != 1 || s0->ne[3] != 1 || s0->ne[0] > 16384) return false;
-        if (!ggml_are_same_shape(s0, op) || !ggml_are_same_shape(s1, op)) return false;
+        const bool same_or_bcast1 = ggml_are_same_shape(s1, op) || (s1->ne[0] == s0->ne[0] && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1);
+        if (!ggml_are_same_shape(s0, op) || !same_or_bcast1) return false;
         return spurs_buffer_is_host_accessible(s0) && spurs_buffer_is_host_accessible(s1) && spurs_buffer_is_host_accessible(op);
     }
     if (op->op == GGML_OP_GLU) {
