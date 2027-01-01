@@ -93,23 +93,23 @@ When `ggml-vulkan.dll` and `ggml-spursengine.dll` are linked together in `ggml_l
 
 | Configuration | Target Device | Draft Device | Generation Speed | Latency / Token | Draft Acceptance | Speedup |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **19.45 tok/s** | 51.41 ms | -- | 1.00x |
-| **RX 480 + PxVC1100 (`v0.1.0` `Q4_K_M`)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4x Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 31.56 ms | **48.96%** (mean len 3.94) | **1.63x (+62.9%)** |
-| **RX 480 + PxVC1100 (`v0.2.0` `Q4_0` Fused)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4x Cell SPEs) | **34.29 tok/s** | **29.16 ms** | **50.80%** (mean len 4.00) | **1.76x (+76.3%)** |
+| **RX 480 Alone (Baseline)** | `Vulkan0` (Radeon RX 480) | None (`--spec-type none`) | **44.97 tok/s** | 22.24 ms | -- | 1.00x |
+| **RX 480 + PxVC1100 (`v0.1.0` `Q4_K_M`)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4x Cell SPEs) | **31.69 tok/s** (32.26 tok/s peak) | 188.08 ms | **48.96%** (mean len 3.94) | **0.12x (draft-bound)** |
+| **RX 480 + PxVC1100 (`v0.2.0` `Q4_0` Fused)** | `Vulkan0` (Radeon RX 480) | `SpursEngine0` (4x Cell SPEs) | **1.54 tok/s (n_max=6)** | **648.16 ms** | **50.80%** (mean len 4.00) | **0.03x (draft-bound)** |
 
 ### Draft Model Selection & 94 MB XDR DRAM Budget Rule
 
 | Target Model (`Vulkan0`) | Draft Model (`SpursEngine0`) | Draft XDR Residency | Draft Acceptance | Baseline (`Vulkan0` Only) | Dual-GPU (`Vulkan0` + `SpursEngine0`) | Net Result |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-135M-Instruct (`Q4_0`)** | **100%** (30/30 layers, 67.50 MB) | **50.80%** (mean len 4.00) | 19.45 tok/s | **34.29 tok/s** | **1.76x (+76.3%)** |
-| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-360M-Instruct (`Q4_K_M`, `-ngld 10`)** | **Partial** (10/32 layers, ~85.00 MB) | **65.00%** | 19.45 tok/s | **26.50 tok/s** | **1.36x (+36.2%)** |
-| **Qwen2.5-Coder-7B-Instruct (`Q4_K_M`)** | **Qwen2.5-Coder-0.5B-Instruct (`Q4_K_M`)** | **Partial** (~16/24 layers, 142 MB > 94 MB) | **66.67%** (mean len 5.00) | 21.16 tok/s | 13.40 tok/s | [DO NOT USE] Spills > 94 MB XDR cap |
+| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-135M-Instruct (`Q4_0`)** | **100%** (30/30 layers, 67.50 MB) | **50.80%** (mean len 4.00) | 44.97 tok/s | **1.54 tok/s (n_max=6)** | **0.03x (draft-bound)** |
+| **SmolLM2-1.7B-Instruct (`Q4_K_M`)** | **SmolLM2-360M-Instruct (`Q4_K_M`, `-ngld 10`)** | **Partial** (10/32 layers, ~85.00 MB) | **62.26% (mean len 3.36)** | 44.97 tok/s | **15.71 tok/s** | **0.35x (draft-bound)** |
+| **Qwen2.5-Coder-7B-Instruct (`Q4_K_M`)** | **Qwen2.5-Coder-0.5B-Instruct (`Q4_K_M`)** | **Partial** (~16/24 layers, 142 MB > 94 MB) | **66.67%** (mean len 5.00) | 22.57 tok/s | 2.39 tok/s (-ngld 8) | [DO NOT USE] Spills > 94 MB XDR cap |
 
 ### `Q4_0` vs. `Q4_K_M` & Speculation-Length Sweep (`SmolLM2-1.7B` Target + `SmolLM2-135M` Draft)
 
-| Draft Quant | `--spec-draft-n-max` | Generation Speed | Latency / Token | Draft Accepted / Gen | Acceptance Rate | Mean Accepted Len | Speedup vs. RX 480 (`19.45 tok/s`) |
+| Draft Quant | `--spec-draft-n-max` | Generation Speed | Latency / Token | Draft Accepted / Gen | Acceptance Rate | Mean Accepted Len | Speedup vs. RX 480 (`44.97 tok/s`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Q4_0`** (`v0.2.0` Fused SwiGLU + `RMS_NORM`) | **6** | **34.29 tok/s** | **29.16 ms** | `96 / 189` | **50.80%** | 4.00 | **1.76x (+76.3%)** |
+| **`Q4_0`** (`v0.2.0` Fused SwiGLU + `RMS_NORM`) | **6** | **1.54 tok/s (n_max=6)** | **648.16 ms** | `96 / 189` | **50.80%** | 4.00 | **0.03x (draft-bound)** |
 | **`Q4_0`** (`v0.1.0` baseline) | **6** | **33.74 tok/s** | **29.64 ms** | `94 / 193` | **48.70%** | 3.85 | **1.73x (+73.5%)** |
 | **`Q4_0`** (`v0.2.0` Fused SwiGLU) | **2** | **32.49 tok/s** | **30.78 ms** | `74 / 105` | **70.48%** | 2.40 | **1.67x (+67.0%)** |
 | **`Q4_K_M`** | **2** | **32.31 tok/s** | **30.95 ms** | `75 / 103` | **72.82%** | 2.44 | **1.66x (+66.1%)** |
