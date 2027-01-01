@@ -26,6 +26,7 @@ $records += Run-Cpp 1 "test_prof"                "-O2 -std=c++20 -I`"$repo\inclu
 $records += Run-Cpp 1 "test_requant_q4"          "-O2 -std=c++20 -I`"$repo\include`" `"$repo\tests\test_requant_q4.cpp`""
 $records += Run-Cpp 1 "test_quant_layout_guards" "-O2 -std=c++20 -I`"$repo\include`" `"$repo\tests\test_quant_layout_guards.cpp`""
 $records += Run-Cpp 1 "test_format_metadata"     "-O2 -march=native -fopenmp -std=c++20 -I`"$repo\include`" `"$repo\tests\test_format_metadata.cpp`" -lsetupapi"
+$records += Run-Cpp 1 "test_qkv_batch"           "-O2 -std=c++20 -I`"$repo\include`" `"$repo\tests\test_qkv_batch.cpp`""
 $records += Run-Cpp 1 "test_f5_skipwo"           "-O2 -std=c++20 -I`"$repo\spu`" `"$repo\tests\test_f5_skipwo.cpp`""
 $records += Run-Cpp 2 "test_q4k_vec"             "-O2 -std=c++20 -I`"$repo\tests\mock_spu`" `"$repo\tests\test_q4k_vec.cpp`""
 $records += Run-Cpp 3 "test_quant_golden"        "-O2 -march=native -fopenmp -std=c++20 -I`"$repo\include`" `"$repo\tests\test_quant_golden.cpp`" `"$repo\src\ggml_spursengine.cpp`" -lsetupapi"

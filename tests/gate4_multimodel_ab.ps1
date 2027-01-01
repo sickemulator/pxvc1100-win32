@@ -52,7 +52,7 @@ try {
     @{name="q4_k_m_req1_eo1";       path=$mK4;    ngl=99; eo="1"; req="1"; exp="layer5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$true;  gateLat=$true},
     @{name="q4_0_360m_ngl10";       path=$m360Q4; ngl=10; eo="1"; req="1"; exp="perop";  maxLp=0.006;minDiv=12;minP5=4; checkUb=$false; gateLat=$false},
     @{name="q4_k_m_360m_req0_ngl10";path=$m360K4; ngl=10; eo="1"; req="0"; exp="perop";  maxLp=0.012;minDiv=2; minP5=4; checkUb=$false; gateLat=$false},
-    @{name="qwen25_05b_ngl8";       path=$mQwen05;ngl=8;  eo="1"; req="1"; exp="perop";  maxLp=0.85; minDiv=2; minP5=2; checkUb=$false; gateLat=$false; smoke=$true}
+    @{name="qwen25_05b_ngl8";       path=$mQwen05;ngl=8;  eo="1"; req="1"; exp="perop";  minQ3=500; maxLp=0.85; minDiv=2; minP5=2; checkUb=$false; gateLat=$false; smoke=$true}
   )
   $cpuCache = @{}; $modelHashCache = @{}
   foreach ($c in $cfgs) {
@@ -76,9 +76,11 @@ try {
     $lastProf = $lastProfObj.ToString()
     $l5 = if ($lastProf -match "layer5=([0-9]+)") { [int]$Matches[1] } else { 0 }
     $f5 = if ($lastProf -match "fused5=([0-9]+)") { [int]$Matches[1] } else { 0 }
+    $q3 = if ($lastProf -match "qkv3=([0-9]+)")   { [int]$Matches[1] } else { 0 }
     $po = if ($lastProf -match "perop=([0-9]+)")  { [int]$Matches[1] } else { 0 }
     if ($c.exp -eq "layer5" -and $l5 -lt 480) { Write-Rec "FAIL" "$($c.name) expected layer5>=480: $lastProf" $cases; exit 1 }
     if ($c.exp -eq "fused5" -and $f5 -lt 480) { Write-Rec "FAIL" "$($c.name) expected fused5>=480: $lastProf" $cases; exit 1 }
+    if ($c.minQ3 -and $q3 -lt $c.minQ3) { Write-Rec "FAIL" "$($c.name) expected qkv3>=$($c.minQ3): $lastProf" $cases; exit 1 }
     if ($c.exp -eq "perop"  -and ($po -le 0 -or $f5 -ne 0 -or $l5 -ne 0)) { Write-Rec "FAIL" "$($c.name) expected perop>0 and fused5=0: $lastProf" $cases; exit 1 }
     if ($c.exp -eq "zero"   -and ($po -ne 0 -or $f5 -ne 0)) { Write-Rec "FAIL" "$($c.name) expected perop=0 and fused5=0: $lastProf" $cases; exit 1 }
 
@@ -101,7 +103,7 @@ try {
     if ($latRes -eq "FAIL") { Write-Rec "FAIL" "$($c.name) latency regression: $med tok/s" $cases; exit 1 }
     if ($latRes -eq "WARN") { Write-Warning "$($c.name) latency warning: $med tok/s" }
     if ($latRes -eq "NOT RUN") { $anyLatNotRun = $true }
-    $cases += [ordered]@{ name=$c.name; model_file=([IO.Path]::GetFileName($mp)); model_sha256=$modelHashCache[$mp]; smoke_only=[bool]$c.smoke; ngl=$c.ngl; extra_ops=$c.eo; requant=$c.req; result="PASS"; top1=$sToks[0].token; first_div=$firstDiv; tok0_lp_delta=[math]::Round($lpDelta,4); prompts5_exact="$p5Match/5"; ubatch_lp_diff=[math]::Round($ubDiff,6); layer5=$l5; fused5=$f5; perop=$po; median_tok_s=[math]::Round($med,2); spread_tok_s="$([math]::Round($sorted[0],2))-$([math]::Round($sorted[-1],2))"; latency_gate=$latRes }
+    $cases += [ordered]@{ name=$c.name; model_file=([IO.Path]::GetFileName($mp)); model_sha256=$modelHashCache[$mp]; smoke_only=[bool]$c.smoke; ngl=$c.ngl; extra_ops=$c.eo; requant=$c.req; result="PASS"; top1=$sToks[0].token; first_div=$firstDiv; tok0_lp_delta=[math]::Round($lpDelta,4); prompts5_exact="$p5Match/5"; ubatch_lp_diff=[math]::Round($ubDiff,6); layer5=$l5; fused5=$f5; qkv3=$q3; perop=$po; median_tok_s=[math]::Round($med,2); spread_tok_s="$([math]::Round($sorted[0],2))-$([math]::Round($sorted[-1],2))"; latency_gate=$latRes }
   }
   if ($missing.Count) { Write-Rec "NOT RUN" "missing models: $($missing -join ', ')" $cases; exit 0 }
   if ($anyLatNotRun) { Write-Rec "NOT RUN" "fewer than 5 latency baseline samples for elf=$elf8 (run with -RecordBaseline)" $cases; exit 0 }

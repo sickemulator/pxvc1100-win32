@@ -24,7 +24,7 @@ Applies to the Leadtek WinFast PxVC1100 (Toshiba SpursEngine SE1000) backend: `g
 | 3 | `test_f5_parity` (hardware) | Yes | Fused FFN (op 5) and full layer (`F5_LAYER`) vs independent CPU reference | Implemented (PASS) |
 | 4 | Model A/B, SmolLM2-135M (live runner) | Yes | Backend selection, graph shape, fusion hits, logit parity, ubatch invariance | Implemented (PASS) |
 
-Gate 1 also runs `test_f5_skipwo` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_layer_fused` and `test_extra_ops` are retired and deleted (section 10).
+Gate 1 also runs `test_f5_skipwo`, `test_qkv_batch` (`f5_mode_ok` / `F5_RAWFFN` checks); `test_layer_fused` and `test_extra_ops` are retired and deleted (section 10).
 
 ## 3. Gate 1: host unit tests (no card)
 - **3.1 `test_prof`:** Keep as is. No device initialisation.

@@ -95,7 +95,7 @@ Copy-Item "$root\spu\llama_matmul_q4.c", "$root\spu\llama_matmul_q8.c", "$root\s
 $plugFiles = @("install_lmstudio.ps1", "CMakeLists.txt", "ggml-spursengine.cpp", "ggml-spursengine.h")
 foreach ($pf in $plugFiles) { Copy-Item "$root\llama.cpp-backend\ggml-spursengine\$pf" "$relDir\llama.cpp-backend\ggml-spursengine\" -Force }
 Copy-Item "$root\src\ggml_spursengine.cpp" "$relDir\src\" -Force
-$incFiles = @("ggml_spursengine.h", "pxvc_transport.hpp", "pxvc_kquants.hpp", "pxvc_quant_layout.hpp", "pxvc_xdr_addr.hpp", "pxvc_prof.hpp", "pxvc_telemetry.hpp")
+$incFiles = @("ggml_spursengine.h", "pxvc_transport.hpp", "pxvc_kquants.hpp", "pxvc_quant_layout.hpp", "pxvc_xdr_addr.hpp", "pxvc_qkv_batch.hpp", "pxvc_prof.hpp", "pxvc_telemetry.hpp")
 foreach ($if in $incFiles) { Copy-Item "$root\include\$if" "$relDir\include\" -Force }
 
 # Rebuild LM Studio extension DLLs from current src/ggml_spursengine.cpp before staging

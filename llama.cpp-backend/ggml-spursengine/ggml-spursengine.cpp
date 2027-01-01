@@ -9,6 +9,8 @@ bool ggml_backend_spurs_ffn_fused(ggml_backend_spurs_t ctx, uint32_t gate_buf_id
 bool ggml_backend_spurs_layer_fused(ggml_backend_spurs_t ctx, uint32_t wo_buf_id, size_t wo_offset, uint32_t gate_buf_id, size_t gate_offset, uint32_t up_buf_id, size_t up_offset, uint32_t down_buf_id, size_t down_offset, const float* norm_w, const float* x_attn, const float* x_res, float* y_out, uint32_t cols, uint32_t inter);
 static inline bool spurs_nodes_unshared(const ggml_cgraph* cg, int lo, int hi, int after) { for (int k = after; k < cg->n_nodes; ++k) { const ggml_tensor* t = cg->nodes[k]; for (int j = lo; j <= hi; ++j) { const ggml_tensor* p = cg->nodes[j]; if (t->view_src == p) return false; for (int s = 0; s < GGML_MAX_SRC; ++s) if (t->src[s] == p) return false; } } return true; }
 #include "pxvc_quant_layout.hpp"
+#include "pxvc_qkv_batch.hpp"
+#include <vector>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -292,7 +294,15 @@ static void spurs_exec_rms_norm_f32(const ggml_tensor* src0, const ggml_tensor* 
     }
 }
 
-static inline bool spurs_extra_ops_enabled() {
+static inline bool spurs_qkv_batch_enabled() {
+    const char* v = std::getenv("PXVC_SPURS_NO_QKV_BATCH");
+    return !(v && v[0] == '1');
+}
+static inline bool spurs_is_qkv_bypass_op(enum ggml_op op) {
+    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_ROPE ||
+           op == GGML_OP_ADD || op == GGML_OP_MUL || op == GGML_OP_PERMUTE ||
+           op == GGML_OP_TRANSPOSE || op == GGML_OP_CONT;
+}static inline bool spurs_extra_ops_enabled() {
     const char* v = std::getenv("PXVC_SPURS_EXTRA_OPS");
     return v && v[0] != '\0' && v[0] != '0';
 }
@@ -383,13 +393,13 @@ static void spurs_exec_rope_f32(ggml_tensor* dst) {
 }
 struct SpursBackendState {
     ggml_backend_spurs_t ctx = nullptr;
-    uint64_t graphs = 0, layer5 = 0, fused5 = 0, swiglu = 0, batch = 0, perop = 0, extra = 0;
+    uint64_t graphs = 0, layer5 = 0, fused5 = 0, swiglu = 0, batch = 0, qkv3 = 0, perop = 0, extra = 0;
 };
 static const char* spurs_backend_get_name(ggml_backend_t) { return "SpursEngine"; }
 static void spurs_backend_free(ggml_backend_t backend) {
     auto* st = static_cast<SpursBackendState*>(backend->context);
     if (st) {
-        spurs_diag_write("[prof final] graphs=%llu layer5=%llu fused5=%llu swiglu=%llu batch=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->layer5, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->perop, (unsigned long long)st->extra);
+        spurs_diag_write("[prof final] graphs=%llu layer5=%llu fused5=%llu swiglu=%llu batch=%llu qkv3=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->layer5, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->qkv3, (unsigned long long)st->perop, (unsigned long long)st->extra);
         delete st;
     }
     delete backend;
@@ -407,10 +417,12 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
     }
     if (const char* pe = std::getenv("PXVC_SPURS_PROF_EVERY")) {
         uint64_t mod = std::strtoull(pe, nullptr, 10);
-        if (mod > 0 && (st->graphs % mod) == 0) spurs_diag_write("[prof] graphs=%llu layer5=%llu fused5=%llu swiglu=%llu batch=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->layer5, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->perop, (unsigned long long)st->extra);
+        if (mod > 0 && (st->graphs % mod) == 0) spurs_diag_write("[prof] graphs=%llu layer5=%llu fused5=%llu swiglu=%llu batch=%llu qkv3=%llu perop=%llu extra=%llu\n", (unsigned long long)st->graphs, (unsigned long long)st->layer5, (unsigned long long)st->fused5, (unsigned long long)st->swiglu, (unsigned long long)st->batch, (unsigned long long)st->qkv3, (unsigned long long)st->perop, (unsigned long long)st->extra);
     }
+    std::vector<uint8_t> completed(size_t(std::max(0, cgraph->n_nodes)), 0);
     int i = 0;
     while (i < cgraph->n_nodes) {
+        if (completed[i]) { ++i; continue; }
         ggml_tensor* node = cgraph->nodes[i];
         if (node->op == GGML_OP_RMS_NORM) {
             if (!spurs_tensor_is_host_accessible(node->src[0]) || !spurs_tensor_is_host_accessible(node)) return GGML_STATUS_FAILED;
@@ -596,29 +608,51 @@ static enum ggml_status spurs_backend_graph_compute(ggml_backend_t backend, ggml
             }
         }
 
-        // Coalesce up to 4 consecutive MUL_MAT nodes sharing identical src1 activations (e.g. Q/K/V or Gate/Up)
+        // Coalesce up to 4 MUL_MAT nodes sharing src1 across intervening VIEW/RESHAPE/ROPE/bias ADD nodes
+        auto picked = pxvc::find_qkv_batch_indices(
+            i, cgraph->n_nodes, completed, spurs_qkv_batch_enabled(), 24, 4u,
+            [&](int idx) -> pxvc::QkvNodeView {
+                ggml_tensor* t = cgraph->nodes[idx];
+                const ggml_tensor* w = t->src[0];
+                const ggml_tensor* a = t->src[1];
+                const ggml_tensor* a_root = (a && a->view_src) ? a->view_src : a;
+                void* r_data = t->view_src ? t->view_src->data : t->data;
+                bool on_spu = false;
+                uint32_t c_dim = 0, r_dim = 0;
+                if (t->op == GGML_OP_MUL_MAT && w && w->buffer && w->buffer->buft == &g_spursBuft &&
+                    w->ne[2] == 1 && w->ne[3] == 1 && a && a->type == GGML_TYPE_F32 && a->ne[2] == 1 && a->ne[3] == 1 &&
+                    uint32_t(a->ne[1]) == n_tokens && a->nb[0] == sizeof(float) && t->nb[0] == sizeof(float)) {
+                    auto* wbc = static_cast<SpursBufferContext*>(w->buffer->context);
+                    if (wbc && wbc->bufferId != 0u) {
+                        on_spu = true;
+                        c_dim = uint32_t(w->ne[0]);
+                        r_dim = uint32_t(w->ne[1]);
+                    }
+                }
+                return pxvc::QkvNodeView{
+                    int(t->op), w, a, a_root, t->data, r_data, c_dim, r_dim, on_spu,
+                    t->op == GGML_OP_MUL_MAT,
+                    t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE,
+                    spurs_is_qkv_bypass_op(t->op)
+                };
+            });
+
         spurs_batch_op batch[4]{};
-        batch[0] = { bc->bufferId, spurs_tensor_offset(src0), static_cast<float*>(node->data), uint32_t(src0->ne[1]) };
-        uint32_t n_ops = 1;
-        int scan = i + 1;
-        while (n_ops < 4u && scan < cgraph->n_nodes) {
-            ggml_tensor* nxt = cgraph->nodes[scan];
-            if (nxt->op == GGML_OP_VIEW || nxt->op == GGML_OP_RESHAPE) { ++scan; continue; }
-            if (nxt->op != GGML_OP_MUL_MAT || nxt->src[1] != src1) break;
-            const ggml_tensor* ns0 = nxt->src[0];
-            if (!ns0 || !ns0->buffer || ns0->buffer->buft != &g_spursBuft) break;
-            if (uint32_t(ns0->ne[0]) != cols || nxt->data == src1->data) break;
-            auto* nbc = static_cast<SpursBufferContext*>(ns0->buffer->context);
-            if (!nbc || nbc->bufferId == 0u) break;
-            batch[n_ops] = { nbc->bufferId, spurs_tensor_offset(ns0), static_cast<float*>(nxt->data), uint32_t(ns0->ne[1]) };
-            ++n_ops;
-            ++scan;
+        const uint32_t n_ops = uint32_t(picked.size());
+        for (uint32_t b = 0; b < n_ops; ++b) {
+            ggml_tensor* mt = cgraph->nodes[picked[b]];
+            const ggml_tensor* mw = mt->src[0];
+            auto* mbc = static_cast<SpursBufferContext*>(mw->buffer->context);
+            batch[b] = { mbc->bufferId, spurs_tensor_offset(mw), static_cast<float*>(mt->data), uint32_t(mw->ne[1]) };
         }
 
         const float* x = static_cast<const float*>(src1->data); if (!x || !node->data) return GGML_STATUS_FAILED;
         if (n_ops >= 2u && n_tokens <= 32u) {
             if (ggml_backend_spurs_mul_mat_batch(ctx, x, cols, n_tokens, batch, n_ops)) {
-                ++st->batch; i = scan;
+                ++st->batch;
+                if (n_ops >= 3u) { ++st->qkv3; }
+                for (int idx : picked) completed[idx] = 1;
+                ++i;
                 continue;
             }
         }
