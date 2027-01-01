@@ -8,10 +8,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root     = Split-Path -Parent $PSScriptRoot
-$version  = $Version
-$baseVer  = "2.90.0"
-$relDir   = "$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version"
-$zipPath  = "$relDir.zip"
+if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Invalid -Version '$Version': must match major.minor.patch (e.g. 0.2.69)"
+}
+$version     = $Version
+$baseVer     = "2.90.0"
+$releaseRoot = [System.IO.Path]::GetFullPath((Join-Path $root "release")) + [System.IO.Path]::DirectorySeparatorChar
+$relDir      = [System.IO.Path]::GetFullPath("$root\release\v$version\pxvc1100-win64-lmstudio-$baseVer-v$version")
+if (-not $relDir.StartsWith($releaseRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to stage outside release root: $relDir"
+}
+$zipPath     = "$relDir.zip"
 
 Write-Host "0. Running host release gates (tests/run_all.ps1 -SkipHardware)..."
 powershell -ExecutionPolicy Bypass -File "$root\tests\run_all.ps1" -SkipHardware
