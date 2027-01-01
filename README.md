@@ -18,12 +18,12 @@ All rows below use the `GGML_BACKEND_API_VERSION 3` plugin in LM Studio / `llama
 
 | Model | Backend & Flags | XDR DRAM Used | Weight / Op Placement | Prefill (`45 tok`) | Single-Stream Decode (`128 tok`) |
 | :--- | :--- | :---: | :--- | :---: | :---: |
-| **SmolLM2-135M-Instruct** (`Q4_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 30/30 layers + KV on Host CPU | 57.53 tok/s | **293.00 tok/s** |
+| **SmolLM2-135M-Instruct** (`Q4_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 30/30 layers + KV on Host CPU | 57.53 tok/s | **324.24 tok/s** |
 | **SmolLM2-135M-Instruct** (`Q4_K_M`) | **SpursEngine0** (`-ngl 99 -nkvo`) | **68.34 MB** | 30/30 projection weights + SwiGLU on SPE, KV + Attn on Host | **218.93 tok/s** (**3.81x**) | 21.97 tok/s (per-op PCIe) |
-| **SmolLM2-135M-Instruct** (`Q5_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 30/30 layers + KV on Host CPU | 51.05 tok/s | **278.82 tok/s** |
+| **SmolLM2-135M-Instruct** (`Q5_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 30/30 layers + KV on Host CPU | 51.05 tok/s | **292.38 tok/s** |
 | **SmolLM2-135M-Instruct** (`Q5_K_M`) | **SpursEngine0** (`-ngl 99 -nkvo`) | **70.59 MB** | 30/30 projection weights + SwiGLU on SPE, KV + Attn on Host | **225.94 tok/s** (**4.43x**) | 21.48 tok/s (per-op PCIe) |
-| **SmolLM2-360M-Instruct** (`Q4_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 32/32 layers + KV on Host CPU | 52.67 tok/s | **124.86 tok/s** |
-| **SmolLM2-360M-Instruct** (`Q4_K_M`) | **SpursEngine0** (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 projection weights + SwiGLU on SPE, 22 + KV on Host | **154.51 tok/s** (**2.93x**) | 48.49 tok/s (per-op PCIe) |
+| **SmolLM2-360M-Instruct** (`Q4_K_M`) | **Host CPU Baseline** (`-ngl 0`) | `0 MB` | 32/32 layers + KV on Host CPU | 52.67 tok/s | **125.20 tok/s** |
+| **SmolLM2-360M-Instruct** (`Q4_K_M`) | **SpursEngine0** (`-ngl 10 -nkvo`) | **~85.00 MB** | Top 10 projection weights + SwiGLU on SPE, 22 + KV on Host | **154.51 tok/s** (**2.93x**) | 52.67 tok/s (native K-quant) |
 
 ### 2. Standalone Native Runner & Server (`pxvc_gguf.exe` / `pxvc_llama.exe` / `pxvc_server.exe`)
 
