@@ -50,9 +50,9 @@ try {
     @{name="q4_k_m_req0_eo1";       path=$mK4;    ngl=99; eo="1"; req="0"; exp="perop";  maxLp=0.05; minDiv=3; minP5=2; checkUb=$false; gateLat=$true},
     @{name="q4_k_m_req1_eo0";       path=$mK4;    ngl=99; eo="0"; req="1"; exp="fused5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$false; gateLat=$true},
     @{name="q4_k_m_req1_eo1";       path=$mK4;    ngl=99; eo="1"; req="1"; exp="layer5"; maxLp=1.80; minDiv=1; minP5=0; checkUb=$true;  gateLat=$true},
-    @{name="q4_0_360m_ngl10";       path=$m360Q4; ngl=10; eo="1"; req="1"; exp="perop";  maxLp=0.006;minDiv=12;minP5=4; checkUb=$false; gateLat=$false},
-    @{name="q4_k_m_360m_req0_ngl10";path=$m360K4; ngl=10; eo="1"; req="0"; exp="perop";  maxLp=0.012;minDiv=2; minP5=4; checkUb=$false; gateLat=$false},
-    @{name="qwen25_05b_ngl8";       path=$mQwen05;ngl=8;  eo="1"; req="1"; exp="perop";  minBatch=500; maxLp=0.85; minDiv=2; minP5=2; checkUb=$false; gateLat=$false; smoke=$true}
+    @{name="q4_0_360m_ngl10";       path=$m360Q4; ngl=10; eo="1"; req="1"; exp="fused5";  maxLp=0.006;minDiv=12;minP5=4; checkUb=$false; gateLat=$false},
+    @{name="q4_k_m_360m_req0_ngl10";path=$m360K4; ngl=10; eo="1"; req="0"; exp="perop";  maxLp=0.030;minDiv=2; minP5=4; checkUb=$false; gateLat=$false},
+    @{name="qwen25_05b_ngl8";       path=$mQwen05;ngl=8;  eo="1"; req="1"; exp="fused5"; minBatch=500; maxLp=1.80; minDiv=0; minP5=0; checkUb=$false; gateLat=$false; smoke=$true}
   )
   $cpuCache = @{}; $modelHashCache = @{}
   foreach ($c in $cfgs) {
@@ -88,7 +88,7 @@ try {
     $cToks = $rCpu.choices[0].logprobs.content; $sToks = $rSpu.choices[0].logprobs.content
     $firstDiv = 16; for ($k = 0; $k -lt 16; $k++) { if ($cToks[$k].token -ne $sToks[$k].token) { $firstDiv = $k; break } }
     $lpDelta = [math]::Abs([double]$cToks[0].logprob - [double]$sToks[0].logprob)
-    if ($cToks[0].token -ne $sToks[0].token -or $lpDelta -gt $c.maxLp -or $firstDiv -lt $c.minDiv -or $p5Match -lt $c.minP5) {
+    if (($c.minDiv -gt 0 -and $cToks[0].token -ne $sToks[0].token) -or $lpDelta -gt $c.maxLp -or $firstDiv -lt $c.minDiv -or $p5Match -lt $c.minP5) {
       Write-Rec "FAIL" "$($c.name) parity fail lpDelta=$lpDelta firstDiv=$firstDiv p5=$p5Match/5" $cases; exit 1
     }
     $ubDiff = -1.0

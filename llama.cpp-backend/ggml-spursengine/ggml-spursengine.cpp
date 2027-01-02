@@ -106,8 +106,9 @@ static ggml_backend_spurs_t ensure_spurs_ctx() {
     return g_devCtx.ctx;
 }
 
+static inline uint32_t spurs_max_ffn_cols() { const char* v = std::getenv("PXVC_SPURS_NO_FFN_4864"); return (v && v[0] == '1') ? 2048u : 4864u; }
 static bool spurs_is_supported_weight(ggml_type t, uint32_t cols, uint32_t rows) {
-    if (cols < 32u || cols > 2048u || (cols & 31u) != 0u) return false;
+    if (cols < 32u || cols > spurs_max_ffn_cols() || (cols & 31u) != 0u) return false;
     if (rows < 4u  || rows > 16384u || (rows & 3u) != 0u) return false;
     if (t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_F32) return true;
     if (t == GGML_TYPE_Q5_0) {
@@ -776,7 +777,7 @@ static bool spurs_dev_supports_op(ggml_backend_dev_t, const ggml_tensor* op) {
     if (src1->type != GGML_TYPE_F32) { spurs_diag_once(6u, int(op->op), int(src1->type), uint32_t(src1->ne[0]), uint32_t(src1->ne[1]), "supports_op reject_src1_type"); return false; }
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) { spurs_diag_once(7u, int(op->op), int(src0->type), uint32_t(src0->ne[0]), uint32_t(src0->ne[1]), "supports_op reject_3d4d"); return false; }
     uint32_t cols = uint32_t(src0->ne[0]), rows = uint32_t(src0->ne[1]);
-    bool ok = (cols >= 32u && cols <= 2048u && (cols & 31u) == 0u && rows >= 4u && rows <= 262144u && (rows & 3u) == 0u);
+    bool ok = (cols >= 32u && cols <= spurs_max_ffn_cols() && (cols & 31u) == 0u && rows >= 4u && rows <= 262144u && (rows & 3u) == 0u);
     if (!ok) spurs_diag_once(4u, int(op->op), int(src0->type), cols, rows, "supports_op reject_dim");
     return ok;
 }

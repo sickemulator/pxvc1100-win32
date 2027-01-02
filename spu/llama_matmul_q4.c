@@ -131,11 +131,12 @@ static inline float eval_row_qtype(const unsigned char *row, const vec_float4 *v
     return dot_q4_row(row, vx, n);
 }
 
-static void stream_rows_q(unsigned long long ea0, unsigned long long ea1, unsigned int nstreams,
+static inline const vec_float4 *load_x_vec(unsigned long long x_ea, unsigned int n) { unsigned char *dst = (n <= 2048u) ? (unsigned char *)x_ls : wbuf[1][0]; unsigned int rem = n * sizeof(float), off = 0u; while (rem > 0u) { unsigned int chunk = (rem > 16384u) ? 16384u : rem; mfc_get(dst + off, x_ea + (unsigned long long)off, chunk, 0, 0, 0); off += chunk; rem -= chunk; } mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); return (const vec_float4 *)dst; }
+
+static void stream_rows_vx(const vec_float4 *vx, unsigned long long ea0, unsigned long long ea1, unsigned int nstreams,
                           unsigned int n, unsigned int row_count, unsigned int stride, unsigned int swiglu, int is_iq4nl)
 {
-    if (row_count == 0u || stride == 0u || (stride & 15u) != 0u || stride > CHUNK_BYTES || n > 2048u || row_count > 16384u) return;
-    const vec_float4 *vx = (const vec_float4 *)x_ls;
+    if (row_count == 0u || stride == 0u || (stride & 15u) != 0u || stride > CHUNK_BYTES || n > 4864u || row_count > 16384u) return;
     unsigned int rpc     = CHUNK_BYTES / stride;                    /* rows per chunk, >= 1 */
     unsigned int nchunks = (row_count + rpc - 1u) / rpc;
 
@@ -167,6 +168,7 @@ static void stream_rows_q(unsigned long long ea0, unsigned long long ea1, unsign
 }
 #endif
 
+static void stream_rows_q(unsigned long long ea0, unsigned long long ea1, unsigned int nstreams, unsigned int n, unsigned int row_count, unsigned int stride, unsigned int swiglu, int is_iq4nl) { stream_rows_vx((const vec_float4 *)x_ls, ea0, ea1, nstreams, n, row_count, stride, swiglu, is_iq4nl); }
 static void stream_rows(unsigned long long ea0, unsigned long long ea1, unsigned int nstreams,
                         unsigned int n, unsigned int row_count, unsigned int stride, unsigned int swiglu)
 {
@@ -622,8 +624,9 @@ int main(vector unsigned int arg)
             unsigned long long persist_ea = ea_hi | (unsigned long long)ctrl[20];
             unsigned int w13_stride = (ctrl[21] != 0u) ? ctrl[21] : dim_stride, nw_stride = (ctrl[22] != 0u) ? ctrl[22] : dim_stride; unsigned long long w3_ea = (ctrl[23] != 0u) ? (ea_hi | (unsigned long long)ctrl[23]) : (w13_ea + (unsigned long long)hidden_dim * (unsigned long long)w13_stride);
 
+            const unsigned int max_hid = (mode & F5_RAWFFN) ? 4864u : 2048u;
             if (spe_id > 3u || !f5_mode_ok(mode) || dim == 0u || dim > 2048u || (dim & 31u) != 0u ||
-            hidden_dim == 0u || hidden_dim > 2048u || (hidden_dim & 31u) != 0u ||
+            hidden_dim == 0u || hidden_dim > max_hid || (hidden_dim & 31u) != 0u ||
             (next_rows & 3u) != 0u || (next_rows >> 2) > 16384u ||
             (f5_run_layer(mode) && ((f5_run_wo(mode) && !stride_ok(qWo, dim, dim_stride)) || !stride_ok(q13, dim, w13_stride) || !stride_ok(q2, hidden_dim, hid_stride))) ||
             (f5_run_next(mode) && !stride_ok(qNw, dim, nw_stride))) {
@@ -652,15 +655,28 @@ int main(vector unsigned int arg)
                 float inv_rms = fast_rsqrt(ss / (float)dim + 1e-5f);
                 for (unsigned int j = 0; j < dim; ++j) x_ls[j] = rms_buf[j] * (inv_rms * res_buf[j]);
             }
+                const unsigned long long hid_ea = (mode & F5_RAWFFN) ? scratch_ea : (scratch_ea + 16384ULL);
                 run_w13_slice_q(w13_ea, w3_ea, h_start, h_per_spe, dim, w13_stride, q13);
-                put_y_slice(scratch_ea + 16384ULL + (unsigned long long)h_start * sizeof(float), h_per_spe);
+                put_y_slice(hid_ea + (unsigned long long)h_start * sizeof(float), h_per_spe);
                 stamp_lap(2u); ok = barrier_sync(last_seq, 2u, spe_id, scratch_ea + 24576ULL); stamp_lap(3u);
             }
             if (ok && (mode & 1u)) {                           /* Step 4: W2 + residual -> persistent residual */
-                mfc_get(x_ls, scratch_ea + 16384ULL, hidden_dim * sizeof(float), 0, 0, 0);
+                const unsigned long long hid_ea = (mode & F5_RAWFFN) ? scratch_ea : (scratch_ea + 16384ULL);
+                unsigned char *x_w2 = (mode & F5_RAWFFN) ? wbuf[1][0] : (unsigned char *)x_ls;
+                unsigned int h_bytes = hidden_dim * sizeof(float), h_off = 0u;
+                while (h_off < h_bytes) {
+                    unsigned int chunk = h_bytes - h_off;
+                    if (chunk > 16384u) chunk = 16384u;
+                    mfc_get(x_w2 + h_off, hid_ea + (unsigned long long)h_off, chunk, 0, 0, 0);
+                    h_off += chunk;
+                }
                 mfc_write_tag_mask(1u << 0);
                 mfc_read_tag_status_all();
-                run_matmul_slice_q(w2_ea, hidden_dim, d_start, d_per_spe, hid_stride, q2);
+                if (mode & F5_RAWFFN) {
+                    stream_rows_vx((const vec_float4 *)x_w2, w2_ea + (unsigned long long)d_start * (unsigned long long)hid_stride, 0ULL, 1u, hidden_dim, d_per_spe, hid_stride, 0u, (int)q2);
+                } else {
+                    run_matmul_slice_q(w2_ea, hidden_dim, d_start, d_per_spe, hid_stride, q2);
+                }
                 if ((mode & F5_RAWFFN) == 0u) for (unsigned int r = 0; r < d_per_spe; ++r) y_out[r] += res_buf[d_start + r];
                 put_y_slice(persist_ea + (unsigned long long)d_start * sizeof(float), d_per_spe);
                 stamp_lap(4u); ok = barrier_sync(last_seq, 3u, spe_id, scratch_ea + 24576ULL); stamp_lap(5u);   /* all slices visible */
@@ -775,7 +791,7 @@ int main(vector unsigned int arg)
             unsigned int row_count = is_swiglu ? ctrl[8] : ctrl[7];
             unsigned int row_stride = is_swiglu ? ctrl[9] : ctrl[8];
             if (qtype >= NUM_QUANT_SPECS || blk_elems != kQuantSpecs[qtype].block_elems || blk_bytes != kQuantSpecs[qtype].block_bytes ||
-                n == 0u || n > max_x || (n & (unsigned int)kQuantSpecs[qtype].align_mask) != 0u || row_count > max_y ||
+                n == 0u || n > (is_swiglu ? max_x : 4864u) || (n & (unsigned int)kQuantSpecs[qtype].align_mask) != 0u || row_count > max_y ||
                 (row_count > 0u && (row_stride < spec_min_stride(qtype, n) || row_stride > max_stride || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
             }
@@ -783,8 +799,8 @@ int main(vector unsigned int arg)
             unsigned long long w1_ea = is_swiglu ? (ea_hi | (unsigned long long)ctrl[3]) : 0ULL;
             unsigned long long x_ea  = ea_hi | (unsigned long long)(is_swiglu ? ctrl[4] : ctrl[3]);
             unsigned long long y_ea  = ea_hi | (unsigned long long)(is_swiglu ? ctrl[5] : ctrl[4]);
-            mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
-            stream_rows_q(w0_ea + (unsigned long long)row_start * row_stride, is_swiglu ? (w1_ea + (unsigned long long)row_start * row_stride) : 0ULL,
+            const vec_float4 *vx20 = load_x_vec(x_ea, n);
+            stream_rows_vx(vx20, w0_ea + (unsigned long long)row_start * row_stride, is_swiglu ? (w1_ea + (unsigned long long)row_start * row_stride) : 0ULL,
                           is_swiglu ? 2u : 1u, n, row_count, row_stride, is_swiglu ? 1u : 0u, (int)qtype);
             put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
             stat[2] = 0u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
@@ -795,7 +811,7 @@ int main(vector unsigned int arg)
             unsigned int n = ctrl[6], row_start = ctrl[7], row_count = ctrl[8], row_stride = ctrl[9];
             int qts = (ctrl[1] == 13u) ? 2 : ((ctrl[1] == 16u) ? 4 : 5);
             unsigned int min_s = (((n >> 8) * ((qts == 2) ? 144u : ((qts == 4) ? 136u : 176u))) + 15u) & ~15u;
-            if (n == 0u || n > max_x || (n & 255u) != 0u || row_count > max_y ||
+            if (n == 0u || n > 4864u || (n & 255u) != 0u || row_count > max_y ||
                 (row_count > 0u && (row_stride < min_s || row_stride > max_stride || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
             }
@@ -809,12 +825,12 @@ int main(vector unsigned int arg)
             unsigned long long w_ea = ea_hi | (unsigned long long)ctrl[2], x_ea = ea_hi | (unsigned long long)ctrl[3], y_ea = ea_hi | (unsigned long long)ctrl[4];
             unsigned int n = ctrl[5], row_start = ctrl[6], row_count = ctrl[7], row_stride = ctrl[8];
             unsigned int min_s = (((n >> 8) * ((qt == 2) ? 144u : ((qt == 3) ? 210u : ((qt == 4) ? 136u : 176u)))) + 15u) & ~15u;
-            if (n == 0u || n > max_x || (n & 255u) != 0u || row_count > max_y ||
+            if (n == 0u || n > 4864u || (n & 255u) != 0u || row_count > max_y ||
                 (row_count > 0u && (row_stride < min_s || row_stride > max_stride || (row_stride & 15u) != 0u))) {
                 stat[2] = 0xDEAD0002u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
             }
-            mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
-            stream_rows_q(w_ea + (unsigned long long)row_start * row_stride, 0ULL, 1u, n, row_count, row_stride, 0u, qt);
+            const vec_float4 *vx12 = load_x_vec(x_ea, n);
+            stream_rows_vx(vx12, w_ea + (unsigned long long)row_start * row_stride, 0ULL, 1u, n, row_count, row_stride, 0u, qt);
             put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
             stat[2] = 0u; stat[0] = last_seq; mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all(); continue;
         }
@@ -927,18 +943,15 @@ int main(vector unsigned int arg)
         unsigned int row_count  = ctrl[7];
         unsigned int row_stride = ctrl[8];
 
-        if (n == 0u || n > max_x || (n & 31u) != 0u || row_count > max_y ||
+        if (n == 0u || n > 4864u || (n & 31u) != 0u || row_count > max_y ||
             (row_count > 0u && (row_stride == 0u || row_stride > max_stride || row_stride < ((((n >> 5) * 4u + 15u) & ~15u) + ((n >> 5) * 16u)) || (row_stride & 15u) != 0u))) {
             stat[2] = 0xDEAD0002u; stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
             continue;
         }
         stat[2] = 0u;
-        mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0);
-        mfc_write_tag_mask(1u << 0);
-        mfc_read_tag_status_all();
-
-  	run_matmul_slice(w_ea, n, row_start, row_count, row_stride);
+        const vec_float4 *vx1 = load_x_vec(x_ea, n);
+        stream_rows_vx(vx1, w_ea + (unsigned long long)row_start * (unsigned long long)row_stride, 0ULL, 1u, n, row_count, row_stride, 0u, 0);
         put_y_slice(y_ea + (unsigned long long)row_start * sizeof(float), row_count);
 
         stat[0] = last_seq;

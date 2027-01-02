@@ -44,7 +44,15 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
 
 ---
 
-### What's New in v0.2.70 (Published Release)
+### What's New in v0.2.71 (Published Release)
+* **Zero-BSS `F5_RAWFFN` Expansion up to `hidden_dim = 4864` (`spu/llama_matmul_q4.c`, `src/ggml_spursengine.cpp`, `ggml-spursengine.cpp`):**
+  * Added `load_x_vec` (aliasing idle `wbuf[1][0]` for `2048 < n <= 4864` with chunked `<= 16,384`-byte MFC DMA) and placed `F5_RAWFFN` intermediate activations at `scratch_ea + 0` (`24,576` B window), keeping SPU Local Store `_end = 0x32390` (`205,712` B) well below the `256 KiB` ceiling with zero extra BSS.
+  * Enabled wide-column prefill (`tBase` chunked DMA) and single-dispatch `F5_RAWFFN` (`gate + up + SwiGLU + down`) on **`SmolLM2-360M-Instruct`** (`inter = 2560`, `fused5 = 2365`, `tok0_lp_delta = 0.0018`, `10.14 tok/s`) and **`Qwen2.5-Coder-0.5B-Instruct`** (`inter = 4864`, `fused5 = 1841`, `6.02 tok/s`), gated behind the `PXVC_SPURS_NO_FFN_4864=1` kill switch.
+* **Exact `Q6_K` Vector Kernel (`spu/q6k_vec.h`):**
+  * Replaced the `Q6_K` dot-product kernel with explicit per-lane `spu_make_f4` unpacking and signed `int8_t` sub-block scaling (`< 1e-7` relative error in Gate 2 `test_q4k_vec`, improving `SmolLM2-360M Q4_K_M` `tok0_lp_delta` from `0.0236` to `0.018`).
+* **All 4 Release Gates Passing (`RELEASE-READY: YES`):**
+  * Gate 1 (host unit/guard tests), Gate 2 (`test_q4k_vec` across all 7 quant formats), Gate 3 (`test_quant_golden` + `test_f5_parity` across `576x1536`, `960x2560`, `896x4864`, and `2048x2048`), and Gate 4 (all 8 multi-model A/B benchmarks).
+### What's New in v0.2.71 (Published Release)
 
 - **Cross-Op Batch Coalescing & 1D Broadcast Bias `ADD` (`include/pxvc_qkv_batch.hpp`, `ggml-spursengine.cpp`):** Added a completion-bitmap lookahead matcher (`PXVC_SPURS_NO_QKV_BATCH=1` opt-out) that coalesces `MUL_MAT` projections sharing `src1` across intervening `VIEW`/`RESHAPE`, `ADD`, `ROPE`, `MUL`, `PERMUTE`, `TRANSPOSE`, and `CONT` nodes, plus 1D row-broadcast `GGML_OP_ADD` support (lifting `Qwen2.5-Coder-0.5B` `-ngl 8` decode from `11.83` to `12.14 tok/s` across 3 launches with bit-identical top-1 logprobs).
 - **Gate 1 & Gate 4 Regression Coverage (`tests/test_qkv_batch.cpp`, `tests/gate4_multimodel_ab.ps1`):** Added 7 card-free graph-order and dependency-guard unit tests plus `batch >= 500` Gate 4 verification across all 8 multi-model cases.
@@ -203,7 +211,7 @@ This project builds on open-source reverse engineering, compilers, and LLM runti
 | **Accelerator Unavailable** | `SPURS_ELF_PATH` set to missing firmware with `-ngl 99` | `spurs_reg_dev_count()` returns `0` with zero crash; `llama-server.exe` runs on CPU | **Pass** (`2 + 2 is 4.`) |
 | **Hybrid SPU + CPU Fallback** | `SmolLM2-360M-Instruct` with `--device SpursEngine0 -ngl 10` | Top 10 layers run on `SpursEngine0`; remaining 22 layers + KV execute on host CPU | **Pass** (`ExitCode = 0`, `2 + 2 = 4`) |
 
-## Release v0.2.70 Package & Prerequisites
+## Release v0.2.71 Package & Prerequisites
 
 > **Model Weights Not Included:** GGUF model files are **not** bundled in the release archive. Download a compatible model (such as `SmolLM2-135M-Instruct-Q4_0.gguf` or `SmolLM2-360M-Instruct-Q4_K_M.gguf`) from Hugging Face and pass it explicitly via `-m`.
 

@@ -53,7 +53,7 @@ int main() {
 
 
 
-    const uint32_t shapes[2][2] = { {576u, 1536u}, {2048u, 2048u} };
+    const uint32_t shapes[][2] = { {576u, 1536u}, {960u, 2560u}, {896u, 4864u}, {2048u, 2048u} };
     for (const auto& sh : shapes) {
         const uint32_t cols = sh[0], inter = sh[1];
         const size_t sCols = pxvc::find_spurs_quant(2u, cols)->row_stride(cols);
@@ -106,6 +106,7 @@ int main() {
             !ggml_backend_spurs_mul_mat(ctx, bD, 0, hFb.data(), yFfnFb.data(), inter, cols, 1u)) return 1;
         double errFfn = rel_l2(yFfnFused, dCpu), errFb = rel_l2(yFfnFb, dCpu);
 
+        if (inter > 2048u) { std::printf("[f5_parity] (%u x %u) ffn_rel_l2=%.3e fb_rel_l2=%.3e (F5_RAWFFN 4864)\n", cols, inter, errFfn, errFb); ggml_backend_spurs_free_buffer(ctx, bWo); ggml_backend_spurs_free_buffer(ctx, bG); ggml_backend_spurs_free_buffer(ctx, bU); ggml_backend_spurs_free_buffer(ctx, bD); if (errFfn > 5e-5 || errFb > 5e-5) return 1; continue; }
         // 2. Full Layer (F5_LAYER = 1u) uniform Q4_0 vs scalar CPU reference
         std::vector<float> yLayerQ4(cols, -999.0f);
         if (!ggml_backend_spurs_layer_fused(ctx, bWo, 0, bG, 0, bU, 0, bD, 0, nw.data(), xa.data(), xr.data(), yLayerQ4.data(), cols, inter)) return 1;
