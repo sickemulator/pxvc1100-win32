@@ -930,7 +930,56 @@ int main(vector unsigned int arg)
         }
 
 
-        if (ctrl[1] != 1u) {      /* unknown command: fail loudly instead of running a matmul on garbage */
+        if (ctrl[1] == 11u) {
+            unsigned long long desc_ea   = ea_hi | (unsigned long long)ctrl[2];
+            unsigned long long x_ea      = ea_hi | (unsigned long long)ctrl[3];
+            unsigned long long y_base_ea = ea_hi | (unsigned long long)ctrl[4];
+            unsigned int n               = ctrl[5];
+            unsigned int n_ops           = ctrl[6];
+            unsigned int spe_id          = ctrl[7];
+            if (n == 0u || n > 2048u || (n & 31u) != 0u || n_ops == 0u || n_ops > 4u || spe_id >= 4u) {
+                stat[2] = 0xDEAD0011u; stat[0] = last_seq;
+                mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
+                continue;
+            }
+            mfc_get(x_ls, x_ea, n * sizeof(float), 0, 0, 0);
+            mfc_get(wbuf[1][0], desc_ea, 128u, 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            const unsigned int *descs = (const unsigned int *)(void *)wbuf[1][0];
+            unsigned int bad = 0u;
+            for (unsigned int k = 0u; k < n_ops; ++k) {
+                const unsigned int *d = descs + k * 8u;
+                unsigned int rows_tot = d[1], row_stride = d[2], row_count = rows_tot >> 2;
+                if (rows_tot == 0u || (rows_tot & 15u) != 0u || row_count > max_y ||
+                    row_stride == 0u || row_stride > max_stride || (row_stride & 15u) != 0u) { bad = 0xDEAD0012u; break; }
+            }
+            if (bad != 0u) {
+                stat[2] = bad; stat[0] = last_seq;
+                mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
+                continue;
+            }
+            stat[2] = 0u;
+            for (unsigned int k = 0u; k < n_ops; ++k) {
+                const unsigned int *d = descs + k * 8u;
+                unsigned long long w_ea = ea_hi | (unsigned long long)d[0];
+                unsigned int rows_tot   = d[1];
+                unsigned int row_stride = d[2];
+                int qt                  = (int)d[3];
+                unsigned int y_off      = d[4];
+                unsigned int row_count  = rows_tot >> 2;
+                unsigned int row_start  = spe_id * row_count;
+                stream_rows_vx((const vec_float4 *)x_ls,
+                               w_ea + (unsigned long long)row_start * (unsigned long long)row_stride,
+                               0ULL, 1u, n, row_count, row_stride, 0u, qt);
+                put_y_slice(y_base_ea + (unsigned long long)y_off + (unsigned long long)row_start * sizeof(float), row_count);
+            }
+            stat[0] = last_seq;
+            mfc_put(stat, stat_ea, 128, 0, 0, 0);
+            mfc_write_tag_mask(1u << 0);
+            mfc_read_tag_status_all();
+            continue;
+        }        if (ctrl[1] != 1u) {      /* unknown command: fail loudly instead of running a matmul on garbage */
             stat[2] = 0xBAD0FFFFu; stat[3] = ctrl[1]; stat[0] = last_seq;
             mfc_put(stat, stat_ea, 128, 0, 0, 0); mfc_write_tag_mask(1u << 0); mfc_read_tag_status_all();
             continue;

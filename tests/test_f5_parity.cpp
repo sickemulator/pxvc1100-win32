@@ -129,6 +129,38 @@ int main() {
         if (errFfn > 5e-5 || errFb > 5e-5 || errLayerQ4 > 5e-5 || errMix > 5e-4 || rel_l2(yLayerQ4, yExact) > 2e-3) return 1;
     }
 
+    // 4. Bit-exact 3-way Q/K/V batch (cmd=11) vs 3 separate mul_mat dispatches (n_tokens == 1)
+    {
+        const uint32_t cQ = 896u, rQ = 896u, rK = 128u, rV = 128u;
+        const size_t st = pxvc::find_spurs_quant(2u, cQ)->row_stride(cQ);
+        std::vector<float> xQ(cQ), wQ(size_t(rQ)*cQ), wK(size_t(rK)*cQ), wV(size_t(rV)*cQ);
+        for (uint32_t j = 0; j < cQ; ++j) xQ[j] = ((j % 17u) - 8.0f) * 0.05f;
+        for (size_t j = 0; j < wQ.size(); ++j) wQ[j] = ((j % 13u) - 6.0f) * 0.04f;
+        for (size_t j = 0; j < wK.size(); ++j) wK[j] = ((j % 11u) - 5.0f) * 0.04f;
+        for (size_t j = 0; j < wV.size(); ++j) wV[j] = ((j % 19u) - 9.0f) * 0.04f;
+        uint32_t bQ = ggml_backend_spurs_alloc_buffer(ctx, size_t(rQ)*st, "q_cmd11");
+        uint32_t bK = ggml_backend_spurs_alloc_buffer(ctx, size_t(rK)*st, "k_cmd11");
+        uint32_t bV = ggml_backend_spurs_alloc_buffer(ctx, size_t(rV)*st, "v_cmd11");
+        if (!bQ || !bK || !bV) return 1;
+        if (!ggml_backend_spurs_set_tensor_q4(ctx, bQ, 0, wQ.data(), rQ, cQ) ||
+            !ggml_backend_spurs_set_tensor_q4(ctx, bK, 0, wK.data(), rK, cQ) ||
+            !ggml_backend_spurs_set_tensor_q4(ctx, bV, 0, wV.data(), rV, cQ)) return 1;
+        std::vector<float> yQ1(rQ), yK1(rK), yV1(rV), yQb(rQ, -999.0f), yKb(rK, -999.0f), yVb(rV, -999.0f);
+        if (!ggml_backend_spurs_mul_mat(ctx, bQ, 0, xQ.data(), yQ1.data(), cQ, rQ, 1u) ||
+            !ggml_backend_spurs_mul_mat(ctx, bK, 0, xQ.data(), yK1.data(), cQ, rK, 1u) ||
+            !ggml_backend_spurs_mul_mat(ctx, bV, 0, xQ.data(), yV1.data(), cQ, rV, 1u)) return 1;
+        spurs_batch_op ops3[3] = {
+            { bQ, 0, yQb.data(), rQ },
+            { bK, 0, yKb.data(), rK },
+            { bV, 0, yVb.data(), rV },
+        };
+        if (!ggml_backend_spurs_mul_mat_batch(ctx, xQ.data(), cQ, 1u, ops3, 3u)) return 1;
+        double dQ = rel_l2(yQb, yQ1), dK = rel_l2(yKb, yK1), dV = rel_l2(yVb, yV1);
+        std::printf("[f5_parity] cmd=11 3-way Q/K/V (896x896 + 896x128 + 896x128) rel_l2=(%.3e, %.3e, %.3e)\n", dQ, dK, dV);
+        ggml_backend_spurs_free_buffer(ctx, bQ); ggml_backend_spurs_free_buffer(ctx, bK); ggml_backend_spurs_free_buffer(ctx, bV);
+        if (dQ > 0.0 || dK > 0.0 || dV > 0.0) return 1;
+    }
+
     std::printf("[PASS] Gate 3 test_f5_parity\n");
     return 0;
 }

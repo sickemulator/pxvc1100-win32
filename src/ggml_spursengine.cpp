@@ -310,6 +310,74 @@ bool ggml_backend_spurs_mul_mat_batch(ggml_backend_spurs_t ctx, const float* src
     if (!ctx || ctx->wedged || !src_x || !ops || n_ops < 2u || n_ops > 4u) return false;
     const uint32_t tokStride = std::max(ctx->xStrideBytes, (cols * 4u + 127u) & ~127u); const bool wideCols = (cols > MAX_DIM); if (n_tokens == 0u || n_tokens > MAX_M || cols > MAX_DIM || (cols & 31u) != 0u) return false;
 
+    if (n_tokens == 1u && n_ops >= 2u && n_ops <= 4u && cols * sizeof(float) <= 16384u &&
+        ctx->jobInBytes >= 16384u + 128u && ctx->xdrJob.size >= ctx->jobInBytes + CTRL_BYTES &&
+        size_t(n_ops) * ctx->yStrideBytes <= ctx->xdrY.size) {
+        bool all16 = true;
+        for (uint32_t k = 0; k < n_ops; ++k) { if ((ops[k].rows & 15u) != 0u) { all16 = false; break; } }
+        if (all16) {
+            uint64_t tStartUs = ctx->telem.now_us();
+            auto* dstX = reinterpret_cast<uint32_t*>(ctx->dmaJob);
+            const auto* srcX = reinterpret_cast<const uint32_t*>(src_x);
+            for (uint32_t c = 0; c < cols; ++c) dstX[c] = _byteswap_ulong(srcX[c]);
+            std::memset(ctx->dmaJob + 16384u, 0, 128u);
+            double totalFlops = 0.0;
+            for (uint32_t k = 0; k < n_ops; ++k) {
+                uint32_t rows = ops[k].rows;
+                if (!ops[k].dst_y || rows == 0u || rows > MAX_OUT || size_t(rows) * sizeof(float) > ctx->yStrideBytes) return false;
+                auto it = ctx->buffers.find(ops[k].buffer_id);
+                if (it == ctx->buffers.end() || ops[k].offset > it->second.requestedBytes) return false;
+                TensorKey kOp{ops[k].buffer_id, ops[k].offset};
+                SpursQuantDesc qd = resolve_quant_desc(ctx, kOp, cols);
+                uint32_t wEa = 0u;
+                if (!resolve_xdr_ea(it->second, ops[k].offset, size_t(rows) * qd.stride, wEa)) return false;
+                uint8_t* desc = ctx->dmaJob + 16384u + k * 32u;
+                put_be32(desc + 0,  wEa);
+                put_be32(desc + 4,  rows);
+                put_be32(desc + 8,  qd.stride);
+                put_be32(desc + 12, qd.qtype);
+                put_be32(desc + 16, k * ctx->yStrideBytes);
+                totalFlops += 2.0 * double(cols) * double(rows);
+            }
+            if (ctx->dev.xfer(ctx->xdrJob.mem, 0, ctx->dmaJob, 16384u + 128u, true) != 0) return false;
+            ++ctx->seq;
+            for (int i = 0; i < NUM_SPE; ++i) {
+                uint8_t* slot = ctx->dmaJob + ctx->jobInBytes + i * 128;
+                std::memset(slot, 0, 128);
+                put_be32(slot + 0,  ctx->seq);
+                put_be32(slot + 4,  11u);
+                put_be32(slot + 8,  ctx->xdrJob.ea + 16384u);
+                put_be32(slot + 12, ctx->xdrJob.ea);
+                put_be32(slot + 16, ctx->xdrY.ea);
+                put_be32(slot + 20, cols);
+                put_be32(slot + 24, n_ops);
+                put_be32(slot + 28, uint32_t(i));
+            }
+            if (ctx->dev.xfer(ctx->xdrJob.mem, ctx->jobInBytes, ctx->dmaJob + ctx->jobInBytes, CTRL_BYTES, true) != 0) return false;
+            for (int p = 0; p < 3000; ++p) _mm_pause();
+            uint64_t tPoll0 = GetTickCount64();
+            while (true) {
+                if (GetTickCount64() - tPoll0 > 3000ull) { ctx->wedged = true; std::fprintf(stderr, "[ggml-spurs] SPU status poll timeout (>3000 ms); latching device wedged\n"); return false; }
+                if (ctx->dev.xfer(ctx->xdrStat.mem, 0, ctx->dmaStat, ctx->xdrStat.size, false) != 0) return false;
+                bool done = true;
+                for (int i = 0; i < NUM_SPE; ++i) if (be32(ctx->dmaStat + i * 128) != ctx->seq) { done = false; break; }
+                if (done) break;
+                for (int p = 0; p < 1500; ++p) _mm_pause();
+            }
+            for (int i = 0; i < NUM_SPE; ++i) {
+                if (be32(ctx->dmaStat + i * 128 + 8) != 0u) return false;
+            }
+            if (ctx->dev.xfer(ctx->xdrY.mem, 0, ctx->dmaY, n_ops * ctx->yStrideBytes, false) != 0) return false;
+            for (uint32_t k = 0; k < n_ops; ++k) {
+                const auto* src = reinterpret_cast<const uint32_t*>(ctx->dmaY + k * ctx->yStrideBytes);
+                auto* dst = reinterpret_cast<uint32_t*>(ops[k].dst_y);
+                uint32_t rows = ops[k].rows;
+                for (uint32_t r = 0; r < rows; ++r) dst[r] = _byteswap_ulong(src[r]);
+            }
+            ctx->telem.record_dispatch(ctx->telem.now_us() - tStartUs, totalFlops, 1u);
+            return true;
+        }
+    }
     // Single PCIe upload of shared input activations X into xdrJob (packed densely per 4-token tile for cmd 6)
     for (uint32_t t0 = 0; t0 < n_tokens; t0 += 4u) {
         uint32_t curM = std::min(4u, n_tokens - t0);
