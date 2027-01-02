@@ -1,4 +1,4 @@
-param([string]$OutJson = "build\gate4_result.json", [switch]$RecordBaseline)
+param([string]$OutJson = "build\gate4_result.json", [switch]$RecordBaseline, [switch]$Quick)
 $ErrorActionPreference = "Stop"; $repo = Split-Path -Parent $PSScriptRoot
 $rtDir = "$env:USERPROFILE\.lmstudio\extensions\backends\llama.cpp-win-x86_64-spursengine-gpu-avx2-2.90.0"
 $srvExe = Join-Path $rtDir "llama-server.exe"; $rtElf = Join-Path $rtDir "llama_matmul_q4.elf"
@@ -24,9 +24,26 @@ function Test-Latency($key,$med,$file,$record) {
   $k=[math]::Max(0.07, 3*1.4826*$mad/$b)
   if ($med -lt $b*(1-$k)) { "FAIL" } elseif ($med -lt $b*(1-$k/2)) { "WARN" } else { "PASS" }
 }
+# Quick tier decodes ~1/7 of the tokens of the full tier, so absolute counter floors scale down. Zero/exclusivity rules do not scale.
+$qscale = if ($Quick) { 0.1 } else { 1.0 }
+function Read-LastProf($file) {
+  try { $fs = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader($fs); $t = $sr.ReadToEnd(); $sr.Close(); $fs.Close() } catch { return $null }
+  $m = @($t -split "`r?`n" | Where-Object { $_ -match "\[prof" }); if ($m.Count) { return $m[-1] } else { return $null }
+}
+function Test-Routing($c, $prof, $scale) {
+  $g = { param($n) if ($prof -match "$n=([0-9]+)") { [int]$Matches[1] } else { 0 } }
+  $l5 = & $g "layer5"; $f5 = & $g "fused5"; $ba = & $g "batch"; $po = & $g "perop"
+  $f = { param($v) [int][math]::Ceiling($v * $scale) }
+  if ($c.exp -eq "layer5" -and $l5 -lt (& $f 480)) { return "expected layer5>=$(& $f 480): $prof" }
+  if ($c.exp -eq "fused5" -and $f5 -lt (& $f 480)) { return "expected fused5>=$(& $f 480): $prof" }
+  if ($c.minBatch -and $ba -lt (& $f $c.minBatch)) { return "expected batch>=$(& $f $c.minBatch): $prof" }
+  if ($c.exp -eq "perop" -and ($po -le 0 -or $f5 -ne 0 -or $l5 -ne 0)) { return "expected perop>0 and fused5=0: $prof" }
+  if ($c.exp -eq "zero" -and ($po -ne 0 -or $f5 -ne 0)) { return "expected perop=0 and fused5=0: $prof" }
+  return $null
+}
 function Write-Rec($res, $reason, $cases) {
   $elfSha = if (Test-Path $rtElf) { (Get-FileHash $rtElf).Hash.ToLower() } else { "" }
-  $rec = [ordered]@{ gate=4; test="gate4_multimodel_ab"; result=$res; reason=$reason; commit=(git -C $repo rev-parse --short HEAD 2>$null); dirty=[bool](git -C $repo status --porcelain 2>$null); runtime_elf_sha256=$elfSha; dll_sha256=$(if (Test-Path "$rtDir\ggml-spursengine.dll") { (Get-FileHash "$rtDir\ggml-spursengine.dll").Hash.ToLower() } else { "" }); cases=$cases }
+  $rec = [ordered]@{ gate=4; test="gate4_multimodel_ab"; tier=$(if ($Quick) { "quick" } else { "full" }); result=$res; reason=$reason; commit=(git -C $repo rev-parse --short HEAD 2>$null); dirty=[bool](git -C $repo status --porcelain 2>$null); runtime_elf_sha256=$elfSha; dll_sha256=$(if (Test-Path "$rtDir\ggml-spursengine.dll") { (Get-FileHash "$rtDir\ggml-spursengine.dll").Hash.ToLower() } else { "" }); cases=$cases }
   [IO.File]::WriteAllText((Join-Path $repo $OutJson), ($rec | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
   if ($res -eq "PASS") { Write-Host "GATE 4: PASS" } elseif ($res -eq "NOT RUN") { Write-Host "GATE 4: NOT RUN ($reason)" } else { Write-Host "GATE 4: FAIL ($reason)"; exit 1 }
 }
@@ -56,6 +73,7 @@ try {
   )
   $cpuCache = @{}; $modelHashCache = @{}
   foreach ($c in $cfgs) {
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $tm = [ordered]@{}
     $mp = $c.path; if (-not (Test-Path $mp)) { $missing += $c.name; continue }; if (-not $modelHashCache.ContainsKey($mp)) { $modelHashCache[$mp] = (Get-FileHash $mp).Hash.ToLower() }
     $b16 = '{"prompt":"Once upon a time, in a quiet forest, a wise old owl","max_tokens":16,"temperature":0.0,"seed":42,"n_probs":2}'
     if (-not $cpuCache.ContainsKey($mp)) {
@@ -64,33 +82,34 @@ try {
       $p5 = @(); foreach ($pr in $prompts5) { $p5 += (Invoke-RestMethod "$uri/v1/completions" -Method Post -ContentType "application/json" -Body ((@{prompt=$pr; max_tokens=4; temperature=0.0; seed=42} | ConvertTo-Json -Compress))).choices[0].text }
       Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $cpuCache[$mp] = @{ r=$rc; p5=$p5 }
     }
-    $rCpu = $cpuCache[$mp].r; $cpuP5 = $cpuCache[$mp].p5
+    $rCpu = $cpuCache[$mp].r; $cpuP5 = $cpuCache[$mp].p5; $tm.cpu_ref_s = [math]::Round($sw.Elapsed.TotalSeconds,1); $sw.Restart()
     $p = Start-Srv "-m `"$mp`" -np 1 -dev SpursEngine0 -fit off -ngl $($c.ngl) -nkvo -fa off -c 512 --port $port" $c.eo $c.req $log
     $rSpu = Invoke-RestMethod "$uri/v1/completions" -Method Post -ContentType "application/json" -Body $b16
     $p5Match = 0; for ($pi = 0; $pi -lt 5; $pi++) { $spT = (Invoke-RestMethod "$uri/v1/completions" -Method Post -ContentType "application/json" -Body ((@{prompt=$prompts5[$pi]; max_tokens=4; temperature=0.0; seed=42} | ConvertTo-Json -Compress))).choices[0].text; if ($spT -eq $cpuP5[$pi]) { $p5Match++ } }
-    $lat = Measure-Decode $uri
+    $tm.spu_parity_s = [math]::Round($sw.Elapsed.TotalSeconds,1); $sw.Restart()
+    # Fail fast: judge parity and routing before spending the 7x32-token latency runs.
+    $cToks = $rCpu.choices[0].logprobs.content; $sToks = $rSpu.choices[0].logprobs.content
+    $firstDiv = 16; for ($k = 0; $k -lt 16; $k++) { if ($cToks[$k].token -ne $sToks[$k].token) { $firstDiv = $k; break } }
+    $lpDelta = [math]::Abs([double]$cToks[0].logprob - [double]$sToks[0].logprob)
+    if (($c.minDiv -gt 0 -and $cToks[0].token -ne $sToks[0].token) -or $lpDelta -gt $c.maxLp -or $firstDiv -lt $c.minDiv -or $p5Match -lt $c.minP5) {
+      Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+      Write-Rec "FAIL" "$($c.name) parity fail lpDelta=$lpDelta firstDiv=$firstDiv p5=$p5Match/5" $cases; exit 1
+    }
+    $early = Read-LastProf $log
+    if ($early) { $why = Test-Routing $c $early 0.1; if ($why) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Write-Rec "FAIL" "$($c.name) $why" $cases; exit 1 } }
+    $lat = @(); if (-not $Quick) { $lat = Measure-Decode $uri }
     Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    $tm.latency_s = [math]::Round($sw.Elapsed.TotalSeconds,1); $sw.Restart()
 
-    $lastProfObj = (Get-Content $log -ErrorAction SilentlyContinue | Select-String "\[prof" | Select-Object -Last 1)
-    if (-not $lastProfObj) { Write-Rec "FAIL" "$($c.name) missing [prof] output" $cases; exit 1 }
-    $lastProf = $lastProfObj.ToString()
+    $lastProf = Read-LastProf $log
+    if (-not $lastProf) { Write-Rec "FAIL" "$($c.name) missing [prof] output" $cases; exit 1 }
     $l5 = if ($lastProf -match "layer5=([0-9]+)") { [int]$Matches[1] } else { 0 }
     $f5 = if ($lastProf -match "fused5=([0-9]+)") { [int]$Matches[1] } else { 0 }
     $ba = if ($lastProf -match "batch=([0-9]+)")  { [int]$Matches[1] } else { 0 }
     $q3 = if ($lastProf -match "qkv3=([0-9]+)")   { [int]$Matches[1] } else { 0 }
     $po = if ($lastProf -match "perop=([0-9]+)")  { [int]$Matches[1] } else { 0 }
-    if ($c.exp -eq "layer5" -and $l5 -lt 480) { Write-Rec "FAIL" "$($c.name) expected layer5>=480: $lastProf" $cases; exit 1 }
-    if ($c.exp -eq "fused5" -and $f5 -lt 480) { Write-Rec "FAIL" "$($c.name) expected fused5>=480: $lastProf" $cases; exit 1 }
-    if ($c.minBatch -and $ba -lt $c.minBatch) { Write-Rec "FAIL" "$($c.name) expected batch>=$($c.minBatch): $lastProf" $cases; exit 1 }
-    if ($c.exp -eq "perop"  -and ($po -le 0 -or $f5 -ne 0 -or $l5 -ne 0)) { Write-Rec "FAIL" "$($c.name) expected perop>0 and fused5=0: $lastProf" $cases; exit 1 }
-    if ($c.exp -eq "zero"   -and ($po -ne 0 -or $f5 -ne 0)) { Write-Rec "FAIL" "$($c.name) expected perop=0 and fused5=0: $lastProf" $cases; exit 1 }
+    $why = Test-Routing $c $lastProf $qscale; if ($why) { Write-Rec "FAIL" "$($c.name) $why" $cases; exit 1 }
 
-    $cToks = $rCpu.choices[0].logprobs.content; $sToks = $rSpu.choices[0].logprobs.content
-    $firstDiv = 16; for ($k = 0; $k -lt 16; $k++) { if ($cToks[$k].token -ne $sToks[$k].token) { $firstDiv = $k; break } }
-    $lpDelta = [math]::Abs([double]$cToks[0].logprob - [double]$sToks[0].logprob)
-    if (($c.minDiv -gt 0 -and $cToks[0].token -ne $sToks[0].token) -or $lpDelta -gt $c.maxLp -or $firstDiv -lt $c.minDiv -or $p5Match -lt $c.minP5) {
-      Write-Rec "FAIL" "$($c.name) parity fail lpDelta=$lpDelta firstDiv=$firstDiv p5=$p5Match/5" $cases; exit 1
-    }
     $ubDiff = -1.0
     if ($c.checkUb) {
       $p = Start-Srv "-m `"$mp`" --no-warmup -np 1 -dev SpursEngine0 -fit off -ngl $($c.ngl) -nkvo -fa off -c 512 -b 2 -ub 2 --port $port" $c.eo $c.req $null
@@ -99,15 +118,17 @@ try {
       $ubDiff = [math]::Abs([double]$sToks[0].logprob - [double]$rUb.choices[0].logprobs.content[0].logprob)
       if ($sToks[0].token -ne $rUb.choices[0].logprobs.content[0].token -or $ubDiff -gt 1e-3) { Write-Rec "FAIL" "$($c.name) ubatch invariance fail ubDiff=$ubDiff" $cases; exit 1 }
     }
-    $med = Get-Median $lat; $sorted = $lat | Sort-Object
-    $latRes = if ($c.gateLat) { Test-Latency "$($c.name)|$elf8" $med $baseFile $RecordBaseline } else { "SKIP" }
+    $tm.ubatch_s = [math]::Round($sw.Elapsed.TotalSeconds,1)
+    $med = 0.0; $sorted = @(0.0); if ($lat.Count) { $med = Get-Median $lat; $sorted = $lat | Sort-Object }
+    $latRes = if ($Quick) { "SKIP (quick)" } elseif ($c.gateLat) { Test-Latency "$($c.name)|$elf8" $med $baseFile $RecordBaseline } else { "SKIP" }
     if ($latRes -eq "FAIL") { Write-Rec "FAIL" "$($c.name) latency regression: $med tok/s" $cases; exit 1 }
     if ($latRes -eq "WARN") { Write-Warning "$($c.name) latency warning: $med tok/s" }
     if ($latRes -eq "NOT RUN") { $anyLatNotRun = $true }
-    $cases += [ordered]@{ name=$c.name; model_file=([IO.Path]::GetFileName($mp)); model_sha256=$modelHashCache[$mp]; smoke_only=[bool]$c.smoke; ngl=$c.ngl; extra_ops=$c.eo; requant=$c.req; result="PASS"; top1=$sToks[0].token; first_div=$firstDiv; tok0_lp_delta=[math]::Round($lpDelta,4); prompts5_exact="$p5Match/5"; ubatch_lp_diff=[math]::Round($ubDiff,6); layer5=$l5; fused5=$f5; batch=$ba; qkv3=$q3; perop=$po; median_tok_s=[math]::Round($med,2); spread_tok_s="$([math]::Round($sorted[0],2))-$([math]::Round($sorted[-1],2))"; latency_gate=$latRes }
+    $cases += [ordered]@{ name=$c.name; model_file=([IO.Path]::GetFileName($mp)); model_sha256=$modelHashCache[$mp]; smoke_only=[bool]$c.smoke; ngl=$c.ngl; extra_ops=$c.eo; requant=$c.req; result="PASS"; top1=$sToks[0].token; first_div=$firstDiv; tok0_lp_delta=[math]::Round($lpDelta,4); prompts5_exact="$p5Match/5"; ubatch_lp_diff=[math]::Round($ubDiff,6); layer5=$l5; fused5=$f5; batch=$ba; qkv3=$q3; perop=$po; median_tok_s=[math]::Round($med,2); spread_tok_s="$([math]::Round($sorted[0],2))-$([math]::Round($sorted[-1],2))"; latency_gate=$latRes; timing_s=$tm }
+    Write-Host ("[case] {0}: PASS  cpu_ref={1}s parity={2}s latency={3}s ubatch={4}s" -f $c.name, $tm.cpu_ref_s, $tm.spu_parity_s, $tm.latency_s, $tm.ubatch_s)
   }
   if ($missing.Count) { Write-Rec "NOT RUN" "missing models: $($missing -join ', ')" $cases; exit 0 }
-  if ($anyLatNotRun) { Write-Rec "NOT RUN" "fewer than 5 latency baseline samples for elf=$elf8 (run with -RecordBaseline)" $cases; exit 0 }
+  if ($anyLatNotRun -and -not $Quick) { Write-Rec "NOT RUN" "fewer than 5 latency baseline samples for elf=$elf8 (run with -RecordBaseline)" $cases; exit 0 }
   Write-Rec "PASS" "" $cases
 } finally {
   Stop-Process -Name llama-server -Force -ErrorAction SilentlyContinue

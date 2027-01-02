@@ -20,7 +20,22 @@ if (-not $relDir.StartsWith($releaseRoot, [System.StringComparison]::OrdinalIgno
 }
 $zipPath     = "$relDir.zip"
 
-Write-Host "0. Running host release gates (tests/run_all.ps1 -SkipHardware)..."
+Write-Host "0a. Verifying full-tier Gate 4 hardware certificate (build/gate_results.json)..."
+$gateJsonPath = Join-Path $root "build\gate_results.json"
+if (-not (Test-Path $gateJsonPath)) { throw "Missing $gateJsonPath. Run full-tier tests\run_all.ps1 before building a release." }
+$gateAll = @(Get-Content $gateJsonPath -Raw | ConvertFrom-Json)
+$g4 = $gateAll | Where-Object { $_.gate -eq 4 } | Select-Object -First 1
+if (-not $g4 -or $g4.result -ne "PASS" -or $g4.tier -ne "full") {
+    throw "Refusing to package release: build/gate_results.json does not show a full-tier Gate 4 PASS (got result='$($g4.result)', tier='$($g4.tier)'). Run full-tier tests\run_all.ps1 first."
+}
+$curCommit = (git -C $root rev-parse --short HEAD 2>$null).Trim()
+if ($curCommit -and $g4.commit -ne $curCommit) {
+    throw "Refusing to package release: build/gate_results.json commit ($($g4.commit)) != HEAD ($curCommit). Re-run full-tier tests\run_all.ps1 on HEAD."
+}
+$curElfSha = (Get-FileHash (Join-Path $root "spu\llama_matmul_q4.elf")).Hash.ToLower()
+if ($g4.runtime_elf_sha256 -ne $curElfSha) {
+    throw "Refusing to package release: build/gate_results.json ELF SHA-256 ($($g4.runtime_elf_sha256)) != spu\llama_matmul_q4.elf ($curElfSha). Re-run full-tier tests\run_all.ps1."
+}Write-Host "0. Running host release gates (tests/run_all.ps1 -SkipHardware)..."
 powershell -ExecutionPolicy Bypass -File "$root\tests\run_all.ps1" -SkipHardware
 if ($LASTEXITCODE -ne 0) { throw "Pre-release host test gates failed" }
 
