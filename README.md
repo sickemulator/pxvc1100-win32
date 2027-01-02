@@ -52,7 +52,7 @@ Single-stream autoregressive execution directly over `pxvc_transport.hpp` (`IOCT
   * Replaced the `Q6_K` dot-product kernel with explicit per-lane `spu_make_f4` unpacking and signed `int8_t` sub-block scaling (`< 1e-7` relative error in Gate 2 `test_q4k_vec`, improving `SmolLM2-360M Q4_K_M` `tok0_lp_delta` from `0.0236` to `0.018`).
 * **All 4 Release Gates Passing (`RELEASE-READY: YES`):**
   * Gate 1 (host unit/guard tests), Gate 2 (`test_q4k_vec` across all 7 quant formats), Gate 3 (`test_quant_golden` + `test_f5_parity` across `576x1536`, `960x2560`, `896x4864`, and `2048x2048`), and Gate 4 (all 8 multi-model A/B benchmarks).
-### What's New in v0.2.71 (Published Release)
+### What's New in v0.2.70 (Published Release)
 
 - **Cross-Op Batch Coalescing & 1D Broadcast Bias `ADD` (`include/pxvc_qkv_batch.hpp`, `ggml-spursengine.cpp`):** Added a completion-bitmap lookahead matcher (`PXVC_SPURS_NO_QKV_BATCH=1` opt-out) that coalesces `MUL_MAT` projections sharing `src1` across intervening `VIEW`/`RESHAPE`, `ADD`, `ROPE`, `MUL`, `PERMUTE`, `TRANSPOSE`, and `CONT` nodes, plus 1D row-broadcast `GGML_OP_ADD` support (lifting `Qwen2.5-Coder-0.5B` `-ngl 8` decode from `11.83` to `12.14 tok/s` across 3 launches with bit-identical top-1 logprobs).
 - **Gate 1 & Gate 4 Regression Coverage (`tests/test_qkv_batch.cpp`, `tests/gate4_multimodel_ab.ps1`):** Added 7 card-free graph-order and dependency-guard unit tests plus `batch >= 500` Gate 4 verification across all 8 multi-model cases.
