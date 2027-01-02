@@ -37,7 +37,7 @@ Gate 1 also runs `test_f5_skipwo`, `test_qkv_batch` (`f5_mode_ok` / `F5_RAWFFN` 
 
 ## 5. Gate 3: hardware kernel and fusion parity
 - **5.1 `test_quant_golden`:** Check every alloc/upload/dispatch return; fix negative-alignment parentheses (`||`/`&&`); use sentinel outputs and independent reference decoder; run mixed-format prefill batches (`Q4_0` + `Q4_K`) for `n_tokens` in `{1, 3, 4, 5, 9}` verifying per-token equality with single-token runs.
-- **5.2 `test_f5_parity`:** Compare fused FFN (`op 5`) vs explicit fallback (`PXVC_SPURS_NO_FUSED5=1`, fresh process) vs independent CPU reference for `(576, 1536)` and `(2048, 2048)`; compare full layer (`F5_LAYER = 1u`) vs CPU reference including mixed formats (`Q4_0` + `Q4_K`/`Q6_K`). Check all 4 SPE status words (`status + 8 == 0`) and invalid `xdrJob`/`yStrideBytes` guards. Provisional rel-L2 tolerances: `Q4_0 <= 5e-5` (measured `1.39e-5`), `Q4_K/Q6_K <= 5e-4` (measured `1.98e-4`).
+- **5.2 `test_f5_parity`:** Compare fused FFN (`op 5`) vs explicit fallback (`PXVC_SPURS_NO_FUSED5=1`, fresh process) vs independent CPU reference for `(576, 1536)`, `(960, 2560)`, `(896, 4864)`, and `(2048, 2048)`; compare full layer (`F5_LAYER = 1u`) vs CPU reference including mixed formats (`Q4_0` + `Q4_K`/`Q6_K`). Check all 4 SPE status words (`status + 8 == 0`) and invalid `xdrJob`/`yStrideBytes` guards. Provisional rel-L2 tolerances: `Q4_0 <= 5e-5` (measured `1.39e-5`), `Q4_K/Q6_K <= 5e-4` (measured `1.98e-4`).
 - **5.3 Card safety rules:** At most ~20 dispatches/case; restart process on fault; never `pnputil /restart-device` on `VEN_102F&DEV_01BA`; never modify `spurs_engine.img`; stop `pxvc_server.exe` first; keep device handle open across test.
 
 ## 6. Gate 4: SmolLM2-135M end-to-end A/B
@@ -49,7 +49,7 @@ Gate 1 also runs `test_f5_skipwo`, `test_qkv_batch` (`f5_mode_ok` / `F5_RAWFFN` 
 - Record commit SHA + dirty state, test binary & SPU ELF SHA256, compiler/flags, PxVC1100 rev/driver/FW/OS, runtime & backend DLL versions + llama.cpp hash, model hash, prompt/seed, env vars, per-case `PASS|FAIL|NOT RUN`, all 4 SPE `status_words`, parity metrics, and latency samples in JSON records alongside raw logs.
 
 ## 8. Runner and orchestration (`tests/run_all.ps1`)
-- Runs Gates 1–4 in order, prints one line per gate (`PASS`, `FAIL`, or `NOT RUN <reason>`), writes JSON records, and exits nonzero on any `FAIL` (`NOT RUN` is distinct from `PASS`).
+- Runs Gates 1-4 in order (supports `-Quick` to skip 7x32-token latency loops in ~165s; full tier required for `RELEASE-READY: YES` and `scripts/build_release.ps1`), prints one line per gate (`PASS`, `FAIL`, or `NOT RUN <reason>`), writes JSON records, and exits nonzero on any `FAIL` (`NOT RUN` is distinct from `PASS`).
 
 ## 9. Execution order and failure triage
 1. Gate 1 -> Gate 2 before involving the card.
@@ -88,4 +88,4 @@ Gate 1 also runs `test_f5_skipwo`, `test_qkv_batch` (`f5_mode_ok` / `F5_RAWFFN` 
 4. **(Done)** Shared all 7 SPU quant kernel headers (`spu/q4_vec.h`, `spu/iq4nl_vec.h`, `spu/q4k_vec.h`, `spu/q6k_vec.h`, `spu/iq4xs_vec.h`, `spu/q5k_vec.h`, `spu/q8_vec.h`) directly with Gate 2 (`<= 1e-7` shim bound; `<= 5e-4` Gate 3 hardware bound).
 5. **(Done)** `.github/workflows/gates-1-2.yml` Windows UCRT64 CI workflow verified (`Status: Success`, `gate-results` artifact uploaded on `main`).
 6. Keep `build/` in `.gitignore` so `run_all.ps1` provenance records report `"dirty": false` on clean commits.
-7. **(Done)** Multi-architecture Gate 4 (`tests/gate4_multimodel_ab.ps1`, 8 cases) covers `SmolLM2-135M`, `SmolLM2-360M-Instruct` (`-ngl 10`, `Q4_0` `perop = 4860` and `Q4_K_M` `REQUANT=0` native `Q8_0` `qtype = 6` `perop = 1620`), and `Qwen2.5-Coder-0.5B-Instruct` (`-ngl 8`, non-zero QKV biases + `4864`-col FFN, `perop = 7551`, `fused5 = 0`, `layer5 = 0`, `tok0_lp_delta = 0.343`, `first_div = 3`, `3/5` prompts exact).
+7. **(Done)** Multi-architecture Gate 4 (`tests/gate4_multimodel_ab.ps1`, 8 cases) covers `SmolLM2-135M`, `SmolLM2-360M-Instruct` (`-ngl 10`, `Q4_0` `fused5 = 2365`, `tok0_lp_delta = 0.0018`, `10.14 tok/s` and `Q4_K_M` `REQUANT=0` native `Q8_0` `qtype = 6` `perop = 1620`), and `Qwen2.5-Coder-0.5B-Instruct` (`-ngl 8`, non-zero QKV biases + `4864`-col FFN, `fused5 = 1841`, `batch = 1938`, `6.02 tok/s`).
